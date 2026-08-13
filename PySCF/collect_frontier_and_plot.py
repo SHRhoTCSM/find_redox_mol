@@ -37,6 +37,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -318,6 +319,30 @@ def stable_jitter(text: str, width: float = 0.18) -> float:
     return (unit - 0.5) * 2.0 * width
 
 
+COMPOSITION_SPECIES_ORDER = ["Li", "PF6", "EC", "EMC", "DMC", "DEC"]
+
+
+def composition_sort_key(composition: str) -> tuple:
+    counts = {species: 0 for species in COMPOSITION_SPECIES_ORDER}
+
+    for token in composition.split("_"):
+        for species in COMPOSITION_SPECIES_ORDER:
+            match = re.fullmatch(rf"(\d*){re.escape(species)}", token.strip())
+            if match:
+                counts[species] += int(match.group(1)) if match.group(1) else 1
+                break
+
+    return (
+        -counts["Li"],
+        -counts["PF6"],
+        -counts["EC"],
+        -counts["EMC"],
+        -counts["DMC"],
+        -counts["DEC"],
+        composition,
+    )
+
+
 def plot_frontier_distribution(
     rows: list[dict[str, Any]], output_path: Path, include_gap: bool, dpi: int
 ) -> int:
@@ -331,8 +356,8 @@ def plot_frontier_distribution(
     HOMO와 LUMO는 물리적 해석과 값 범위가 다르므로 별도 패널을 사용한다.
     """
     metrics = [
-        ("homo_energy_eV", "HOMO energy (eV)", "#3568B8"),
         ("lumo_energy_eV", "LUMO energy (eV)", "#D66A3A"),
+        ("homo_energy_eV", "HOMO energy (eV)", "#3568B8"),
     ]
     if include_gap:
         metrics.append(("gap_eV", "HOMO-LUMO gap (eV)", "#2E8B68"))
@@ -350,7 +375,10 @@ def plot_frontier_distribution(
         raise ValueError("plot할 성공 HOMO/LUMO 데이터가 없습니다.")
 
     # 알파벳 정렬로 실행마다 x축 순서가 바뀌지 않게 한다.
-    compositions = sorted({str(row["composition"]).strip() for row in plot_rows})
+    compositions = sorted(
+        {str(row["composition"]).strip() for row in plot_rows},
+        key=composition_sort_key,
+    )
     positions = list(range(1, len(compositions) + 1))
 
     # composition 수에 따라 폭을 늘려 긴 x축 라벨 겹침을 줄인다.
