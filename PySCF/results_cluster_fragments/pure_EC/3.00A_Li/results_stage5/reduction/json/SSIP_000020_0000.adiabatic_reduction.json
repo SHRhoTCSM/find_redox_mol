@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "stage": "stage5_adiabatic_relaxation",
+  "tag": "SSIP_000020_0000",
+  "status": "failed",
+  "input_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/pure_EC/3.00A_Li/results_stage2/json/SSIP_000020_0000.frontier_q.json",
+  "wall_time_sec": 8252.631624221802,
+  "error": {
+    "type": "RuntimeError",
+    "message": "Nuclear gradients of <pyscf.scf.hf.PCMUKS_Scanner object at 0x1493d8b2d040> not converged",
+    "traceback": "Traceback (most recent call last):\n  File \"/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/stage5_adiabatic_relaxation.py\", line 157, in adiabatic_relaxation\n    mol_relaxed = optimize(\n                  ^^^^^^^^^\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/geometric_solver.py\", line 191, in optimize\n    return kernel(method, assert_convergence=assert_convergence, include_ghost=include_ghost,\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/geometric_solver.py\", line 162, in kernel\n    geometric.optimize.run_optimizer(customengine=engine, input=tmpf,\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py\", line 1349, in run_optimizer\n    progress = Optimize(coords, M, IC, engine, dirname, params)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py\", line 1155, in Optimize\n    return optimizer.optimizeGeometry()\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py\", line 1073, in optimizeGeometry\n    self.calcEnergyForce()\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py\", line 312, in calcEnergyForce\n    spcalc = self.engine.calc(self.X, self.dirname, read_data=(self.Iteration==0))\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/geometric/engine.py\", line 257, in calc\n    result = self.calc_new(coords, dirname)\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/geometric_solver.py\", line 93, in calc_new\n    raise RuntimeError('Nuclear gradients of %s not converged' % g_scanner.base)\nRuntimeError: Nuclear gradients of <pyscf.scf.hf.PCMUKS_Scanner object at 0x1493d8b2d040> not converged\n"
+  },
+  "mode": "reduction"
+}

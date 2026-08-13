@@ -6,8 +6,7 @@
   "project_root": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li",
   "device": "gpu",
   "stages": [
-    1,
-    2
+    5
   ],
   "cluster_count": 4,
   "selection": {
@@ -16,24 +15,20 @@
     "vertical_oxidation_fraction": 1.0,
     "vertical_oxidation_top_n": null,
     "adiabatic_mode": "reduction",
-    "adiabatic_fraction": 0.05,
+    "adiabatic_fraction": 1.0,
     "adiabatic_top_n": null,
     "adiabatic_ea_min": null,
     "adiabatic_ip_max": null
   },
   "stage_stats": {
-    "1": {
-      "selected": 4,
-      "completed": 4,
-      "skipped_current": 0
-    },
-    "2": {
+    "5_reduction": {
+      "eligible": 4,
       "selected": 4,
       "completed": 4,
       "skipped_current": 0,
-      "blocked_by_stage1": 0
+      "ranking": "lowest_global_LUMO_first"
     }
   },
   "failures": [],
-  "wall_time_sec": 25336.850277900696
+  "wall_time_sec": 57284.7599709034
 }

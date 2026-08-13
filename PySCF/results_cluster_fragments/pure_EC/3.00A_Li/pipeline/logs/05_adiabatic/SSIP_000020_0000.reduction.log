@@ -507,3 +507,53 @@ Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 9.86979e-01 9.88119
 Step   81 : Displace = [0m1.643e-03[0m/[0m4.497e-03[0m (rms/max) Trust = 1.600e-03 ([92m+[0m) Grad = [0m4.361e-03[0m/[0m2.317e-02[0m (rms/max) E (change) = -1376.6552883417 ([0m-1.204e-04[0m) Quality = [0m2.872[0m
 Eigenvalues below 1.0000e-05 (-1.1615e+00) - returning guess
 Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 9.86961e-01 9.88108e-01 1.04439e+00
+Step   82 : Displace = [0m2.267e-03[0m/[0m5.840e-03[0m (rms/max) Trust = 2.263e-03 ([92m+[0m) Grad = [0m4.255e-03[0m/[0m2.313e-02[0m (rms/max) E (change) = -1376.6553879654 ([0m-9.962e-05[0m) Quality = [0m1.059[0m
+Hessian Eigenvalues: 1.62231e-02 2.30000e-02 2.30000e-02 ... 9.88020e-01 1.04295e+00 1.17908e+00
+Step   83 : Displace = [0m3.303e-03[0m/[0m8.112e-03[0m (rms/max) Trust = 3.200e-03 ([92m+[0m) Grad = [0m4.775e-03[0m/[0m2.589e-02[0m (rms/max) E (change) = -1376.6556985317 ([0m-3.106e-04[0m) Quality = [0m1.354[0m
+Eigenvalues below 1.0000e-05 (-9.8164e-02) - returning guess
+Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 9.87096e-01 9.88331e-01 1.04411e+00
+Step   84 : Displace = [0m4.742e-03[0m/[0m1.218e-02[0m (rms/max) Trust = 4.525e-03 ([92m+[0m) Grad = [0m5.632e-03[0m/[0m3.034e-02[0m (rms/max) E (change) = -1376.6560785948 ([0m-3.801e-04[0m) Quality = [0m1.787[0m
+Eigenvalues below 1.0000e-05 (-1.6034e-01) - returning guess
+Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 9.87471e-01 9.88627e-01 1.04399e+00
+Step   85 : Displace = [0m6.086e-03[0m/[0m1.581e-02[0m (rms/max) Trust = 6.400e-03 ([92m+[0m) Grad = [0m5.878e-03[0m/[0m3.184e-02[0m (rms/max) E (change) = -1376.6563830796 ([0m-3.045e-04[0m) Quality = [0m0.878[0m
+Eigenvalues below 1.0000e-05 (-1.6018e-01) - returning guess
+Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 9.87383e-01 9.88688e-01 1.04382e+00
+Step   86 : Displace = [0m8.429e-03[0m/[0m2.228e-02[0m (rms/max) Trust = 9.051e-03 ([92m+[0m) Grad = [0m4.421e-03[0m/[0m2.398e-02[0m (rms/max) E (change) = -1376.6567075807 ([0m-3.245e-04[0m) Quality = [0m0.655[0m
+Hessian Eigenvalues: 2.24667e-02 2.30000e-02 2.30000e-02 ... 9.88669e-01 9.90752e-01 1.04713e+00
+Step   87 : Displace = [0m9.022e-03[0m/[0m2.253e-02[0m (rms/max) Trust = 9.051e-03 (=) Grad = [0m5.084e-03[0m/[0m2.739e-02[0m (rms/max) E (change) = -1376.6572162359 ([0m-5.087e-04[0m) Quality = [0m1.534[0m
+Eigenvalues below 1.0000e-05 (-8.6894e-01) - returning guess
+Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 9.87420e-01 9.88976e-01 1.04314e+00
+WARN: SCF failed to converge
+WARN: Ground state PCMUKS_Scanner not converged
+output file: /home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/pure_EC/3.00A_Li/results_stage5/reduction/logs/SSIP_000020_0000.adiabatic_reduction_opt.log
+Traceback (most recent call last):
+  File "/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/stage5_adiabatic_relaxation.py", line 337, in <module>
+    main()
+  File "/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/stage5_adiabatic_relaxation.py", line 317, in main
+    result = adiabatic_relaxation(
+             ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/stage5_adiabatic_relaxation.py", line 157, in adiabatic_relaxation
+    mol_relaxed = optimize(
+                  ^^^^^^^^^
+  File "/home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/geometric_solver.py", line 191, in optimize
+    return kernel(method, assert_convergence=assert_convergence, include_ghost=include_ghost,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/geometric_solver.py", line 162, in kernel
+    geometric.optimize.run_optimizer(customengine=engine, input=tmpf,
+  File "/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py", line 1349, in run_optimizer
+    progress = Optimize(coords, M, IC, engine, dirname, params)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py", line 1155, in Optimize
+    return optimizer.optimizeGeometry()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py", line 1073, in optimizeGeometry
+    self.calcEnergyForce()
+  File "/home/rhosh/.local/lib/python3.12/site-packages/geometric/optimize.py", line 312, in calcEnergyForce
+    spcalc = self.engine.calc(self.X, self.dirname, read_data=(self.Iteration==0))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/rhosh/.local/lib/python3.12/site-packages/geometric/engine.py", line 257, in calc
+    result = self.calc_new(coords, dirname)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/geometric_solver.py", line 93, in calc_new
+    raise RuntimeError('Nuclear gradients of %s not converged' % g_scanner.base)
+RuntimeError: Nuclear gradients of <pyscf.scf.hf.PCMUKS_Scanner object at 0x1493d8b2d040> not converged
