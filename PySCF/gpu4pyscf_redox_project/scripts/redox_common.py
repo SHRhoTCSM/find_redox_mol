@@ -30,15 +30,21 @@ PCM_DEFAULT_METHOD = "IEF-PCM"
 PCM_DEFAULT_EPS = 20.0
 PCM_DEFAULT_LEBEDEV_ORDER = 29
 
+# "level" tags what tier of the pipeline a settings dict belongs to. Stages 3/4/5
+# use this (not the literal xc/basis strings) to check that the "final energy"
+# settings handed to them by stage 2 are actually the large-basis final level,
+# so xc/basis can be overridden per run (see --xc/--basis) without duplicating
+# the whole codebase per method (e.g. PySCF_B3LYP_6-311Gdp/).
 OPT_SETTINGS: Dict[str, Any] = {
     "xc": "wb97x-d3bj",
     "basis": "def2-svpd",
     "grid_level": 3,
     "conv_tol": 1e-5,
     "max_cycle": 100,
-    "max_geometry_steps": 100,
+    "max_geometry_steps": 200,
     "solvent": "IEF-PCM",
     "solvent_eps": 18.5,
+    "level": "geometry",
 }
 
 
@@ -149,6 +155,38 @@ def make_trajectory_callback(trajectory_path: os.PathLike[str] | str, tag: str):
 
 
 
+def run_geometry_optimization(
+    mf,
+    maxsteps: int,
+    callback: Optional[Any] = None,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Run a geomeTRIC geometry optimization and require explicit convergence.
+
+    Calling ``pyscf.geomopt.geometric_solver.optimize`` directly and trusting
+    its return value is not safe: whether a non-converged run raises depends
+    on that function's ``assert_convergence`` default, which has differed
+    across pyscf/geomeTRIC versions. This wrapper always reads the
+    optimizer's own ``converged`` flag via ``geometric_solver.kernel`` and
+    raises explicitly when ``maxsteps`` is reached without convergence, so a
+    truncated optimization is never mistaken for a successful one.
+    """
+    from pyscf.geomopt.geometric_solver import kernel as geometric_kernel
+
+    converged, mol = geometric_kernel(
+        mf,
+        assert_convergence=False,
+        callback=callback,
+        maxsteps=int(maxsteps),
+    )
+    info = {"converged": bool(converged), "maxsteps": int(maxsteps)}
+    if not converged:
+        raise RuntimeError(
+            f"Geometry optimization did not converge within {maxsteps} steps "
+            "(geomeTRIC reported converged=False)."
+        )
+    return mol, info
+
+
 def file_sha256(path: os.PathLike[str] | str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -197,6 +235,114 @@ def validate_charge_spin(elems: Sequence[str], charge: int, spin: int) -> None:
         raise ValueError(
             f"Incompatible electron parity: electrons={electron_count}, charge={charge}, spin={spin}"
         )
+
+
+def is_extremizing_direction(reference_charge: int, mode: str) -> bool:
+    """Return True when applying ``mode`` pushes the cluster further from neutral.
+
+    Reducing an already-anionic cluster (Q<0) or oxidizing an already-cationic
+    cluster (Q>0) drives the total charge to a more extreme value rather than
+    back toward neutrality.  Those are exactly the cases where an extra electron
+    has no low-lying orbital to occupy (or a bonding electron is stripped),
+    so SCF/geometry convergence is fragile and the optimizer can settle into a
+    fragmented (bond-broken) structure that still looks "converged".
+
+    Q==0 is never extremizing: reduction/oxidation of a neutral cluster is the
+    ordinary redox direction.  Callers gate these directions behind an explicit
+    opt-in (``--allow-extreme-charge``) instead of running them by default.
+    """
+    if mode == "reduction":
+        return int(reference_charge) < 0
+    if mode == "oxidation":
+        return int(reference_charge) > 0
+    raise ValueError(f"mode must be 'reduction' or 'oxidation', got {mode!r}")
+
+
+# Cordero et al. (2008) covalent radii in Angstrom for the elements that occur
+# in Li/PF6/carbonate electrolyte clusters.  Used only for the pre/post
+# geometry-optimization connectivity check, so a small table plus a fallback
+# is sufficient.
+COVALENT_RADII_ANGSTROM: Dict[str, float] = {
+    "H": 0.31, "Li": 1.28, "B": 0.84, "C": 0.76, "N": 0.71, "O": 0.66,
+    "F": 0.57, "Na": 1.66, "P": 1.07, "S": 1.05, "Cl": 1.02, "K": 2.03,
+}
+DEFAULT_COVALENT_RADIUS_ANGSTROM = 0.77
+BOND_DETECTION_TOLERANCE = 1.3
+# Alkali cations coordinate ionically (Li+...O ~2.0 A); their "contacts" shift
+# every relaxation without any covalent bond breaking.  Excluding them from the
+# connectivity check keeps the intact flag focused on the covalent framework
+# (P-F cleavage, carbonate ring opening) instead of firing on Li coordination.
+NON_COVALENT_CENTER_ELEMENTS = {"Li", "Na", "K"}
+
+
+def detect_covalent_bonds(
+    elems: Sequence[str],
+    xyz: np.ndarray,
+    tolerance: float = BOND_DETECTION_TOLERANCE,
+) -> set:
+    """Return the set of (i, j) atom-index pairs judged covalently bonded.
+
+    A pair is bonded when its distance is below ``tolerance * (r_i + r_j)``
+    using tabulated covalent radii.  Pairs involving an alkali cation
+    (:data:`NON_COVALENT_CENTER_ELEMENTS`) are skipped.
+    """
+    coords = np.asarray(xyz, dtype=float)
+    natm = len(elems)
+    radii = [COVALENT_RADII_ANGSTROM.get(e, DEFAULT_COVALENT_RADIUS_ANGSTROM) for e in elems]
+    bonds = set()
+    for i in range(natm):
+        if elems[i] in NON_COVALENT_CENTER_ELEMENTS:
+            continue
+        for j in range(i + 1, natm):
+            if elems[j] in NON_COVALENT_CENTER_ELEMENTS:
+                continue
+            distance = float(np.linalg.norm(coords[i] - coords[j]))
+            if distance < tolerance * (radii[i] + radii[j]):
+                bonds.add((i, j))
+    return bonds
+
+
+def fragment_integrity_report(
+    elems: Sequence[str],
+    xyz_initial: np.ndarray,
+    xyz_final: np.ndarray,
+    tolerance: float = BOND_DETECTION_TOLERANCE,
+) -> Dict[str, Any]:
+    """Compare covalent connectivity before and after a geometry optimization.
+
+    ``intact`` is True only when no covalent bond present in the initial
+    geometry is missing in the final one (no cleavage) and no new covalent bond
+    appears (no unexpected bond formation).  This is a cheap screening signal to
+    let a human filter out fragmented results before trusting a redox energy; it
+    does not attempt to model decomposition chemistry.
+    """
+    initial_coords = np.asarray(xyz_initial, dtype=float)
+    final_coords = np.asarray(xyz_final, dtype=float)
+    initial_bonds = detect_covalent_bonds(elems, initial_coords, tolerance)
+    final_bonds = detect_covalent_bonds(elems, final_coords, tolerance)
+    broken = sorted(initial_bonds - final_bonds)
+    formed = sorted(final_bonds - initial_bonds)
+
+    def describe(pair: Tuple[int, int]) -> Dict[str, Any]:
+        i, j = pair
+        return {
+            "atoms": [int(i), int(j)],
+            "elements": [elems[i], elems[j]],
+            "distance_initial_A": round(float(np.linalg.norm(initial_coords[i] - initial_coords[j])), 4),
+            "distance_final_A": round(float(np.linalg.norm(final_coords[i] - final_coords[j])), 4),
+        }
+
+    untabulated = sorted({e for e in elems if e not in COVALENT_RADII_ANGSTROM})
+    return {
+        "intact": len(broken) == 0 and len(formed) == 0,
+        "tolerance": float(tolerance),
+        "n_bonds_initial": len(initial_bonds),
+        "n_bonds_final": len(final_bonds),
+        "bonds_broken": [describe(pair) for pair in broken],
+        "bonds_formed": [describe(pair) for pair in formed],
+        "elements_without_tabulated_radius": untabulated,
+        "note": "Alkali cations (Li/Na/K) excluded; ionic coordination is not a covalent bond.",
+    }
 
 
 def _get_first(metadata: Mapping[str, Any], names: Iterable[str]) -> Any:
@@ -627,6 +773,56 @@ def result_failure(
         },
     }
 
+
+
+def append_catalog_entry(
+    output_dir: os.PathLike[str] | str,
+    result: Mapping[str, Any],
+    json_path: os.PathLike[str] | str,
+) -> None:
+    """Append one lookup record to a project-wide calculation catalog.
+
+    This does not change where any stage output lives; it only adds a single
+    JSONL line to ``<project_root>/pipeline/catalog.jsonl`` so calculations run
+    under different xc/basis/solvent conditions (or different --output-dir
+    trees) can be found by ``calc_id`` instead of by reconstructing directory
+    paths by hand. ``project_root`` is derived the same way
+    ``run_redox_pipeline.py`` derives it (the parent of the stageN
+    ``--output-dir``), so standalone stage runs and driver-launched runs land
+    in the same catalog file.
+    """
+    project_root = Path(output_dir).resolve().parent
+    catalog_path = project_root / "pipeline" / "catalog.jsonl"
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+
+    signature_fields = {
+        key: value
+        for key, value in result.items()
+        if key.endswith("_signature") or key.endswith("_sha256")
+    }
+    calc_id = hashlib.sha256(
+        json.dumps(
+            {"tag": result.get("tag"), "stage": result.get("stage"), **signature_fields},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+
+    entry = {
+        "calc_id": calc_id,
+        "tag": result.get("tag"),
+        "stage": result.get("stage"),
+        "status": result.get("status"),
+        "output_json_path": str(Path(json_path).resolve()),
+        "wall_time_sec": result.get("wall_time_sec"),
+        "recorded_at": time.time(),
+        **signature_fields,
+    }
+    integrity = result.get("integrity")
+    if isinstance(integrity, Mapping):
+        entry["intact"] = integrity.get("intact")
+    with open(catalog_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

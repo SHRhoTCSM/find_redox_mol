@@ -19,9 +19,11 @@ from redox_common import (
     prepare_result_layout,
     HARTREE2EV,
     SCHEMA_VERSION,
+    append_catalog_entry,
     atomic_write_json,
     build_mol,
     geometry_sha256,
+    is_extremizing_direction,
     load_json,
     make_mf,
     read_xyz,
@@ -42,6 +44,7 @@ def vertical_reduction_qm1(
     pcm_method: Optional[str] = None,
     pcm_eps: Optional[float] = None,
     pcm_lebedev_order: Optional[int] = None,
+    allow_extreme_charge: bool = False,
 ) -> Dict[str, Any]:
     started_at = time.time()
     frontier_result = load_json(frontier_json)
@@ -58,8 +61,13 @@ def vertical_reduction_qm1(
         stored_signature = str(frontier_result["reference_energy_method_signature"])
         if settings_signature(settings) != stored_signature:
             raise RuntimeError("Stage 2 reference-energy method signature is internally inconsistent.")
-        if str(settings.get("basis", "")).lower() != "def2-tzvpd":
-            raise RuntimeError("Vertical reduction requires the stage 2 def2-TZVPD reference energy.")
+        # Absent "level" means a pre-existing stage2 result computed before the
+        # level tag was introduced; those were always the final-tier energy, so
+        # default to "final" for backward compatibility rather than rejecting them.
+        if str(settings.get("level", "final")) != "final":
+            raise RuntimeError(
+                "Vertical reduction requires the stage 2 final-energy (level='final') reference energy."
+            )
 
         xyz_path = str(frontier_result["optimized_xyz_path"])
         elems, xyz = read_xyz(xyz_path)
@@ -74,10 +82,17 @@ def vertical_reduction_qm1(
         if spin_override is not None:
             target_state["spin"] = int(spin_override)
             target_state["spin_source"] = "command_line_override"
-        expected_charge = int(frontier_result["reference_state"]["charge"]) - 1
+        reference_charge = int(frontier_result["reference_state"]["charge"])
+        expected_charge = reference_charge - 1
         if int(target_state["charge"]) != expected_charge:
             raise ValueError(
                 f"Reduction state must be Q-1={expected_charge}, got {target_state['charge']}"
+            )
+        if is_extremizing_direction(reference_charge, "reduction") and not allow_extreme_charge:
+            raise RuntimeError(
+                f"Reducing a cluster with reference charge Q={reference_charge} drives it to "
+                f"Q={expected_charge}, further from neutral; this fragile direction is disabled "
+                "by default. Pass --allow-extreme-charge to run it anyway."
             )
 
         mol = build_mol(
@@ -127,6 +142,7 @@ def vertical_reduction_qm1(
             "wall_time_sec": time.time() - started_at,
         }
         atomic_write_json(json_path, result)
+        append_catalog_entry(output_dir, result, json_path)
         return result
     except Exception as exc:
         failed = result_failure(
@@ -137,6 +153,7 @@ def vertical_reduction_qm1(
             exc,
         )
         atomic_write_json(json_path, failed)
+        append_catalog_entry(output_dir, failed, json_path)
         raise
 
 
@@ -171,6 +188,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Lebedev grid order for PCM cavity discretization (default: 29).",
     )
+    parser.add_argument(
+        "--allow-extreme-charge",
+        action="store_true",
+        help=(
+            "Allow reducing an already-anionic cluster (Q<0). Disabled by default "
+            "because it is the fragile, poorly-convergent direction."
+        ),
+    )
     return parser
 
 
@@ -186,6 +211,7 @@ def main() -> None:
         pcm_method=args.pcm_method,
         pcm_eps=args.pcm_eps,
         pcm_lebedev_order=args.pcm_lebedev_order,
+        allow_extreme_charge=args.allow_extreme_charge,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

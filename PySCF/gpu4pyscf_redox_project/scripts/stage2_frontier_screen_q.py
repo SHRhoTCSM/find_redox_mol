@@ -26,6 +26,7 @@ from redox_common import (
     prepare_result_layout,
     HARTREE2EV,
     SCHEMA_VERSION,
+    append_catalog_entry,
     atomic_write_json,
     build_mol,
     geometry_sha256,
@@ -39,6 +40,11 @@ from redox_common import (
     to_cpu_array,
 )
 
+# "level": "final" marks this as the large-basis final-energy tier that
+# stages 3/4/5 require before reusing reference_energy_hartree. Stages 3/4/5
+# check this tag (not a literal basis-name match) so xc/basis can be
+# overridden via --xc/--basis without needing a separate duplicated codebase
+# per method (see PySCF_B3LYP_6-311Gdp/).
 FRONTIER_SETTINGS: Dict[str, Any] = {
     "xc": "wb97x-d3bj",
     "basis": "def2-tzvpd",
@@ -47,6 +53,7 @@ FRONTIER_SETTINGS: Dict[str, Any] = {
     "max_cycle": 100,
     "solvent": "IEF-PCM",
     "solvent_eps": 18.5,
+    "level": "final",
 }
 
 
@@ -221,6 +228,8 @@ def frontier_screen_q(
     pcm_method: Optional[str] = None,
     pcm_eps: Optional[float] = None,
     pcm_lebedev_order: Optional[int] = None,
+    xc: Optional[str] = None,
+    basis: Optional[str] = None,
 ) -> Dict[str, Any]:
     started_at = time.time()
     opt_result = load_json(opt_json)
@@ -232,6 +241,10 @@ def frontier_screen_q(
     settings = dict(FRONTIER_SETTINGS)
     if solvent_eps is not None:
         settings["solvent_eps"] = float(solvent_eps)
+    if xc is not None:
+        settings["xc"] = str(xc)
+    if basis is not None:
+        settings["basis"] = str(basis)
 
     method = dict(settings)
     method["solvent_model"] = solvent_model
@@ -302,12 +315,14 @@ def frontier_screen_q(
             "wall_time_sec": time.time() - started_at,
         }
         atomic_write_json(json_path, result)
+        append_catalog_entry(output_dir, result, json_path)
         return result
     except Exception as exc:
         failed = result_failure(
             "stage2_frontier_screen_q", tag, str(Path(opt_json).resolve()), started_at, exc
         )
         atomic_write_json(json_path, failed)
+        append_catalog_entry(output_dir, failed, json_path)
         raise
 
 
@@ -321,6 +336,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     parser.add_argument("--solvent-eps", type=float, default=None)
     parser.add_argument("--window", type=int, default=3)
+    parser.add_argument(
+        "--xc",
+        default=None,
+        help=f"Exchange-correlation functional (default: {FRONTIER_SETTINGS['xc']!r}).",
+    )
+    parser.add_argument(
+        "--basis",
+        default=None,
+        help=(
+            f"Basis set (default: {FRONTIER_SETTINGS['basis']!r}). Use this instead of "
+            "duplicating the project directory to run a different xc/basis condition."
+        ),
+    )
     parser.add_argument(
         "--solvent-model",
         choices=["smd", "pcm"],
@@ -359,6 +387,8 @@ def main() -> None:
         pcm_method=args.pcm_method,
         pcm_eps=args.pcm_eps,
         pcm_lebedev_order=args.pcm_lebedev_order,
+        xc=args.xc,
+        basis=args.basis,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

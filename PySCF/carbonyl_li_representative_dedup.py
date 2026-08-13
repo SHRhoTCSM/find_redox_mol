@@ -65,7 +65,14 @@ carbonyl_li_representative_dedup.py
 ----
 결과 CSV는 다음 컬럼을 갖는다.
     metadata_file, cluster_file, composition, carbonyl_pattern,
-    n_duplicates_removed, carbonyl_li_distance_detail
+    n_duplicates_removed, carbonyl_li_distance_detail,
+    merged_metadata_files, merged_cluster_files
+
+`merged_metadata_files`/`merged_cluster_files`는 이 대표 구조로 통합되어 사라진
+나머지 row들의 metadata_file/cluster_file 경로를 세미콜론(`;`)으로 구분해 기록한다
+(대표 구조 자신은 포함하지 않음). 그룹에 대표 구조 하나만 있으면(=중복이 없으면)
+빈 문자열이다. 이 기록으로 나중에 "어떤 파일이 어느 대표 구조로 대리되었는지"를
+역추적할 수 있다.
 
 `metadata_file`/`cluster_file` 컬럼 이름은 기존 `over_threshold_..._xyz.csv`와
 동일하게 유지했다. `gpu4pyscf_redox_project/scripts/run_redox_pipeline.py`의
@@ -113,7 +120,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--center-name",
         default="Li",
-        help='거리 기준이 되는 양이온 fragment 이름 (기본: "Li")',
+        help=(
+            '거리 기준이 되는 중심 fragment 이름 (기본: "Li"). 단원자 양이온(Li)뿐 '
+            "아니라 PF6/TFSI 같은 다원자 음이온을 중심으로 지정해도 되며, 이 경우 "
+            "해당 fragment의 center of geometry를 기준점으로 사용한다."
+        ),
     )
     parser.add_argument(
         "--carbonyl-bond-cutoff",
@@ -228,14 +239,26 @@ def find_center_position(
     coords: Sequence[tuple[float, float, float]],
     center_name: str,
 ) -> tuple[float, float, float] | None:
-    """중심 양이온(기본 Li) fragment의 좌표를 찾는다. 정확히 1개의 원자로 구성된
-    center_name fragment가 있어야 한다 (mix_all_near_equal 데이터셋에서 확인된
-    구조: Li fragment는 항상 atom_indices가 1개짜리 리스트)."""
+    """중심 fragment(center_name)의 대표 좌표를 찾는다.
+
+    center_name이 Li 같은 단원자 양이온이면 그 원자 좌표 자체를, PF6/TFSI 같은
+    다원자 음이온이면 fragment에 속한 모든 원자의 center of geometry(COG)를
+    반환한다. 이전에는 정확히 1개 원자로 구성된 fragment만 인정했기 때문에
+    (원래 mix_all_near_equal 데이터셋의 Li fragment가 항상 단원자였던 데 맞춘
+    가정), extract_clusters_radius.py의 --center-molecule로 PF6 등 다원자
+    음이온을 중심으로 잡은 데이터에서는 이 함수가 항상 None을 반환해 모든 row가
+    carbonyl 분류 없이 "NO_CARBONYL"로 뭉개지는 문제가 있었다.
+    """
     for fragment in fragments:
         if fragment.get("name") == center_name:
             atom_indices = fragment.get("atom_indices") or []
-            if len(atom_indices) == 1:
-                return coords[atom_indices[0]]
+            if not atom_indices:
+                continue
+            xs = [coords[i][0] for i in atom_indices]
+            ys = [coords[i][1] for i in atom_indices]
+            zs = [coords[i][2] for i in atom_indices]
+            n = len(atom_indices)
+            return (sum(xs) / n, sum(ys) / n, sum(zs) / n)
     return None
 
 
@@ -358,7 +381,8 @@ def main() -> int:
             if li_pos is None:
                 warnings.append(
                     f"WARN {r['metadata_file']}: center fragment '{args.center_name}' "
-                    "not found (single-atom fragment expected); carbonyl 분류를 건너뜁니다."
+                    "not found (no fragment with that name, or it has no atom_indices); "
+                    "carbonyl 분류를 건너뜁니다."
                 )
             else:
                 # fragment 이름별로 neighbor/away 라벨을 모은다. 같은 이름의
@@ -434,6 +458,10 @@ def main() -> int:
         # parsed_records를 frame 오름차순으로 미리 정렬했으므로 items[0]이
         # 가장 먼저 등장한(=frame이 가장 작은) row, 즉 대표 구조가 된다.
         representative = items[0]
+        # items[1:]는 대표 구조로 통합되어 사라진 나머지 row들이다. 어떤 파일이
+        # 어느 대표 구조로 대리되었는지 나중에 추적할 수 있도록 그 경로들을
+        # 세미콜론으로 구분해 그대로 남긴다.
+        duplicates = items[1:]
         representative_rows.append(
             {
                 "metadata_file": representative["metadata_file"],
@@ -442,6 +470,8 @@ def main() -> int:
                 "carbonyl_pattern": carbonyl_pattern,
                 "n_duplicates_removed": len(items) - 1,
                 "carbonyl_li_distance_detail": representative["carbonyl_detail"],
+                "merged_metadata_files": ";".join(d["metadata_file"] for d in duplicates),
+                "merged_cluster_files": ";".join(d["cluster_file"] for d in duplicates),
                 "counts": representative["counts"],
             }
         )
@@ -465,6 +495,8 @@ def main() -> int:
         "carbonyl_pattern",
         "n_duplicates_removed",
         "carbonyl_li_distance_detail",
+        "merged_metadata_files",
+        "merged_cluster_files",
     ]
     with args.output_csv.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)

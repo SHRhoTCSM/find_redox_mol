@@ -37,6 +37,7 @@ from redox_common import (
     PROJECT_ROOT,
     atomic_write_json,
     file_sha256,
+    is_extremizing_direction,
     load_json,
     normalize_metadata,
     settings_signature,
@@ -317,17 +318,48 @@ def limit_ranked(
     return ranked[:count]
 
 
+def _reference_charge(frontier: Mapping[str, Any]) -> Optional[int]:
+    try:
+        return int(frontier["reference_state"]["charge"])
+    except Exception:
+        return None
+
+
+def _direction_allowed(
+    reference_charge: Optional[int], mode: str, allow_extreme: bool, force_safe: bool
+) -> bool:
+    """Whether ``mode`` should run for a job of this reference charge.
+
+    ``force_safe`` (adiabatic-mode 'safe') never runs the extremizing direction.
+    Otherwise the extremizing direction runs only when ``allow_extreme`` is set.
+    Unknown charge is treated as safe so a malformed record is not silently
+    dropped by this gate (other validation still applies downstream).
+    """
+    if reference_charge is None:
+        return True
+    if not is_extremizing_direction(reference_charge, mode):
+        return True
+    if force_safe:
+        return False
+    return allow_extreme
+
+
 def select_vertical_reduction(
     jobs: Sequence[ClusterJob],
     project_root: Path,
     fraction: float,
     top_n: Optional[int],
     lumo_max: Optional[float],
+    allow_extreme_charge: bool = False,
 ) -> List[Tuple[ClusterJob, float]]:
     records: List[Tuple[ClusterJob, float]] = []
     for job in jobs:
         frontier = safe_load(stage_paths(project_root, job.tag)["frontier_json"])
         if not is_success(frontier):
+            continue
+        if not _direction_allowed(
+            _reference_charge(frontier), "reduction", allow_extreme_charge, force_safe=False
+        ):
             continue
         try:
             lumo = float(frontier["frontier"]["global"]["lumo"]["energy_eV"])
@@ -345,11 +377,16 @@ def select_vertical_oxidation(
     fraction: float,
     top_n: Optional[int],
     homo_min: Optional[float],
+    allow_extreme_charge: bool = False,
 ) -> List[Tuple[ClusterJob, float]]:
     records: List[Tuple[ClusterJob, float]] = []
     for job in jobs:
         frontier = safe_load(stage_paths(project_root, job.tag)["frontier_json"])
         if not is_success(frontier):
+            continue
+        if not _direction_allowed(
+            _reference_charge(frontier), "oxidation", allow_extreme_charge, force_safe=False
+        ):
             continue
         try:
             homo = float(frontier["frontier"]["global"]["homo"]["energy_eV"])
@@ -367,11 +404,17 @@ def select_adiabatic_reduction(
     fraction: float,
     top_n: Optional[int],
     ea_min: Optional[float],
+    allow_extreme_charge: bool = False,
+    force_safe: bool = False,
 ) -> List[Tuple[ClusterJob, float]]:
     records: List[Tuple[ClusterJob, float]] = []
     for job in jobs:
         result = safe_load(stage_paths(project_root, job.tag)["vertical_reduction_json"])
         if not is_success(result):
+            continue
+        if not _direction_allowed(
+            _reference_charge(result), "reduction", allow_extreme_charge, force_safe
+        ):
             continue
         try:
             ea = float(result["vertical_ea_eV"])
@@ -389,11 +432,17 @@ def select_adiabatic_oxidation(
     fraction: float,
     top_n: Optional[int],
     ip_max: Optional[float],
+    allow_extreme_charge: bool = False,
+    force_safe: bool = False,
 ) -> List[Tuple[ClusterJob, float]]:
     records: List[Tuple[ClusterJob, float]] = []
     for job in jobs:
         result = safe_load(stage_paths(project_root, job.tag)["vertical_oxidation_json"])
         if not is_success(result):
+            continue
+        if not _direction_allowed(
+            _reference_charge(result), "oxidation", allow_extreme_charge, force_safe
+        ):
             continue
         try:
             ip = float(result["vertical_ip_eV"])
@@ -412,6 +461,8 @@ def select_adiabatic_from_frontier(
     top_n: Optional[int],
     lumo_max: Optional[float],
     homo_min: Optional[float],
+    allow_extreme_charge: bool = False,
+    force_safe: bool = False,
 ) -> List[Tuple[ClusterJob, float]]:
     """Stage 3/4 없이 stage 2 성공만으로 stage 5 후보를 고른다."""
     records: List[Tuple[ClusterJob, float]] = []
@@ -419,6 +470,10 @@ def select_adiabatic_from_frontier(
     for job in jobs:
         frontier = safe_load(stage_paths(project_root, job.tag)["frontier_json"])
         if not is_success(frontier):
+            continue
+        if not _direction_allowed(
+            _reference_charge(frontier), mode, allow_extreme_charge, force_safe
+        ):
             continue
         try:
             orbital = "lumo" if mode == "reduction" else "homo"
@@ -485,6 +540,21 @@ def cap_records(records: Sequence[Any], max_jobs: Optional[int]) -> Sequence[Any
     return records[:max_jobs]
 
 
+def xc_basis_command_args(args: argparse.Namespace) -> List[str]:
+    """--xc/--basis 오버라이드를 각 stage 스크립트에 전달할 CLI 인자로 변환한다.
+
+    이 두 옵션은 xc/basis가 다른 계산조건(예: B3LYP/6-311++G(d,p))을 별도
+    디렉토리 트리(PySCF_B3LYP_6-311Gdp/)로 복제하지 않고 같은 코드베이스에서
+    돌리기 위한 것이다.
+    """
+    extra: List[str] = []
+    if args.xc is not None:
+        extra.extend(["--xc", str(args.xc)])
+    if args.basis is not None:
+        extra.extend(["--basis", str(args.basis)])
+    return extra
+
+
 def solvent_model_command_args(args: argparse.Namespace) -> List[str]:
     """--solvent-model/--pcm-* 옵션을 각 stage 스크립트에 전달할 CLI 인자로 변환한다."""
     extra: List[str] = ["--solvent-model", args.solvent_model]
@@ -530,6 +600,12 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     if args.solvent_eps is not None:
         expected_opt_settings["solvent_eps"] = float(args.solvent_eps)
         expected_frontier_settings["solvent_eps"] = float(args.solvent_eps)
+    if args.xc is not None:
+        expected_opt_settings["xc"] = str(args.xc)
+        expected_frontier_settings["xc"] = str(args.xc)
+    if args.basis is not None:
+        expected_opt_settings["basis"] = str(args.basis)
+        expected_frontier_settings["basis"] = str(args.basis)
     expected_opt_signature = settings_signature(expected_opt_settings)
     expected_frontier_signature = settings_signature(expected_frontier_settings)
 
@@ -592,6 +668,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             if args.solvent_eps is not None:
                 command.extend(["--solvent-eps", str(args.solvent_eps)])
             command.extend(solvent_model_command_args(args))
+            command.extend(xc_basis_command_args(args))
             if args.no_trajectory:
                 command.append("--no-trajectory")
             driver_log = project_root / "pipeline" / "logs" / "01_opt" / f"{job.tag}.log"
@@ -646,6 +723,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             if args.solvent_eps is not None:
                 command.extend(["--solvent-eps", str(args.solvent_eps)])
             command.extend(solvent_model_command_args(args))
+            command.extend(xc_basis_command_args(args))
             driver_log = project_root / "pipeline" / "logs" / "02_frontier" / f"{job.tag}.log"
             rc = run_command(
                 command, driver_log, args.dry_run,
@@ -668,6 +746,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             fraction=args.vertical_reduction_fraction,
             top_n=args.vertical_reduction_top_n,
             lumo_max=args.lumo_max,
+            allow_extreme_charge=args.allow_extreme_charge,
         )
         selected: List[Tuple[ClusterJob, float]] = []
         skipped = 0
@@ -697,6 +776,8 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 args.device,
             ]
             command.extend(solvent_model_command_args(args))
+            if args.allow_extreme_charge:
+                command.append("--allow-extreme-charge")
             driver_log = project_root / "pipeline" / "logs" / "03_vertical_reduction" / f"{job.tag}.log"
             rc = run_command(
                 command, driver_log, args.dry_run,
@@ -720,6 +801,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             fraction=args.vertical_oxidation_fraction,
             top_n=args.vertical_oxidation_top_n,
             homo_min=args.homo_min,
+            allow_extreme_charge=args.allow_extreme_charge,
         )
         selected = []
         skipped = 0
@@ -749,6 +831,8 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 args.device,
             ]
             command.extend(solvent_model_command_args(args))
+            if args.allow_extreme_charge:
+                command.append("--allow-extreme-charge")
             driver_log = project_root / "pipeline" / "logs" / "04_vertical_oxidation" / f"{job.tag}.log"
             rc = run_command(
                 command, driver_log, args.dry_run,
@@ -766,13 +850,22 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         atomic_write_json(summary_path, summary)
 
     if 5 in stages and args.adiabatic_mode != "none":
-        modes = [args.adiabatic_mode] if args.adiabatic_mode in {"reduction", "oxidation"} else ["reduction", "oxidation"]
+        # "safe" (default) and "both" both consider each direction; "safe"
+        # additionally refuses the charge-extremizing direction per job
+        # (force_safe), so Q>0 gets reduction, Q<0 gets oxidation, Q==0 gets both.
+        force_safe = args.adiabatic_mode == "safe"
+        if args.adiabatic_mode in {"reduction", "oxidation"}:
+            modes = [args.adiabatic_mode]
+        else:  # "both" or "safe"
+            modes = ["reduction", "oxidation"]
         for mode in modes:
             if args.adiabatic_source == "frontier":
                 ranked = select_adiabatic_from_frontier(
                     jobs, project_root, mode,
                     args.adiabatic_fraction, args.adiabatic_top_n,
                     args.lumo_max, args.homo_min,
+                    allow_extreme_charge=args.allow_extreme_charge,
+                    force_safe=force_safe,
                 )
                 ranking_name = (
                     "lowest_global_LUMO_first" if mode == "reduction"
@@ -783,14 +876,18 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
             elif mode == "reduction":
                 ranked = select_adiabatic_reduction(
-                    jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ea_min
+                    jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ea_min,
+                    allow_extreme_charge=args.allow_extreme_charge,
+                    force_safe=force_safe,
                 )
                 output_key = "adiabatic_reduction_json"
                 energy_key = "adiabatic_ea_eV"
                 ranking_name = "largest_vertical_EA_first"
             else:
                 ranked = select_adiabatic_oxidation(
-                    jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ip_max
+                    jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ip_max,
+                    allow_extreme_charge=args.allow_extreme_charge,
+                    force_safe=force_safe,
                 )
                 output_key = "adiabatic_oxidation_json"
                 energy_key = "adiabatic_ip_eV"
@@ -826,6 +923,12 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     args.adiabatic_opt_level,
                 ]
                 command.extend(solvent_model_command_args(args))
+                if args.adiabatic_opt_level == "low":
+                    # stage 5 ignores --xc/--basis when --opt-level high (it inherits
+                    # stage 2's method there), so only pass them through for "low".
+                    command.extend(xc_basis_command_args(args))
+                if args.allow_extreme_charge:
+                    command.append("--allow-extreme-charge")
                 if args.no_trajectory:
                     command.append("--no-trajectory")
                 driver_log = project_root / "pipeline" / "logs" / "05_adiabatic" / f"{job.tag}.{mode}.log"
@@ -889,6 +992,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--solvent-eps", type=float, default=None)
     parser.add_argument("--frontier-window", type=int, default=3)
     parser.add_argument(
+        "--xc",
+        default=None,
+        help=(
+            "Exchange-correlation functional override passed through to stage 1/2 "
+            "(and stage 5 when --adiabatic-opt-level low). Use this instead of a "
+            "separate duplicated project tree (e.g. PySCF_B3LYP_6-311Gdp/) to run a "
+            "different xc/basis condition; default: OPT_SETTINGS/FRONTIER_SETTINGS in "
+            "redox_common.py."
+        ),
+    )
+    parser.add_argument(
+        "--basis",
+        default=None,
+        help=(
+            "Basis set override passed through to stage 1/2 (and stage 5 when "
+            "--adiabatic-opt-level low); default: OPT_SETTINGS/FRONTIER_SETTINGS in "
+            "redox_common.py."
+        ),
+    )
+    parser.add_argument(
         "--solvent-model",
         choices=["smd", "pcm"],
         default="smd",
@@ -929,8 +1052,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument(
         "--adiabatic-mode",
-        choices=["reduction", "oxidation", "both", "none"],
-        default="reduction",
+        choices=["safe", "reduction", "oxidation", "both", "none"],
+        default="safe",
+        help=(
+            "safe (default): run only the non-extremizing direction per cluster "
+            "(Q>0 -> reduction, Q<0 -> oxidation, Q==0 -> both). "
+            "reduction/oxidation: force that direction. both: run both directions. "
+            "none: skip stage 5. The extremizing direction still requires "
+            "--allow-extreme-charge except under 'safe', which never runs it."
+        ),
     )
     parser.add_argument("--adiabatic-fraction", type=float, default=0.05)
     parser.add_argument("--adiabatic-top-n", type=int, default=None)
@@ -939,6 +1069,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--adiabatic-opt-level", choices=["low", "high"], default="low")
 
     parser.add_argument("--force", action="store_true", help="Recalculate even current successful outputs")
+    parser.add_argument(
+        "--allow-extreme-charge",
+        action="store_true",
+        help=(
+            "Allow the charge-extremizing redox direction (reducing an anion Q<0 or "
+            "oxidizing a cation Q>0) in stages 3/4/5. Disabled by default because it "
+            "is the fragile, poorly-convergent direction prone to fragmentation. Has "
+            "no effect under --adiabatic-mode safe, which never runs it."
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing them")
     parser.add_argument("--stop-on-error", action="store_true")
     parser.add_argument(

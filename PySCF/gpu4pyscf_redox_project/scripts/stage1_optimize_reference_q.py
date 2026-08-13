@@ -13,15 +13,16 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
-from pyscf.geomopt.geometric_solver import optimize
 
 from redox_common import (
     OPT_SETTINGS,
     SCHEMA_VERSION,
+    append_catalog_entry,
     atomic_write_json,
     build_mol,
     default_stage_output_dir,
     file_sha256,
+    fragment_integrity_report,
     geometry_sha256,
     load_json,
     make_mf,
@@ -29,6 +30,7 @@ from redox_common import (
     normalize_metadata,
     prepare_result_layout,
     result_failure,
+    run_geometry_optimization,
     settings_signature,
     write_xyz,
 )
@@ -45,6 +47,8 @@ def optimize_reference_q(
     pcm_eps: Optional[float] = None,
     pcm_lebedev_order: Optional[int] = None,
     save_trajectory: bool = True,
+    xc: Optional[str] = None,
+    basis: Optional[str] = None,
 ) -> Dict[str, Any]:
     started_at = time.time()
     raw_metadata = load_json(metadata_json)
@@ -61,6 +65,10 @@ def optimize_reference_q(
         settings["max_geometry_steps"] = int(maxsteps)
     if solvent_eps is not None:
         settings["solvent_eps"] = float(solvent_eps)
+    if xc is not None:
+        settings["xc"] = str(xc)
+    if basis is not None:
+        settings["basis"] = str(basis)
 
     try:
         elems = list(normalized["elements"])
@@ -87,7 +95,7 @@ def optimize_reference_q(
         trajectory_callback = (
             make_trajectory_callback(trajectory_xyz_path, tag) if save_trajectory else None
         )
-        mol_opt = optimize(
+        mol_opt, geometry_optimization_info = run_geometry_optimization(
             mf,
             maxsteps=int(settings["max_geometry_steps"]),
             callback=trajectory_callback,
@@ -110,6 +118,7 @@ def optimize_reference_q(
         elems_opt = [mol_opt.atom_symbol(i) for i in range(mol_opt.natm)]
         xyz_opt = np.asarray(mol_opt.atom_coords(unit="Angstrom"), dtype=float)
         geom_hash = geometry_sha256(elems_opt, xyz_opt)
+        integrity = fragment_integrity_report(elems, xyz, xyz_opt)
         write_xyz(
             xyz_path,
             elems_opt,
@@ -138,6 +147,8 @@ def optimize_reference_q(
                 str(trajectory_xyz_path.resolve()) if save_trajectory else None
             ),
             "geometry_sha256": geom_hash,
+            "geometry_optimization": geometry_optimization_info,
+            "integrity": integrity,
             "elements": elems_opt,
             "method": method,
             "method_signature": settings_signature(method),
@@ -148,6 +159,7 @@ def optimize_reference_q(
             "wall_time_sec": time.time() - started_at,
         }
         atomic_write_json(json_path, result)
+        append_catalog_entry(output_dir, result, json_path)
         return result
     except Exception as exc:
         failed = result_failure(
@@ -155,6 +167,7 @@ def optimize_reference_q(
         )
         failed["output_json_path"] = str(json_path.resolve())
         atomic_write_json(json_path, failed)
+        append_catalog_entry(output_dir, failed, json_path)
         raise
 
 
@@ -171,6 +184,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     parser.add_argument("--solvent-eps", type=float, default=None)
     parser.add_argument("--maxsteps", type=int, default=None)
+    parser.add_argument(
+        "--xc",
+        default=None,
+        help=f"Exchange-correlation functional (default: {OPT_SETTINGS['xc']!r}).",
+    )
+    parser.add_argument(
+        "--basis",
+        default=None,
+        help=(
+            f"Basis set (default: {OPT_SETTINGS['basis']!r}). Use this instead of "
+            "duplicating the project directory to run a different xc/basis condition."
+        ),
+    )
     parser.add_argument(
         "--solvent-model",
         choices=["smd", "pcm"],
@@ -215,6 +241,8 @@ def main() -> None:
         pcm_eps=args.pcm_eps,
         pcm_lebedev_order=args.pcm_lebedev_order,
         save_trajectory=not args.no_trajectory,
+        xc=args.xc,
+        basis=args.basis,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

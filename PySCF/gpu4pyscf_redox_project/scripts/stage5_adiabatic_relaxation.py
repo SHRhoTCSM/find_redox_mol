@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
-from pyscf.geomopt.geometric_solver import optimize
 
 from redox_common import (
     default_stage_output_dir,
@@ -29,15 +28,19 @@ from redox_common import (
     HARTREE2EV,
     OPT_SETTINGS,
     SCHEMA_VERSION,
+    append_catalog_entry,
     atomic_write_json,
     build_mol,
     file_sha256,
+    fragment_integrity_report,
     geometry_sha256,
+    is_extremizing_direction,
     load_json,
     make_mf,
     make_trajectory_callback,
     read_xyz,
     result_failure,
+    run_geometry_optimization,
     run_scf_with_retry,
     settings_signature,
     spin_square_summary,
@@ -60,6 +63,9 @@ def adiabatic_relaxation(
     pcm_eps: Optional[float] = None,
     pcm_lebedev_order: Optional[int] = None,
     save_trajectory: bool = True,
+    xc: Optional[str] = None,
+    basis: Optional[str] = None,
+    allow_extreme_charge: bool = False,
 ) -> Dict[str, Any]:
     if mode not in {"reduction", "oxidation"}:
         raise ValueError("mode must be 'reduction' or 'oxidation'")
@@ -91,8 +97,13 @@ def adiabatic_relaxation(
         final_signature = str(frontier_result["reference_energy_method_signature"])
         if settings_signature(final_settings) != final_signature:
             raise RuntimeError("Stage 2 reference-energy method signature is internally inconsistent.")
-        if str(final_settings.get("basis", "")).lower() != "def2-tzvpd":
-            raise RuntimeError("Adiabatic final energy requires the stage 2 def2-TZVPD reference energy.")
+        # Absent "level" means a pre-existing stage2 result computed before the
+        # level tag was introduced; those were always the final-tier energy, so
+        # default to "final" for backward compatibility rather than rejecting them.
+        if str(final_settings.get("level", "final")) != "final":
+            raise RuntimeError(
+                "Adiabatic final energy requires the stage 2 final-energy (level='final') reference energy."
+            )
 
         if initial_geometry == "raw_input":
             opt_result = load_json(str(frontier_result["input_opt_json"]))
@@ -118,18 +129,32 @@ def adiabatic_relaxation(
         if spin_override is not None:
             target_state["spin"] = int(spin_override)
             target_state["spin_source"] = "command_line_override"
-        expected_charge = int(frontier_result["reference_state"]["charge"]) + (-1 if mode == "reduction" else 1)
+        reference_charge = int(frontier_result["reference_state"]["charge"])
+        expected_charge = reference_charge + (-1 if mode == "reduction" else 1)
         if int(target_state["charge"]) != expected_charge:
             raise ValueError(
                 f"{mode} state must have charge {expected_charge}, got {target_state['charge']}"
+            )
+        if is_extremizing_direction(reference_charge, mode) and not allow_extreme_charge:
+            raise RuntimeError(
+                f"{mode} of a cluster with reference charge Q={reference_charge} pushes the "
+                f"charge further from neutral (Q={expected_charge}); this is the fragile, "
+                "poorly-convergent direction and is disabled by default. Pass "
+                "--allow-extreme-charge to run it anyway."
             )
 
         if opt_level == "low":
             optimization_settings = dict(OPT_SETTINGS)
             optimization_settings["solvent_eps"] = float(final_settings.get("solvent_eps", 18.5))
+            # --xc/--basis only apply to the low-level relaxation step; opt_level
+            # "high" already inherits stage 2's own xc/basis via final_settings.
+            if xc is not None:
+                optimization_settings["xc"] = str(xc)
+            if basis is not None:
+                optimization_settings["basis"] = str(basis)
         else:
             optimization_settings = dict(final_settings)
-            optimization_settings["max_geometry_steps"] = 100
+            optimization_settings["max_geometry_steps"] = 200
         if maxsteps is not None:
             optimization_settings["max_geometry_steps"] = int(maxsteps)
 
@@ -154,14 +179,19 @@ def adiabatic_relaxation(
         trajectory_callback = (
             make_trajectory_callback(trajectory_xyz_path, tag) if save_trajectory else None
         )
-        mol_relaxed = optimize(
+        mol_relaxed, geometry_optimization_info = run_geometry_optimization(
             mf_target_opt,
-            maxsteps=int(optimization_settings.get("max_geometry_steps", 100)),
+            maxsteps=int(optimization_settings.get("max_geometry_steps", 200)),
             callback=trajectory_callback,
         )
         elems_relaxed = [mol_relaxed.atom_symbol(index) for index in range(mol_relaxed.natm)]
         xyz_relaxed = np.asarray(mol_relaxed.atom_coords(unit="Angstrom"), dtype=float)
         relaxed_geom_hash = geometry_sha256(elems_relaxed, xyz_relaxed)
+        # Compare covalent connectivity of the reference-Q geometry against the
+        # relaxed target-state geometry: reduction/oxidation can drive real bond
+        # cleavage (e.g. PF6- + e- -> PF5 + F-), and a fragmented structure can
+        # still converge cleanly, so record an intact flag for later filtering.
+        integrity = fragment_integrity_report(elems, xyz, xyz_relaxed)
         write_xyz(
             xyz_path,
             elems_relaxed,
@@ -215,6 +245,8 @@ def adiabatic_relaxation(
                 str(trajectory_xyz_path.resolve()) if save_trajectory else None
             ),
             "relaxed_geometry_sha256": relaxed_geom_hash,
+            "geometry_optimization": geometry_optimization_info,
+            "integrity": integrity,
             "reference_state": frontier_result["reference_state"],
             "target_state": target_state,
             "reference_energy_hartree": reference_energy,
@@ -239,6 +271,7 @@ def adiabatic_relaxation(
             "wall_time_sec": time.time() - started_at,
         }
         atomic_write_json(json_path, result)
+        append_catalog_entry(output_dir, result, json_path)
         return result
     except Exception as exc:
         failed = result_failure(
@@ -250,6 +283,7 @@ def adiabatic_relaxation(
         )
         failed["mode"] = mode
         atomic_write_json(json_path, failed)
+        append_catalog_entry(output_dir, failed, json_path)
         raise
 
 
@@ -271,6 +305,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--charge", type=int, default=None, help="Override target-state charge")
     parser.add_argument("--spin", type=int, default=None, help="Override target-state spin=2S")
     parser.add_argument("--maxsteps", type=int, default=None)
+    parser.add_argument(
+        "--xc",
+        default=None,
+        help=(
+            f"Exchange-correlation functional for the low-level relaxation step "
+            f"(default: {OPT_SETTINGS['xc']!r}); ignored when --opt-level high."
+        ),
+    )
+    parser.add_argument(
+        "--basis",
+        default=None,
+        help=(
+            f"Basis set for the low-level relaxation step (default: {OPT_SETTINGS['basis']!r}); "
+            "ignored when --opt-level high."
+        ),
+    )
     parser.add_argument(
         "--initial-geometry",
         choices=["stage1_optimized", "raw_input"],
@@ -309,6 +359,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable saving the geometry optimization trajectory XYZ file.",
     )
+    parser.add_argument(
+        "--allow-extreme-charge",
+        action="store_true",
+        help=(
+            "Allow the charge-extremizing direction (reducing an anion Q<0 or "
+            "oxidizing a cation Q>0). Disabled by default because it is the "
+            "fragile, poorly-convergent direction prone to fragmentation."
+        ),
+    )
     return parser
 
 
@@ -329,6 +388,9 @@ def main() -> None:
         pcm_eps=args.pcm_eps,
         pcm_lebedev_order=args.pcm_lebedev_order,
         save_trajectory=not args.no_trajectory,
+        xc=args.xc,
+        basis=args.basis,
+        allow_extreme_charge=args.allow_extreme_charge,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
