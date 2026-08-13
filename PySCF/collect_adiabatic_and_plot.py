@@ -36,6 +36,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -290,6 +291,30 @@ def stable_jitter(text: str, width: float = 0.18) -> float:
     return (unit - 0.5) * 2.0 * width
 
 
+COMPOSITION_SPECIES_ORDER = ["Li", "PF6", "EC", "EMC", "DMC", "DEC"]
+
+
+def composition_sort_key(composition: str) -> tuple:
+    counts = {species: 0 for species in COMPOSITION_SPECIES_ORDER}
+
+    for token in composition.split("_"):
+        for species in COMPOSITION_SPECIES_ORDER:
+            match = re.fullmatch(rf"(\d*){re.escape(species)}", token.strip())
+            if match:
+                counts[species] += int(match.group(1)) if match.group(1) else 1
+                break
+
+    return (
+        -counts["Li"],
+        -counts["PF6"],
+        -counts["EC"],
+        -counts["EMC"],
+        -counts["DMC"],
+        -counts["DEC"],
+        composition,
+    )
+
+
 def plot_adiabatic_distribution(
     rows: list[dict[str, Any]], modes: list[str], output_path: Path, dpi: int
 ) -> int:
@@ -321,7 +346,7 @@ def plot_adiabatic_distribution(
         raise ValueError("plot할 성공 adiabatic EA/IP 데이터가 없습니다.")
 
     # 알파벳 정렬로 실행마다 x축 순서가 바뀌지 않게 한다.
-    sorted_compositions = sorted(compositions)
+    sorted_compositions = sorted(compositions, key=composition_sort_key)
     positions = list(range(1, len(sorted_compositions) + 1))
 
     figure_width = max(11.0, 0.72 * len(sorted_compositions) + 3.0)
@@ -372,25 +397,23 @@ def plot_adiabatic_distribution(
             if values:
                 mean_value = fmean(values)
 
-                # point가 2개 이상이면 sample standard deviation 계산
-                # 1개뿐이면 std = 0으로 처리
-                std_value = stdev(values) if len(values) >= 2 else 0.0
-
-                axis.errorbar(
-                    x_index,
-                    mean_value,
-                    yerr=std_value,
-                    fmt="D",              # mean = diamond
-                    markersize=7,
-                    color="black",
-                    ecolor="black",
-                    elinewidth=1.5,
-                    capsize=4,
-                    capthick=1.5,
-                    markeredgecolor="white",
-                    markeredgewidth=0.6,
-                    zorder=4,
-                )
+                if len(values) >= 3:
+                    std_value = stdev(values)
+                    axis.errorbar(
+                        x_index,
+                        mean_value,
+                        yerr=std_value,
+                        fmt="D",              # mean = diamond
+                        markersize=7,
+                        color="black",
+                        ecolor="black",
+                        elinewidth=1.5,
+                        capsize=4,
+                        capthick=1.5,
+                        markeredgecolor="white",
+                        markeredgewidth=0.6,
+                        zorder=4,
+                    )
         axis.set_ylabel(ylabel)
         axis.grid(axis="y", color="#D1D5DB", linewidth=0.7, alpha=0.7)
         axis.set_axisbelow(True)
