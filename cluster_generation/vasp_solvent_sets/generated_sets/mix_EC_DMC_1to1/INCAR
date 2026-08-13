@@ -1,0 +1,37 @@
+SYSTEM = LiPF6 carbonate electrolyte NVT AIMD
+
+# Restart / electronic initialization
+ISTART = 0
+ICHARG = 2
+INIWAV = 1
+NWRITE = 2
+
+# Electronic relaxation
+ENCUT = 500
+PREC = Normal
+EDIFF = 1E-5
+NELM = 200
+ALGO = Fast
+LREAL = Auto
+ADDGRID = .FALSE.
+LWAVE = .FALSE.
+LCHARG = .FALSE.
+
+# Born-Oppenheimer molecular dynamics: 10 ps at 300 K
+IBRION = 0
+NSW = 10000
+POTIM = 1.0
+TEBEG = 300
+TEEND = 300
+MDALGO = 2
+SMASS = 0
+ISIF = 2
+ISYM = 0
+
+# Occupation / dispersion
+ISMEAR = 0
+SIGMA = 0.05
+IVDW = 12
+
+# Optional orbital projection; comment out to reduce output
+LORBIT = 11

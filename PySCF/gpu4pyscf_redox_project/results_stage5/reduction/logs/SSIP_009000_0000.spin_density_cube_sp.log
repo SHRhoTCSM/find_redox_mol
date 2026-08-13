@@ -1,0 +1,291 @@
+#INFO: **** input file is /home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/make_spin_density_cube.py ****
+#!/usr/bin/env python3
+"""Generate a reduced/oxidized-state spin-density cube from an existing stage-5 JSON.
+
+This utility is intended for calculations that finished before cube export was
+added to stage 5.  It does not repeat geometry optimization.  It reruns only
+the final single-point calculation using the exact method saved in the stage-5
+JSON, checks the recomputed energy against the stored value, and writes
+rho_alpha-rho_beta.
+"""
+
+from __future__ import annotations
+import os
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+from typing import Any, Dict
+
+from redox_common import (
+    SCHEMA_VERSION,
+    atomic_write_json,
+    build_mol,
+    geometry_sha256,
+    load_json,
+    make_mf,
+    read_xyz,
+    run_scf_with_retry,
+    settings_signature,
+    spin_square_summary,
+    write_spin_density_cube,
+)
+CUDA_COMPAT_DEFAULT = "/usr/local/cuda-12.8/compat"
+
+
+def build_subprocess_env(
+    cuda_compat: str | None = CUDA_COMPAT_DEFAULT,
+) -> dict[str, str]:
+
+    env = os.environ.copy()
+
+    if cuda_compat:
+        compat_path = Path(cuda_compat).expanduser().resolve()
+
+        if compat_path.is_dir():
+            current = env.get("LD_LIBRARY_PATH", "")
+
+            entries = [str(compat_path)]
+            if current:
+                entries.append(current)
+
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(entries)
+
+    env["PYTHONUTF8"] = "1"
+    env["OMP_NUM_THREADS"] = "6"
+    env["MKL_NUM_THREADS"] = "6"
+    env["NUMEXPR_NUM_THREADS"] = "6"
+    env["OPENBLAS_NUM_THREADS"] = "6"
+
+    return env
+
+def generate_from_stage5(
+    stage5_json: str,
+    *,
+    device: str = "gpu",
+    output_cube: str | None = None,
+    resolution_bohr: float = 0.25,
+    margin_bohr: float = 5.0,
+    energy_tolerance_hartree: float = 1e-6,
+) -> Dict[str, Any]:
+    started = time.time()
+    result = load_json(stage5_json)
+    if result.get("status") != "success":
+        raise RuntimeError(f"Stage-5 result is not successful: {stage5_json}")
+    if result.get("stage") != "stage5_adiabatic_relaxation":
+        raise ValueError(f"Not a stage-5 adiabatic result: {stage5_json}")
+
+    tag = str(result["tag"])
+    mode = str(result["mode"])
+    target_state = dict(result["target_state"])
+    if int(target_state["spin"]) == 0:
+        raise ValueError(
+            "The target state has spin=0. A spin-density cube would be identically zero."
+        )
+
+    settings = dict(result["final_energy_method"])
+    stored_signature = str(result["final_energy_method_signature"])
+    actual_signature = settings_signature(settings)
+    if actual_signature != stored_signature:
+        raise RuntimeError("Stored final-energy method signature is internally inconsistent.")
+
+    xyz_path = Path(str(result["relaxed_xyz_path"])).resolve()
+    elements, coordinates = read_xyz(xyz_path)
+    actual_geometry_hash = geometry_sha256(elements, coordinates)
+    if actual_geometry_hash != result.get("relaxed_geometry_sha256"):
+        raise RuntimeError("Relaxed XYZ geometry hash does not match the stage-5 JSON.")
+
+    stage5_path = Path(stage5_json).resolve()
+    mode_root = stage5_path.parent.parent
+    if output_cube is None:
+        cube_path = mode_root / "cube" / f"{tag}.adiabatic_{mode}_spin_density.cube"
+    else:
+        cube_path = Path(output_cube).expanduser().resolve()
+    cube_path.parent.mkdir(parents=True, exist_ok=True)
+
+    log_path = mode_root / "logs" / f"{tag}.spin_density_cube_sp.log"
+    mol = build_mol(
+        elements,
+        coordinates,
+        charge=int(target_state["charge"]),
+        spin=int(target_state["spin"]),
+        basis=str(settings["basis"]),
+        log_path=log_path,
+    )
+    mf = make_mf(
+        mol,
+        settings=settings,
+        device=device,
+        solvent_eps=float(settings.get("solvent_eps", 18.5)),
+    )
+    energy, scf_summary = run_scf_with_retry(mf)
+    stored_energy = float(result["target_relaxed_energy_hartree"])
+    energy_difference = float(energy - stored_energy)
+    energy_match = math.isfinite(energy_difference) and abs(energy_difference) <= float(
+        energy_tolerance_hartree
+    )
+    if not energy_match:
+        raise RuntimeError(
+            "Recomputed final SPE energy does not match the stored stage-5 value: "
+            f"delta={energy_difference:.3e} Ha, tolerance={energy_tolerance_hartree:.3e} Ha"
+        )
+
+    cube_summary = write_spin_density_cube(
+        mf,
+        cube_path,
+        resolution_bohr=resolution_bohr,
+        margin_bohr=margin_bohr,
+    )
+    summary: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "stage": "postprocess_spin_density_cube",
+        "tag": tag,
+        "status": "success",
+        "mode": mode,
+        "input_stage5_json": str(stage5_path),
+        "relaxed_xyz_path": str(xyz_path),
+        "relaxed_geometry_sha256": actual_geometry_hash,
+        "target_state": target_state,
+        "method": settings,
+        "method_signature": stored_signature,
+        "stored_energy_hartree": stored_energy,
+        "recomputed_energy_hartree": float(energy),
+        "energy_difference_hartree": energy_difference,
+        "energy_tolerance_hartree": float(energy_tolerance_hartree),
+        "scf": scf_summary,
+        "spin_square": spin_square_summary(mf),
+        "spin_density_cube": cube_summary,
+        "device": device,
+        "log_path": str(log_path.resolve()),
+        "wall_time_sec": time.time() - started,
+    }
+    sidecar = cube_path.with_suffix(cube_path.suffix + ".json")
+    atomic_write_json(sidecar, summary)
+    summary["sidecar_json_path"] = str(sidecar.resolve())
+    return summary
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage5_json", help="Existing *.adiabatic_reduction/oxidation.json")
+    parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    parser.add_argument("--output-cube", default=None)
+    parser.add_argument("--resolution-bohr", type=float, default=0.25)
+    parser.add_argument("--margin-bohr", type=float, default=5.0)
+    parser.add_argument("--energy-tolerance-hartree", type=float, default=1e-6)
+    return parser
+
+
+def main() -> None:
+    build_subprocess_env(CUDA_COMPAT_DEFAULT)
+    args = build_parser().parse_args()
+    summary = generate_from_stage5(
+        args.stage5_json,
+        device=args.device,
+        output_cube=args.output_cube,
+        resolution_bohr=args.resolution_bohr,
+        margin_bohr=args.margin_bohr,
+        energy_tolerance_hartree=args.energy_tolerance_hartree,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='ai-optimization02', release='5.15.0-177-generic', version='#187-Ubuntu SMP Sat Apr 11 22:54:33 UTC 2026', machine='x86_64')  Threads 128
+Python 3.12.13 | packaged by Anaconda, Inc. | (main, Mar 19 2026, 20:20:58) [GCC 14.3.0]
+numpy 2.2.6  scipy 1.17.1  h5py 3.16.0
+Date: Mon Aug  3 21:59:11 2026
+PySCF version 2.13.1
+PySCF path  /home/rhosh/.local/lib/python3.12/site-packages/pyscf
+
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 41
+[INPUT] num. electrons = 187
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 1
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 Li    -0.806993921400   0.683540507700  -0.399151568300 AA   -1.524997495635   1.291704354599  -0.754287146278 Bohr   0.0
+[INPUT]  2 C      1.188589283500   3.423991943200   3.416983872700 AA    2.246108220408   6.470407025365   6.457163691459 Bohr   0.0
+[INPUT]  3 C      0.685020784600   2.072966902300   3.930603537500 AA    1.294501672529   3.917339710635   7.427764190122 Bohr   0.0
+[INPUT]  4 C      0.726225433400   2.065755024200   1.653112477100 AA    1.372367173820   3.903711236182   3.123929834820 Bohr   0.0
+[INPUT]  5 H      0.467904104400   4.238796381700   3.560171556700 AA    0.884210609876   8.010164259210   6.727749198629 Bohr   0.0
+[INPUT]  6 H      2.166254745400   3.707248087300   3.820125372500 AA    4.093628184845   7.005683560815   7.218990715527 Bohr   0.0
+[INPUT]  7 H      1.469246208400   1.475434302100   4.410598346800 AA    2.776472943432   2.788166745758   8.334822920911 Bohr   0.0
+[INPUT]  8 H     -0.188298294300   2.148345208800   4.587286133800 AA   -0.355832205950   4.059784065654   8.668714447897 Bohr   0.0
+[INPUT]  9 O      1.331090044000   3.197574737700   1.995050194700 AA    2.515395630295   6.042540517081   3.770098472743 Bohr   0.0
+[INPUT] 10 O      0.284257784600   1.394934322600   2.716393340400 AA    0.537169361670   2.636043831470   5.133239459948 Bohr   0.0
+[INPUT] 11 O      0.602863593200   1.685561497100   0.511613270700 AA    1.139247081619   3.185249595631   0.966808963316 Bohr   0.0
+[INPUT] 12 C     -1.766005811100   0.582716409700  -5.417880562000 AA   -3.337267317369   1.101174422623 -10.238310437785 Bohr   0.0
+[INPUT] 13 C     -2.640043288100  -0.384498574500  -4.616584483200 AA   -4.988958771505  -0.726597001091  -8.724080304165 Bohr   0.0
+[INPUT] 14 C     -1.492574861300   0.975253319600  -3.194414742800 AA   -2.820557708268   1.842961676117  -6.036568992165 Bohr   0.0
+[INPUT] 15 H     -0.908549320200   0.096042087800  -5.899282620400 AA   -1.716909385838   0.181493242373 -11.148028483963 Bohr   0.0
+[INPUT] 16 H     -2.326905342900   1.173519534700  -6.149267212300 AA   -4.397213815868   2.217630522410 -11.620430898015 Bohr   0.0
+[INPUT] 17 H     -3.710863223000  -0.160610303800  -4.693124495100 AA   -7.012515177191  -0.303509486965  -8.868719964227 Bohr   0.0
+[INPUT] 18 H     -2.456881277100  -1.439558516000  -4.846592886600 AA   -4.642832734291  -2.720371335525  -9.158733192939 Bohr   0.0
+[INPUT] 19 O     -1.259154754400   1.479615873700  -4.400926254100 AA   -2.379457634260   2.796068770852  -8.316545314657 Bohr   0.0
+[INPUT] 20 O     -2.226454158300  -0.135910460900  -3.251649684600 AA   -4.207388588086  -0.256833548564  -6.144727356922 Bohr   0.0
+[INPUT] 21 O     -1.091444738600   1.471243312800  -2.166884734400 AA   -2.062531636052   2.780246923790  -4.094818691517 Bohr   0.0
+[INPUT] 22 C      0.710992756500  -2.128528134000  -3.908644389300 AA    1.343581586335  -4.022335221692  -7.386267414095 Bohr   0.0
+[INPUT] 23 C      0.137724189800  -3.433452711500  -3.350894331300 AA    0.260260999450  -6.488285286380  -6.332272558515 Bohr   0.0
+[INPUT] 24 C     -0.160628725700  -1.762249202800  -1.836981645200 AA   -0.303544299311  -3.330168356525  -3.471392205281 Bohr   0.0
+[INPUT] 25 H      1.765919993400  -2.201079826300  -4.192586196800 AA    3.337105145420  -4.159438050012  -7.922839665584 Bohr   0.0
+[INPUT] 26 H      0.125016777400  -1.715180988700  -4.738882972300 AA    0.236247470262  -3.241222322704  -8.955190954012 Bohr   0.0
+[INPUT] 27 H     -0.611359876000  -3.897569399900  -4.000962142100 AA   -1.155302729188  -7.365338717296  -7.560722683322 Bohr   0.0
+[INPUT] 28 H      0.912193579600  -4.161982269600  -3.081478046400 AA    1.723796038031  -7.865006624840  -5.823149566556 Bohr   0.0
+[INPUT] 29 O      0.604417304500  -1.222877339800  -2.785118814100 AA    1.142183170453  -2.310903256159  -5.263111783022 Bohr   0.0
+[INPUT] 30 O     -0.518475605200  -3.006214692200  -2.133905618800 AA   -0.979776896096  -5.680922439902  -4.032497195203 Bohr   0.0
+[INPUT] 31 O     -0.482749754100  -1.193627025600  -0.819309586900 AA   -0.912264821950  -2.255628173263  -1.548270730472 Bohr   0.0
+[INPUT] 32 C     -2.693369227700   3.593243488000   2.847586569500 AA   -5.089730192684   6.790246091197   5.381158732345 Bohr   0.0
+[INPUT] 33 C     -3.233105394300   2.465851600900   3.730497113700 AA   -6.109683727081   4.659784189521   7.049617853373 Bohr   0.0
+[INPUT] 34 C     -2.531393736100   1.606183254800   1.746128922800 AA   -4.783640874669   3.035246457435   3.299705442274 Bohr   0.0
+[INPUT] 35 H     -3.478475104800   4.261809605600   2.474547517200 AA   -6.573365279190   8.053652949625   4.676217089730 Bohr   0.0
+[INPUT] 36 H     -1.892137181300   4.174238905100   3.316420743000 AA   -3.575621062764   7.888168309143   6.267126918097 Bohr   0.0
+[INPUT] 37 H     -2.579248508400   2.230485866600   4.579551750200 AA   -4.874073288069   4.215007412587   8.654098581151 Bohr   0.0
+[INPUT] 38 H     -4.258246228200   2.634458743600   4.075850276900 AA   -8.046919142260   4.978405511870   7.702240748074 Bohr   0.0
+[INPUT] 39 O     -2.137878140200   2.879326133000   1.717424963300 AA   -4.040004172673   5.441137814673   3.245462820128 Bohr   0.0
+[INPUT] 40 O     -3.235215443400   1.327395438100   2.837234491700 AA   -6.113671141989   2.508413837006   5.361596140483 Bohr   0.0
+[INPUT] 41 O     -2.285419878500   0.800736614300   0.878207109700 AA   -4.318817650002   1.513172898938   1.659570917979 Bohr   0.0
+
+nuclear repulsion = 2325.61428194327
+number of shells = 274
+number of NR pGTOs = 935
+number of NR cGTOs = 656
+basis = def2-svpd
+ecp = {}
+CPU time:        13.92
+XC library gpu4pyscf.dft.libxc version 7.0.0 (CUDA)
+    unable to decode the reference due to https://github.com/NVIDIA/cuda-python/issues/29
+XC functionals = wb97x-d3bj
+radial grids: 
+    Treutler-Ahlrichs [JCP 102, 346 (1995); DOI:10.1063/1.469408] (M4) radial grids
+    
+becke partition: Becke, JCP 88, 2547 (1988); DOI:10.1063/1.454033
+pruning grids: <function nwchem_prune at 0x14cca88ba2a0>
+grids dens level: 3
+symmetrized grids: False
+atomic radii adjust function: <function treutler_atomic_radii_adjust at 0x14cca88ba480>
+small_rho_cutoff = 0
+<class 'gpu4pyscf.solvent.smd.SMD'> does not have attributes  surface_discretization_method
+******** <class 'gpu4pyscf.solvent.smd.SMD'> ********
+sasa_ng = 590
+eps = 18.5
+frozen = False
+---------- SMD solvent descriptors -------
+n     = 1.415
+alpha = 0.0
+beta  = 0.735
+gamma = 20.2
+phi   = 0.0
+psi   = 0.0
+--------------------- end ----------------
+equilibrium_solvation = False
+Set gradient conv threshold to 0.0001

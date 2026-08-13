@@ -1,0 +1,446 @@
+#INFO: **** input file is /home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/stage5_adiabatic_relaxation.py ****
+#!/usr/bin/env python3
+"""Stage 5: relax Q-1 or Q+1 and calculate an adiabatic redox energy.
+
+Default production protocol
+---------------------------
+1. Optimize the selected target state with PBE-D3(BJ)/def2-SVP + SMD(EC).
+2. Run a final wB97X-D3(BJ)/def2-SVPD + SMD(EC) single point.
+3. Reuse E_Q(R_Q) from stage 2, which was calculated at the same final method.
+
+The default mode is reduction because the intended primary use is a stable
+reduction product and adiabatic EA.  Oxidation remains available explicitly.
+No fragment or OCR analysis is performed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import numpy as np
+from pyscf.geomopt.geometric_solver import optimize
+
+from redox_common import (
+    default_stage_output_dir,
+    prepare_result_layout,
+    HARTREE2EV,
+    OPT_SETTINGS,
+    SCHEMA_VERSION,
+    atomic_write_json,
+    build_mol,
+    geometry_sha256,
+    load_json,
+    make_mf,
+    read_xyz,
+    result_failure,
+    run_scf_with_retry,
+    settings_signature,
+    spin_square_summary,
+    write_xyz,
+)
+
+
+def adiabatic_relaxation(
+    frontier_json: str,
+    output_dir: str,
+    mode: str = "reduction",
+    device: str = "gpu",
+    opt_level: str = "low",
+    charge_override: Optional[int] = None,
+    spin_override: Optional[int] = None,
+    maxsteps: Optional[int] = None,
+) -> Dict[str, Any]:
+    if mode not in {"reduction", "oxidation"}:
+        raise ValueError("mode must be 'reduction' or 'oxidation'")
+    if opt_level not in {"low", "high"}:
+        raise ValueError("opt_level must be 'low' or 'high'")
+
+    started_at = time.time()
+    frontier_result = load_json(frontier_json)
+    tag = str(frontier_result.get("tag", Path(frontier_json).stem))
+    suffix = "reduction" if mode == "reduction" else "oxidation"
+    layout = prepare_result_layout(output_dir, include_xyz=True, mode=suffix)
+    json_path = layout["json"] / f"{tag}.adiabatic_{suffix}.json"
+    xyz_path = layout["xyz"] / f"{tag}.{suffix}_relaxed.xyz"
+    opt_log_path = layout["logs"] / f"{tag}.adiabatic_{suffix}_opt.log"
+    sp_log_path = layout["logs"] / f"{tag}.adiabatic_{suffix}_sp.log"
+
+    try:
+        if frontier_result.get("status") != "success":
+            raise RuntimeError(f"Stage 2 result is not successful: {frontier_json}")
+
+        final_settings = dict(frontier_result["reference_energy_method"])
+        final_signature = str(frontier_result["reference_energy_method_signature"])
+        if settings_signature(final_settings) != final_signature:
+            raise RuntimeError("Stage 2 reference-energy method signature is internally inconsistent.")
+        if str(final_settings.get("basis", "")).lower() != "def2-svpd":
+            raise RuntimeError("Adiabatic final energy requires the stage 2 def2-SVPD reference energy.")
+
+        reference_xyz_path = str(frontier_result["optimized_xyz_path"])
+        elems, xyz = read_xyz(reference_xyz_path)
+        input_geom_hash = geometry_sha256(elems, xyz)
+        if input_geom_hash != frontier_result.get("geometry_sha256"):
+            raise RuntimeError("Reference geometry hash does not match the stage 2 JSON.")
+
+        state_key = "reduction_q_minus_1" if mode == "reduction" else "oxidation_q_plus_1"
+        target_state = dict(frontier_result["states"][state_key])
+        if charge_override is not None:
+            target_state["charge"] = int(charge_override)
+            target_state["charge_source"] = "command_line_override"
+        if spin_override is not None:
+            target_state["spin"] = int(spin_override)
+            target_state["spin_source"] = "command_line_override"
+        expected_charge = int(frontier_result["reference_state"]["charge"]) + (-1 if mode == "reduction" else 1)
+        if int(target_state["charge"]) != expected_charge:
+            raise ValueError(
+                f"{mode} state must have charge {expected_charge}, got {target_state['charge']}"
+            )
+
+        if opt_level == "low":
+            optimization_settings = dict(OPT_SETTINGS)
+            optimization_settings["solvent_eps"] = float(final_settings.get("solvent_eps", 18.5))
+        else:
+            optimization_settings = dict(final_settings)
+            optimization_settings["max_geometry_steps"] = 100
+        if maxsteps is not None:
+            optimization_settings["max_geometry_steps"] = int(maxsteps)
+
+        mol_target = build_mol(
+            elems,
+            xyz,
+            charge=int(target_state["charge"]),
+            spin=int(target_state["spin"]),
+            basis=str(optimization_settings["basis"]),
+            log_path=opt_log_path,
+        )
+        mf_target_opt = make_mf(
+            mol_target,
+            settings=optimization_settings,
+            device=device,
+            solvent_eps=float(optimization_settings.get("solvent_eps", 18.5)),
+        )
+        mol_relaxed = optimize(
+            mf_target_opt,
+            maxsteps=int(optimization_settings.get("max_geometry_steps", 100)),
+        )
+        elems_relaxed = [mol_relaxed.atom_symbol(index) for index in range(mol_relaxed.natm)]
+        xyz_relaxed = np.asarray(mol_relaxed.atom_coords(unit="Angstrom"), dtype=float)
+        relaxed_geom_hash = geometry_sha256(elems_relaxed, xyz_relaxed)
+        write_xyz(
+            xyz_path,
+            elems_relaxed,
+            xyz_relaxed,
+            comment=(
+                f"relaxed {suffix} state; charge={target_state['charge']} spin={target_state['spin']}; "
+                f"geometry={optimization_settings['xc']}/{optimization_settings['basis']} SMD(EC)"
+            ),
+        )
+
+        mol_target_sp = build_mol(
+            elems_relaxed,
+            xyz_relaxed,
+            charge=int(target_state["charge"]),
+            spin=int(target_state["spin"]),
+            basis=str(final_settings["basis"]),
+            log_path=sp_log_path,
+        )
+        mf_target_sp = make_mf(
+            mol_target_sp,
+            settings=final_settings,
+            device=device,
+            solvent_eps=float(final_settings.get("solvent_eps", 18.5)),
+        )
+        target_energy, scf_summary = run_scf_with_retry(mf_target_sp)
+        reference_energy = float(frontier_result["reference_energy_hartree"])
+
+        if mode == "reduction":
+            energy_name = "adiabatic_ea_eV"
+            redox_energy = (reference_energy - target_energy) * HARTREE2EV
+        else:
+            energy_name = "adiabatic_ip_eV"
+            redox_energy = (target_energy - reference_energy) * HARTREE2EV
+
+        result: Dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "stage": "stage5_adiabatic_relaxation",
+            "tag": tag,
+            "status": "success",
+            "mode": mode,
+            "input_frontier_json": str(Path(frontier_json).resolve()),
+            "reference_xyz_path": str(Path(reference_xyz_path).resolve()),
+            "reference_geometry_sha256": input_geom_hash,
+            "relaxed_xyz_path": str(xyz_path.resolve()),
+            "relaxed_geometry_sha256": relaxed_geom_hash,
+            "reference_state": frontier_result["reference_state"],
+            "target_state": target_state,
+            "reference_energy_hartree": reference_energy,
+            "reference_energy_reused_from_stage2": True,
+            "target_relaxed_energy_hartree": float(target_energy),
+            energy_name: float(redox_energy),
+            "geometry_optimization_method": optimization_settings,
+            "geometry_optimization_method_signature": settings_signature(optimization_settings),
+            "final_energy_method": final_settings,
+            "final_energy_method_signature": final_signature,
+            "adiabatic_protocol": (
+                "same_final_method_energy_difference_with_target_geometry_relaxed_at_"
+                + ("lower_level" if opt_level == "low" else "final_level")
+            ),
+            "analysis_scope": "stable_relaxed_geometry_and_energy_only_no_fragment_no_ocr",
+            "scf": scf_summary,
+            "spin_square": spin_square_summary(mf_target_sp),
+            "device": device,
+            "opt_log_path": str(opt_log_path.resolve()),
+            "sp_log_path": str(sp_log_path.resolve()),
+            "wall_time_sec": time.time() - started_at,
+        }
+        atomic_write_json(json_path, result)
+        return result
+    except Exception as exc:
+        failed = result_failure(
+            "stage5_adiabatic_relaxation",
+            tag,
+            str(Path(frontier_json).resolve()),
+            started_at,
+            exc,
+        )
+        failed["mode"] = mode
+        atomic_write_json(json_path, failed)
+        raise
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Relax Q-1 or Q+1 and calculate adiabatic EA/IP without fragment/OCR analysis."
+    )
+    parser.add_argument("frontier_json", help="Stage 2 *.frontier_q.json")
+    parser.add_argument("--output-dir", default=str(default_stage_output_dir(5)),
+                        help="Stage 5 root; reduction/ and oxidation/ are created automatically")
+    parser.add_argument("--mode", choices=["reduction", "oxidation"], default="reduction")
+    parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    parser.add_argument(
+        "--opt-level",
+        choices=["low", "high"],
+        default="low",
+        help="low=PBE-D3BJ/def2-SVP; high=stage-2 final method",
+    )
+    parser.add_argument("--charge", type=int, default=None, help="Override target-state charge")
+    parser.add_argument("--spin", type=int, default=None, help="Override target-state spin=2S")
+    parser.add_argument("--maxsteps", type=int, default=None)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    result = adiabatic_relaxation(
+        frontier_json=args.frontier_json,
+        output_dir=args.output_dir,
+        mode=args.mode,
+        device=args.device,
+        opt_level=args.opt_level,
+        charge_override=args.charge,
+        spin_override=args.spin,
+        maxsteps=args.maxsteps,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='ai-optimization02', release='5.15.0-177-generic', version='#187-Ubuntu SMP Sat Apr 11 22:54:33 UTC 2026', machine='x86_64')  Threads 6
+Python 3.12.13 | packaged by Anaconda, Inc. | (main, Mar 19 2026, 20:20:58) [GCC 14.3.0]
+numpy 2.2.6  scipy 1.17.1  h5py 3.16.0
+Date: Mon Aug  3 21:23:36 2026
+PySCF version 2.13.1
+PySCF path  /home/rhosh/.local/lib/python3.12/site-packages/pyscf/__init__.py
+CUDA Environment
+    CuPy 13.4.1
+    CUDA Path /usr/local/cuda-12.4
+    CUDA Build Version 12080
+    CUDA Driver Version 12080
+    CUDA Runtime Version 12080
+CUDA toolkit
+    cuSolver (11, 6, 1)
+    cuBLAS 120405
+    cuTENSOR 20200
+Device info
+    Device name b'NVIDIA H100L-7-94C MIG 7g.94gb'
+    Device global memory 93.65 GB
+    CuPy memory fraction 0.9
+    Num. Devices 1
+GPU4PySCF 1.7.4
+GPU4PySCF path  /home/rhosh/.local/lib/python3.12/site-packages/gpu4pyscf
+
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 41
+[INPUT] num. electrons = 187
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 1
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 Li    -0.806993921423   0.683540507748  -0.399151568275 AA   -1.524997495679   1.291704354689  -0.754287146231 Bohr   0.0
+[INPUT]  2 C      1.188589283484   3.423991943241   3.416983872729 AA    2.246108220377   6.470407025443   6.457163691514 Bohr   0.0
+[INPUT]  3 C      0.685020784631   2.072966902349   3.930603537511 AA    1.294501672588   3.917339710728   7.427764190143 Bohr   0.0
+[INPUT]  4 C      0.726225433365   2.065755024220   1.653112477080 AA    1.372367173754   3.903711236221   3.123929834783 Bohr   0.0
+[INPUT]  5 H      0.467904104379   4.238796381657   3.560171556706 AA    0.884210609837   8.010164259129   6.727749198640 Bohr   0.0
+[INPUT]  6 H      2.166254745404   3.707248087346   3.820125372527 AA    4.093628184853   7.005683560901   7.218990715578 Bohr   0.0
+[INPUT]  7 H      1.469246208361   1.475434302080   4.410598346815 AA    2.776472943359   2.788166745719   8.334822920939 Bohr   0.0
+[INPUT]  8 H     -0.188298294283   2.148345208818   4.587286133841 AA   -0.355832205918   4.059784065687   8.668714447975 Bohr   0.0
+[INPUT]  9 O      1.331090043985   3.197574737682   1.995050194688 AA    2.515395630266   6.042540517046   3.770098472720 Bohr   0.0
+[INPUT] 10 O      0.284257784591   1.394934322586   2.716393340378 AA    0.537169361653   2.636043831444   5.133239459907 Bohr   0.0
+[INPUT] 11 O      0.602863593247   1.685561497066   0.511613270696 AA    1.139247081707   3.185249595567   0.966808963308 Bohr   0.0
+[INPUT] 12 C     -1.766005811052   0.582716409687  -5.417880561993 AA   -3.337267317279   1.101174422599 -10.238310437771 Bohr   0.0
+[INPUT] 13 C     -2.640043288115  -0.384498574498  -4.616584483173 AA   -4.988958771534  -0.726597001086  -8.724080304114 Bohr   0.0
+[INPUT] 14 C     -1.492574861279   0.975253319632  -3.194414742844 AA   -2.820557708228   1.842961676178  -6.036568992248 Bohr   0.0
+[INPUT] 15 H     -0.908549320220   0.096042087764  -5.899282620442 AA   -1.716909385876   0.181493242305 -11.148028484042 Bohr   0.0
+[INPUT] 16 H     -2.326905342936   1.173519534708  -6.149267212305 AA   -4.397213815937   2.217630522425 -11.620430898024 Bohr   0.0
+[INPUT] 17 H     -3.710863222995  -0.160610303825  -4.693124495123 AA   -7.012515177182  -0.303509487013  -8.868719964270 Bohr   0.0
+[INPUT] 18 H     -2.456881277078  -1.439558516035  -4.846592886580 AA   -4.642832734250  -2.720371335592  -9.158733192901 Bohr   0.0
+[INPUT] 19 O     -1.259154754364   1.479615873705  -4.400926254109 AA   -2.379457634192   2.796068770861  -8.316545314674 Bohr   0.0
+[INPUT] 20 O     -2.226454158339  -0.135910460941  -3.251649684584 AA   -4.207388588160  -0.256833548642  -6.144727356893 Bohr   0.0
+[INPUT] 21 O     -1.091444738571   1.471243312780  -2.166884734350 AA   -2.062531635997   2.780246923752  -4.094818691423 Bohr   0.0
+[INPUT] 22 C      0.710992756490  -2.128528134041  -3.908644389297 AA    1.343581586315  -4.022335221770  -7.386267414089 Bohr   0.0
+[INPUT] 23 C      0.137724189833  -3.433452711517  -3.350894331273 AA    0.260260999511  -6.488285286412  -6.332272558463 Bohr   0.0
+[INPUT] 24 C     -0.160628725728  -1.762249202841  -1.836981645225 AA   -0.303544299363  -3.330168356603  -3.471392205329 Bohr   0.0
+[INPUT] 25 H      1.765919993405  -2.201079826268  -4.192586196793 AA    3.337105145430  -4.159438049952  -7.922839665571 Bohr   0.0
+[INPUT] 26 H      0.125016777411  -1.715180988689  -4.738882972259 AA    0.236247470283  -3.241222322682  -8.955190953934 Bohr   0.0
+[INPUT] 27 H     -0.611359876011  -3.897569399926  -4.000962142143 AA   -1.155302729210  -7.365338717346  -7.560722683403 Bohr   0.0
+[INPUT] 28 H      0.912193579622  -4.161982269557  -3.081478046426 AA    1.723796038073  -7.865006624758  -5.823149566605 Bohr   0.0
+[INPUT] 29 O      0.604417304516  -1.222877339765  -2.785118814078 AA    1.142183170484  -2.310903256092  -5.263111782980 Bohr   0.0
+[INPUT] 30 O     -0.518475605214  -3.006214692226  -2.133905618757 AA   -0.979776896123  -5.680922439951  -4.032497195121 Bohr   0.0
+[INPUT] 31 O     -0.482749754094  -1.193627025572  -0.819309586896 AA   -0.912264821940  -2.255628173210  -1.548270730464 Bohr   0.0
+[INPUT] 32 C     -2.693369227674   3.593243488010   2.847586569516 AA   -5.089730192635   6.790246091215   5.381158732375 Bohr   0.0
+[INPUT] 33 C     -3.233105394280   2.465851600928   3.730497113736 AA   -6.109683727044   4.659784189574   7.049617853441 Bohr   0.0
+[INPUT] 34 C     -2.531393736101   1.606183254835   1.746128922766 AA   -4.783640874671   3.035246457501   3.299705442210 Bohr   0.0
+[INPUT] 35 H     -3.478475104800   4.261809605636   2.474547517163 AA   -6.573365279189   8.053652949693   4.676217089661 Bohr   0.0
+[INPUT] 36 H     -1.892137181292   4.174238905124   3.316420742984 AA   -3.575621062748   7.888168309188   6.267126918067 Bohr   0.0
+[INPUT] 37 H     -2.579248508398   2.230485866575   4.579551750229 AA   -4.874073288065   4.215007412539   8.654098581206 Bohr   0.0
+[INPUT] 38 H     -4.258246228202   2.634458743608   4.075850276907 AA   -8.046919142264   4.978405511884   7.702240748088 Bohr   0.0
+[INPUT] 39 O     -2.137878140221   2.879326133003   1.717424963282 AA   -4.040004172713   5.441137814678   3.245462820095 Bohr   0.0
+[INPUT] 40 O     -3.235215443414   1.327395438097   2.837234491705 AA   -6.113671142016   2.508413837001   5.361596140491 Bohr   0.0
+[INPUT] 41 O     -2.285419878525   0.800736614274   0.878207109742 AA   -4.318817650049   1.513172898889   1.659570918059 Bohr   0.0
+
+nuclear repulsion = 2325.61428193405
+number of shells = 274
+number of NR pGTOs = 935
+number of NR cGTOs = 656
+basis = def2-svpd
+ecp = {}
+CPU time:      2061.22
+XC library gpu4pyscf.dft.libxc version 7.0.0 (CUDA)
+    unable to decode the reference due to https://github.com/NVIDIA/cuda-python/issues/29
+XC functionals = wb97x-d3bj
+radial grids: 
+    Treutler-Ahlrichs [JCP 102, 346 (1995); DOI:10.1063/1.469408] (M4) radial grids
+    
+becke partition: Becke, JCP 88, 2547 (1988); DOI:10.1063/1.454033
+pruning grids: <function nwchem_prune at 0x14551ab99a80>
+grids dens level: 3
+symmetrized grids: False
+atomic radii adjust function: <function treutler_atomic_radii_adjust at 0x14551ab99bc0>
+small_rho_cutoff = 0
+******** <class 'gpu4pyscf.solvent.smd.SMD'> ********
+sasa_ng = 590
+eps = 18.5
+frozen = False
+---------- SMD solvent descriptors -------
+n     = 1.415
+alpha = 0.0
+beta  = 0.735
+gamma = 20.2
+phi   = 0.0
+psi   = 0.0
+--------------------- end ----------------
+equilibrium_solvation = False
+Set gradient conv threshold to 0.0001
+tot grids = 509184
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0027132054107478
+Calc dispersion correction with DFTD3.
+Parameters: xc=wb97x, version=d3bj, atm=False
+init E= -1381.84450471618
+  HOMO = -0.0070229932902941  LUMO = -0.00587045745478698  gap = 0.03136 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.144672819859945
+cycle= 1 E= -1375.80456972782  delta_E= 6.04  |g|= 1.45  |ddm|= 18.7
+  HOMO = -0.0483354879581408  LUMO = 0.0412084543303701  gap = 2.43661 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0373948253764887
+cycle= 2 E= -1375.6037515937  delta_E= 0.201  |g|= 1.74  |ddm|= 12.6
+  HOMO = -0.0527639826929902  LUMO = 0.0422301493572776  gap = 2.58492 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0841052149985989
+cycle= 3 E= -1376.65156019223  delta_E= -1.05  |g|= 0.186  |ddm|= 8.84
+  HOMO = -0.0550685210105995  LUMO = 0.0396438882690678  gap = 2.57726 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0829218210418702
+cycle= 4 E= -1376.66434841757  delta_E= -0.0128  |g|= 0.0828  |ddm|= 7.41
+  HOMO = -0.0578432566508214  LUMO = 0.0368063706791291  gap = 2.57555 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0854032332112505
+cycle= 5 E= -1376.66841669003  delta_E= -0.00407  |g|= 0.0148  |ddm|= 9.13
+  HOMO = -0.0584051306748875  LUMO = 0.0353255173956217  gap = 2.55054 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0865005930939213
+cycle= 6 E= -1376.66911056866  delta_E= -0.000694  |g|= 0.00605  |ddm|= 9.19
+  HOMO = -0.058048239246957  LUMO = 0.0347382611390242  gap = 2.52485 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0872971655542814
+cycle= 7 E= -1376.66935312985  delta_E= -0.000243  |g|= 0.00289  |ddm|= 8.61
+  HOMO = -0.0577065775780293  LUMO = 0.0345266958776338  gap = 2.50980 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0877816098651704
+cycle= 8 E= -1376.66944005938  delta_E= -8.69e-05  |g|= 0.00173  |ddm|= 6.41
+  HOMO = -0.0576337315255625  LUMO = 0.0345701379765414  gap = 2.50900 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0879720384459425
+cycle= 9 E= -1376.66948215397  delta_E= -4.21e-05  |g|= 0.00194  |ddm|= 1.32
+  HOMO = -0.0576308355431684  LUMO = 0.0345652354241272  gap = 2.50878 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0879435916293911
+cycle= 10 E= -1376.66947266809  delta_E= 9.49e-06  |g|= 0.00191  |ddm|= 0.164
+  HOMO = -0.0575596431588617  LUMO = 0.0346162481446412  gap = 2.50823 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0876740403650469
+cycle= 11 E= -1376.66938857592  delta_E= 8.41e-05  |g|= 0.000727  |ddm|= 2.44
+  HOMO = -0.0575060721642331  LUMO = 0.0345553721302035  gap = 2.50512 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0876621658047715
+cycle= 12 E= -1376.66938319094  delta_E= 5.38e-06  |g|= 0.000388  |ddm|= 0.984
+  HOMO = -0.0574106274873824  LUMO = 0.0345014853807954  gap = 2.50106 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.087670071533408
+cycle= 13 E= -1376.66938322149  delta_E= -3.05e-08  |g|= 0.000138  |ddm|= 0.454
+  HOMO = -0.0573947853760506  LUMO = 0.0344791157060395  gap = 2.50002 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0876853727235566
+cycle= 14 E= -1376.66938336811  delta_E= -1.47e-07  |g|= 0.000117  |ddm|= 0.106
+  HOMO = -0.057399838605194  LUMO = 0.0344809106832234  gap = 2.50020 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0876899278980012
+cycle= 15 E= -1376.66938350249  delta_E= -1.34e-07  |g|= 0.000115  |ddm|= 0.0458
+  HOMO = -0.057399829395717  LUMO = 0.0344809313823739  gap = 2.50020 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.087689820331258
+cycle= 16 E= -1376.66938349614  delta_E= 6.35e-09  |g|= 0.000114  |ddm|= 0.00177
+  HOMO = -0.0573905019803299  LUMO = 0.034474971976307  gap = 2.49979 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0876899137241938
+cycle= 17 E= -1376.66938316158  delta_E= 3.35e-07  |g|= 7.73e-05  |ddm|= 0.107
+  HOMO = -0.0573971323910901  LUMO = 0.0344807803038751  gap = 2.50013 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0876974135396977
+cycle= 18 E= -1376.66938302323  delta_E= 1.38e-07  |g|= 4.76e-05  |ddm|= 0.08
+  HOMO = -0.0574018068832215  LUMO = 0.0344838295186809  gap = 2.50034 eV
+CDS correction = -0.012962075550590
+Solvent Energy = -0.0877035222103185
+cycle= 19 E= -1376.66938301992  delta_E= 3.31e-09  |g|= 3.85e-05  |ddm|= 0.0585
+converged SCF energy = -1376.66938301992  <S^2> = 0.75012879  2S+1 = 2.0001288

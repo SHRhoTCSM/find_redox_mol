@@ -1,0 +1,830 @@
+geometric-optimize called with the following command line:
+/home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/gpu4pyscf_redox_project/scripts/stage1_optimize_reference_q.py /home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/cluster_radius_preprocessed_results/pure_EC/313K/3.00A_Li/SSIP_000150_0001.json --output-dir /home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1 --device gpu --solvent-model pcm --pcm-method IEF-PCM --pcm-eps 18.5 --pcm-lebedev-order 29
+
+                                        [91m())))))))))))))))/[0m                     
+                                    [91m())))))))))))))))))))))))),[0m                
+                                [91m*)))))))))))))))))))))))))))))))))[0m             
+                        [94m#,[0m    [91m()))))))))/[0m                [91m.)))))))))),[0m          
+                      [94m#%%%%,[0m  [91m())))))[0m                        [91m.))))))))*[0m        
+                      [94m*%%%%%%,[0m  [91m))[0m              [93m..[0m              [91m,))))))).[0m      
+                        [94m*%%%%%%,[0m         [93m***************/.[0m        [91m.)))))))[0m     
+                [94m#%%/[0m      [94m(%%%%%%,[0m    [93m/*********************.[0m       [91m)))))))[0m    
+              [94m.%%%%%%#[0m      [94m*%%%%%%,[0m  [93m*******/,[0m     [93m**********,[0m      [91m.))))))[0m   
+                [94m.%%%%%%/[0m      [94m*%%%%%%,[0m  [93m**[0m              [93m********[0m      [91m.))))))[0m  
+          [94m##[0m      [94m.%%%%%%/[0m      [94m(%%%%%%,[0m                  [93m,******[0m      [91m/)))))[0m  
+        [94m%%%%%%[0m      [94m.%%%%%%#[0m      [94m*%%%%%%,[0m    [92m,/////.[0m       [93m******[0m      [91m))))))[0m 
+      [94m#%[0m      [94m%%[0m      [94m.%%%%%%/[0m      [94m*%%%%%%,[0m  [92m////////,[0m      [93m*****/[0m     [91m,)))))[0m 
+    [94m#%%[0m  [94m%%%[0m  [94m%%%#[0m      [94m.%%%%%%/[0m      [94m(%%%%%%,[0m  [92m///////.[0m     [93m/*****[0m      [91m))))).[0m
+  [94m#%%%%.[0m      [94m%%%%%#[0m      [94m/%%%%%%*[0m      [94m#%%%%%%[0m   [92m/////)[0m     [93m******[0m      [91m))))),[0m
+    [94m#%%%%##%[0m  [94m%%%#[0m      [94m.%%%%%%/[0m      [94m(%%%%%%,[0m  [92m///////.[0m     [93m/*****[0m      [91m))))).[0m
+      [94m##[0m     [94m%%%[0m      [94m.%%%%%%/[0m      [94m*%%%%%%,[0m  [92m////////.[0m      [93m*****/[0m     [91m,)))))[0m 
+        [94m#%%%%#[0m      [94m/%%%%%%/[0m      [94m(%%%%%%[0m      [92m/)/)//[0m       [93m******[0m      [91m))))))[0m 
+          [94m##[0m      [94m.%%%%%%/[0m      [94m(%%%%%%,[0m                  [93m*******[0m      [91m))))))[0m  
+                [94m.%%%%%%/[0m      [94m*%%%%%%,[0m  [93m**.[0m             [93m/*******[0m      [91m.))))))[0m  
+              [94m*%%%%%%/[0m      [94m(%%%%%%[0m   [93m********/*..,*/*********[0m       [91m*))))))[0m   
+                [94m#%%/[0m      [94m(%%%%%%,[0m    [93m*********************/[0m        [91m)))))))[0m    
+                        [94m*%%%%%%,[0m         [93m,**************/[0m         [91m,))))))/[0m     
+                      [94m(%%%%%%[0m   [91m()[0m                              [91m))))))))[0m       
+                      [94m#%%%%,[0m  [91m())))))[0m                        [91m,)))))))),[0m        
+                        [94m#,[0m    [91m())))))))))[0m                [91m,)))))))))).[0m          
+                                 [91m()))))))))))))))))))))))))))))))/[0m             
+                                    [91m())))))))))))))))))))))))).[0m                
+                                         [91m())))))))))))))),[0m                     
+
+-=# [1;94m geomeTRIC started. Version: 1.1.1 [0m #=-
+Current date and time: 2026-08-11 09:19:28
+#========================================================#
+#| [92m    Arguments passed to driver run_optimizer():     [0m |#
+#========================================================#
+customengine              <pyscf.geomopt.geometric_solver.PySCFEngine object at 0x14d3561a6990> 
+input                     /tmp/tmpabzptnsv/4cfdeaa4-987e-4ed1-876d-f15d8882fa2a 
+logIni                    /home/rhosh/.local/lib/python3.12/site-packages/pyscf/geomopt/log.ini 
+maxiter                   100 
+----------------------------------------------------------
+Custom engine selected.
+Bonds will be generated from interatomic distances less than 1.20 times sum of covalent radii
+183 internal coordinates being used (instead of 183 Cartesians)
+Internal coordinate system (atoms numbered from 1):
+Distance 1-2
+Distance 1-12
+Distance 1-22
+Distance 1-32
+Distance 2-3
+Distance 3-4
+Distance 3-7
+Distance 4-5
+Distance 5-6
+Distance 5-8
+Distance 5-9
+Distance 6-7
+Distance 6-10
+Distance 6-11
+Distance 12-13
+Distance 13-14
+Distance 13-17
+Distance 14-15
+Distance 15-16
+Distance 15-18
+Distance 15-19
+Distance 16-17
+Distance 16-20
+Distance 16-21
+Distance 22-23
+Distance 23-24
+Distance 23-27
+Distance 24-25
+Distance 25-26
+Distance 25-28
+Distance 25-29
+Distance 26-27
+Distance 26-30
+Distance 26-31
+Distance 32-33
+Distance 33-34
+Distance 33-37
+Distance 34-35
+Distance 35-36
+Distance 35-38
+Distance 35-39
+Distance 36-37
+Distance 36-40
+Distance 36-41
+Distance 42-43
+Distance 43-44
+Distance 43-47
+Distance 44-45
+Distance 45-46
+Distance 45-48
+Distance 45-49
+Distance 46-47
+Distance 46-50
+Distance 46-51
+Distance 52-53
+Distance 53-54
+Distance 53-57
+Distance 54-55
+Distance 55-56
+Distance 55-58
+Distance 55-59
+Distance 56-57
+Distance 56-60
+Distance 56-61
+Angle 2-1-12
+Angle 2-1-22
+Angle 2-1-32
+Angle 12-1-22
+Angle 12-1-32
+Angle 22-1-32
+Angle 1-2-3
+Angle 2-3-7
+Angle 4-3-7
+Angle 3-4-5
+Angle 4-5-6
+Angle 4-5-8
+Angle 4-5-9
+Angle 6-5-8
+Angle 6-5-9
+Angle 8-5-9
+Angle 5-6-7
+Angle 5-6-10
+Angle 5-6-11
+Angle 7-6-10
+Angle 7-6-11
+Angle 10-6-11
+Angle 3-7-6
+Angle 1-12-13
+Angle 12-13-17
+Angle 14-13-17
+Angle 13-14-15
+Angle 14-15-16
+Angle 14-15-18
+Angle 14-15-19
+Angle 16-15-18
+Angle 16-15-19
+Angle 18-15-19
+Angle 15-16-17
+Angle 15-16-20
+Angle 15-16-21
+Angle 17-16-20
+Angle 17-16-21
+Angle 20-16-21
+Angle 13-17-16
+Angle 22-23-27
+Angle 24-23-27
+Angle 23-24-25
+Angle 24-25-26
+Angle 24-25-28
+Angle 24-25-29
+Angle 26-25-28
+Angle 26-25-29
+Angle 28-25-29
+Angle 25-26-27
+Angle 25-26-30
+Angle 25-26-31
+Angle 27-26-30
+Angle 27-26-31
+Angle 30-26-31
+Angle 23-27-26
+Angle 1-32-33
+Angle 32-33-37
+Angle 34-33-37
+Angle 33-34-35
+Angle 34-35-36
+Angle 34-35-38
+Angle 34-35-39
+Angle 36-35-38
+Angle 36-35-39
+Angle 38-35-39
+Angle 35-36-37
+Angle 35-36-40
+Angle 35-36-41
+Angle 37-36-40
+Angle 37-36-41
+Angle 40-36-41
+Angle 33-37-36
+Angle 42-43-47
+Angle 44-43-47
+Angle 43-44-45
+Angle 44-45-46
+Angle 44-45-48
+Angle 44-45-49
+Angle 46-45-48
+Angle 46-45-49
+Angle 48-45-49
+Angle 45-46-47
+Angle 45-46-50
+Angle 45-46-51
+Angle 47-46-50
+Angle 47-46-51
+Angle 50-46-51
+Angle 43-47-46
+Angle 52-53-57
+Angle 54-53-57
+Angle 53-54-55
+Angle 54-55-56
+Angle 54-55-58
+Angle 54-55-59
+Angle 56-55-58
+Angle 56-55-59
+Angle 58-55-59
+Angle 55-56-57
+Angle 55-56-60
+Angle 55-56-61
+Angle 57-56-60
+Angle 57-56-61
+Angle 60-56-61
+Angle 53-57-56
+LinearAngleX 1-22-23
+LinearAngleY 1-22-23
+Out-of-Plane 3-2-4-7
+Out-of-Plane 13-12-14-17
+Out-of-Plane 23-22-24-27
+Out-of-Plane 33-32-34-37
+Out-of-Plane 43-42-44-47
+Out-of-Plane 53-52-54-57
+Dihedral 12-1-2-3
+Dihedral 22-1-2-3
+Dihedral 32-1-2-3
+Dihedral 2-1-12-13
+Dihedral 22-1-12-13
+Dihedral 32-1-12-13
+Dihedral 2-1-23-24
+Dihedral 2-1-23-27
+Dihedral 12-1-23-24
+Dihedral 12-1-23-27
+Dihedral 32-1-23-24
+Dihedral 32-1-23-27
+Dihedral 2-1-32-33
+Dihedral 12-1-32-33
+Dihedral 22-1-32-33
+Dihedral 1-2-3-4
+Dihedral 1-2-3-7
+Dihedral 2-3-4-5
+Dihedral 7-3-4-5
+Dihedral 2-3-7-6
+Dihedral 4-3-7-6
+Dihedral 3-4-5-6
+Dihedral 3-4-5-8
+Dihedral 3-4-5-9
+Dihedral 4-5-6-7
+Dihedral 4-5-6-10
+Dihedral 4-5-6-11
+Dihedral 8-5-6-7
+Dihedral 8-5-6-10
+Dihedral 8-5-6-11
+Dihedral 9-5-6-7
+Dihedral 9-5-6-10
+Dihedral 9-5-6-11
+Dihedral 5-6-7-3
+Dihedral 10-6-7-3
+Dihedral 11-6-7-3
+Dihedral 1-12-13-14
+Dihedral 1-12-13-17
+Dihedral 12-13-14-15
+Dihedral 17-13-14-15
+Dihedral 12-13-17-16
+Dihedral 14-13-17-16
+Dihedral 13-14-15-16
+Dihedral 13-14-15-18
+Dihedral 13-14-15-19
+Dihedral 14-15-16-17
+Dihedral 14-15-16-20
+Dihedral 14-15-16-21
+Dihedral 18-15-16-17
+Dihedral 18-15-16-20
+Dihedral 18-15-16-21
+Dihedral 19-15-16-17
+Dihedral 19-15-16-20
+Dihedral 19-15-16-21
+Dihedral 15-16-17-13
+Dihedral 20-16-17-13
+Dihedral 21-16-17-13
+Dihedral 22-23-24-25
+Dihedral 27-23-24-25
+Dihedral 22-23-27-26
+Dihedral 24-23-27-26
+Dihedral 23-24-25-26
+Dihedral 23-24-25-28
+Dihedral 23-24-25-29
+Dihedral 24-25-26-27
+Dihedral 24-25-26-30
+Dihedral 24-25-26-31
+Dihedral 28-25-26-27
+Dihedral 28-25-26-30
+Dihedral 28-25-26-31
+Dihedral 29-25-26-27
+Dihedral 29-25-26-30
+Dihedral 29-25-26-31
+Dihedral 25-26-27-23
+Dihedral 30-26-27-23
+Dihedral 31-26-27-23
+Dihedral 1-32-33-34
+Dihedral 1-32-33-37
+Dihedral 32-33-34-35
+Dihedral 37-33-34-35
+Dihedral 32-33-37-36
+Dihedral 34-33-37-36
+Dihedral 33-34-35-36
+Dihedral 33-34-35-38
+Dihedral 33-34-35-39
+Dihedral 34-35-36-37
+Dihedral 34-35-36-40
+Dihedral 34-35-36-41
+Dihedral 38-35-36-37
+Dihedral 38-35-36-40
+Dihedral 38-35-36-41
+Dihedral 39-35-36-37
+Dihedral 39-35-36-40
+Dihedral 39-35-36-41
+Dihedral 35-36-37-33
+Dihedral 40-36-37-33
+Dihedral 41-36-37-33
+Dihedral 42-43-44-45
+Dihedral 47-43-44-45
+Dihedral 42-43-47-46
+Dihedral 44-43-47-46
+Dihedral 43-44-45-46
+Dihedral 43-44-45-48
+Dihedral 43-44-45-49
+Dihedral 44-45-46-47
+Dihedral 44-45-46-50
+Dihedral 44-45-46-51
+Dihedral 48-45-46-47
+Dihedral 48-45-46-50
+Dihedral 48-45-46-51
+Dihedral 49-45-46-47
+Dihedral 49-45-46-50
+Dihedral 49-45-46-51
+Dihedral 45-46-47-43
+Dihedral 50-46-47-43
+Dihedral 51-46-47-43
+Dihedral 52-53-54-55
+Dihedral 57-53-54-55
+Dihedral 52-53-57-56
+Dihedral 54-53-57-56
+Dihedral 53-54-55-56
+Dihedral 53-54-55-58
+Dihedral 53-54-55-59
+Dihedral 54-55-56-57
+Dihedral 54-55-56-60
+Dihedral 54-55-56-61
+Dihedral 58-55-56-57
+Dihedral 58-55-56-60
+Dihedral 58-55-56-61
+Dihedral 59-55-56-57
+Dihedral 59-55-56-60
+Dihedral 59-55-56-61
+Dihedral 55-56-57-53
+Dihedral 60-56-57-53
+Dihedral 61-56-57-53
+Translation-X 1-41
+Translation-X 42-51
+Translation-X 52-61
+Translation-Y 1-41
+Translation-Y 42-51
+Translation-Y 52-61
+Translation-Z 1-41
+Translation-Z 42-51
+Translation-Z 52-61
+Rotation-A 1-41
+Rotation-A 42-51
+Rotation-A 52-61
+Rotation-B 1-41
+Rotation-B 42-51
+Rotation-B 52-61
+Rotation-C 1-41
+Rotation-C 42-51
+Rotation-C 52-61
+<class 'geometric.internal.Distance'> : 64
+<class 'geometric.internal.Angle'> : 105
+<class 'geometric.internal.LinearAngle'> : 2
+<class 'geometric.internal.OutOfPlane'> : 6
+<class 'geometric.internal.Dihedral'> : 135
+<class 'geometric.internal.TranslationX'> : 3
+<class 'geometric.internal.TranslationY'> : 3
+<class 'geometric.internal.TranslationZ'> : 3
+<class 'geometric.internal.RotationA'> : 3
+<class 'geometric.internal.RotationB'> : 3
+<class 'geometric.internal.RotationC'> : 3
+> ===== Optimization Info: ====
+> Job type: Energy minimization
+> Maximum number of optimization cycles: 100
+> Initial / maximum trust radius (Angstrom): 0.100 / 0.300
+> Convergence Criteria:
+> Will converge when all 5 criteria are reached:
+>  |Delta-E| < 1.00e-06
+>  RMS-Grad  < 3.00e-04
+>  Max-Grad  < 4.50e-04
+>  RMS-Disp  < 1.20e-03
+>  Max-Disp  < 1.80e-03
+> === End Optimization Info ===
+WARN: Mole.unit (Angstrom) is changed to Bohr
+Step    0 : Gradient = 2.804e-02/7.078e-02 (rms/max) Energy = -2062.5300081960
+Hessian Eigenvalues: 2.30000e-02 2.30000e-02 2.30000e-02 ... 1.09531e+00 1.14912e+00 1.16361e+00
+Step    1 : Displace = [0m1.004e-01[0m/[0m2.247e-01[0m (rms/max) Trust = 1.000e-01 (=) Grad = [0m1.790e-02[0m/[0m3.508e-02[0m (rms/max) E (change) = -2062.5684539969 ([0m-3.845e-02[0m) Quality = [0m0.923[0m
+Hessian Eigenvalues: 2.29889e-02 2.30000e-02 2.30000e-02 ... 1.08827e+00 1.12245e+00 1.15669e+00
+Step    2 : Displace = [0m1.346e-01[0m/[0m2.408e-01[0m (rms/max) Trust = 1.414e-01 ([92m+[0m) Grad = [0m1.034e-02[0m/[0m2.329e-02[0m (rms/max) E (change) = -2062.5987316305 ([0m-3.028e-02[0m) Quality = [0m0.682[0m
+Hessian Eigenvalues: 2.28072e-02 2.30000e-02 2.30000e-02 ... 1.08848e+00 1.13603e+00 1.15678e+00
+Step    3 : Displace = [0m1.372e-01[0m/[0m3.755e-01[0m (rms/max) Trust = 1.414e-01 (=) Grad = [0m5.212e-03[0m/[0m1.228e-02[0m (rms/max) E (change) = -2062.6076401946 ([0m-8.909e-03[0m) Quality = [0m0.857[0m
+Hessian Eigenvalues: 2.28610e-02 2.30000e-02 2.30000e-02 ... 1.08950e+00 1.11866e+00 1.15690e+00
+Step    4 : Displace = [0m9.392e-02[0m/[0m2.203e-01[0m (rms/max) Trust = 2.000e-01 ([92m+[0m) Grad = [0m2.896e-03[0m/[0m8.056e-03[0m (rms/max) E (change) = -2062.6122194517 ([0m-4.579e-03[0m) Quality = [0m1.249[0m
+Hessian Eigenvalues: 1.43639e-02 2.30000e-02 2.30000e-02 ... 1.08818e+00 1.11817e+00 1.15750e+00
+Step    5 : Displace = [0m1.748e-01[0m/[0m4.700e-01[0m (rms/max) Trust = 2.828e-01 ([92m+[0m) Grad = [0m4.023e-03[0m/[0m1.074e-02[0m (rms/max) E (change) = -2062.6144330745 ([0m-2.214e-03[0m) Quality = [0m0.653[0m
+Hessian Eigenvalues: 1.20869e-02 2.30000e-02 2.30000e-02 ... 1.08813e+00 1.11996e+00 1.15713e+00
+Step    6 : Displace = [0m6.489e-02[0m/[0m1.783e-01[0m (rms/max) Trust = 2.828e-01 (=) Grad = [0m2.714e-03[0m/[0m7.370e-03[0m (rms/max) E (change) = -2062.6165369917 ([0m-2.104e-03[0m) Quality = [0m1.252[0m
+Hessian Eigenvalues: 1.07751e-02 2.10061e-02 2.30000e-02 ... 1.09189e+00 1.12156e+00 1.15824e+00
+Step    7 : Displace = [0m8.439e-02[0m/[0m2.368e-01[0m (rms/max) Trust = 3.000e-01 ([92m+[0m) Grad = [0m1.890e-03[0m/[0m5.517e-03[0m (rms/max) E (change) = -2062.6177340203 ([0m-1.197e-03[0m) Quality = [0m1.059[0m
+Hessian Eigenvalues: 7.62182e-03 1.88780e-02 2.30001e-02 ... 1.08987e+00 1.11421e+00 1.15874e+00
+Step    8 : Displace = [0m1.027e-01[0m/[0m2.221e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m1.627e-03[0m/[0m4.030e-03[0m (rms/max) E (change) = -2062.6186173787 ([0m-8.834e-04[0m) Quality = [0m1.185[0m
+Hessian Eigenvalues: 4.91075e-03 1.79337e-02 2.30001e-02 ... 1.08879e+00 1.11742e+00 1.15909e+00
+Step    9 : Displace = [0m1.200e-01[0m/[0m2.475e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m1.503e-03[0m/[0m5.169e-03[0m (rms/max) E (change) = -2062.6191460514 ([0m-5.287e-04[0m) Quality = [0m0.886[0m
+Hessian Eigenvalues: 3.78013e-03 1.72948e-02 2.28567e-02 ... 1.08893e+00 1.11871e+00 1.16103e+00
+Step   10 : Displace = [0m6.919e-02[0m/[0m1.472e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m9.811e-04[0m/[0m2.496e-03[0m (rms/max) E (change) = -2062.6194991923 ([0m-3.531e-04[0m) Quality = [0m1.025[0m
+Hessian Eigenvalues: 3.50040e-03 1.64184e-02 2.11814e-02 ... 1.09076e+00 1.11542e+00 1.15943e+00
+Step   11 : Displace = [0m4.598e-02[0m/[0m8.419e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m6.712e-04[0m/[0m2.043e-03[0m (rms/max) E (change) = -2062.6196862102 ([0m-1.870e-04[0m) Quality = [0m1.171[0m
+Hessian Eigenvalues: 2.99812e-03 1.22017e-02 1.82956e-02 ... 1.08865e+00 1.11624e+00 1.15935e+00
+Step   12 : Displace = [0m6.702e-02[0m/[0m1.096e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m8.716e-04[0m/[0m2.364e-03[0m (rms/max) E (change) = -2062.6198550736 ([0m-1.689e-04[0m) Quality = [0m0.887[0m
+Hessian Eigenvalues: 2.44234e-03 8.96824e-03 1.77813e-02 ... 1.08959e+00 1.12104e+00 1.16557e+00
+Step   13 : Displace = [0m5.887e-02[0m/[0m1.128e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m9.497e-04[0m/[0m2.777e-03[0m (rms/max) E (change) = -2062.6200041932 ([0m-1.491e-04[0m) Quality = [0m0.961[0m
+Hessian Eigenvalues: 2.05386e-03 7.20585e-03 1.76457e-02 ... 1.09261e+00 1.11671e+00 1.16280e+00
+Step   14 : Displace = [0m5.035e-02[0m/[0m8.881e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m7.079e-04[0m/[0m2.153e-03[0m (rms/max) E (change) = -2062.6201542932 ([0m-1.501e-04[0m) Quality = [0m1.159[0m
+Hessian Eigenvalues: 1.58406e-03 6.05300e-03 1.78317e-02 ... 1.08971e+00 1.12068e+00 1.16275e+00
+Step   15 : Displace = [0m6.159e-02[0m/[0m1.292e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m7.108e-04[0m/[0m1.848e-03[0m (rms/max) E (change) = -2062.6202833553 ([0m-1.291e-04[0m) Quality = [0m1.028[0m
+Hessian Eigenvalues: 1.28839e-03 5.61753e-03 1.78825e-02 ... 1.08926e+00 1.13384e+00 1.16297e+00
+Step   16 : Displace = [0m4.169e-02[0m/[0m8.093e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m7.179e-04[0m/[0m2.003e-03[0m (rms/max) E (change) = -2062.6203760866 ([0m-9.273e-05[0m) Quality = [0m1.132[0m
+Hessian Eigenvalues: 9.05637e-04 4.95046e-03 1.60413e-02 ... 1.09121e+00 1.11995e+00 1.16283e+00
+Step   17 : Displace = [0m7.490e-02[0m/[0m1.382e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m9.001e-04[0m/[0m3.108e-03[0m (rms/max) E (change) = -2062.6205206369 ([0m-1.446e-04[0m) Quality = [0m1.061[0m
+Hessian Eigenvalues: 1.06380e-03 4.42158e-03 1.27350e-02 ... 1.09107e+00 1.12160e+00 1.16334e+00
+Step   18 : Displace = [0m3.614e-02[0m/[0m8.849e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m8.897e-04[0m/[0m2.636e-03[0m (rms/max) E (change) = -2062.6206958987 ([0m-1.753e-04[0m) Quality = [0m1.496[0m
+Hessian Eigenvalues: 1.14699e-03 3.96630e-03 8.42545e-03 ... 1.09099e+00 1.13354e+00 1.16333e+00
+Step   19 : Displace = [0m6.268e-02[0m/[0m1.765e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m1.024e-03[0m/[0m3.046e-03[0m (rms/max) E (change) = -2062.6208613559 ([0m-1.655e-04[0m) Quality = [0m0.921[0m
+Hessian Eigenvalues: 1.14759e-03 3.05553e-03 6.70478e-03 ... 1.09097e+00 1.14018e+00 1.16503e+00
+Step   20 : Displace = [0m6.476e-02[0m/[0m1.747e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m1.012e-03[0m/[0m2.666e-03[0m (rms/max) E (change) = -2062.6209378307 ([0m-7.647e-05[0m) Quality = [0m0.474[0m
+Hessian Eigenvalues: 1.12251e-03 2.40280e-03 7.33971e-03 ... 1.09142e+00 1.11457e+00 1.16296e+00
+Step   21 : Displace = [0m5.874e-02[0m/[0m1.486e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m7.640e-04[0m/[0m2.570e-03[0m (rms/max) E (change) = -2062.6210938813 ([0m-1.561e-04[0m) Quality = [0m1.266[0m
+Hessian Eigenvalues: 1.12287e-03 1.94153e-03 7.29960e-03 ... 1.09170e+00 1.12340e+00 1.16296e+00
+Step   22 : Displace = [0m1.446e-01[0m/[0m3.249e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m1.245e-03[0m/[0m3.719e-03[0m (rms/max) E (change) = -2062.6213500885 ([0m-2.562e-04[0m) Quality = [0m0.888[0m
+Hessian Eigenvalues: 1.06463e-03 2.63648e-03 7.18252e-03 ... 1.09303e+00 1.14459e+00 1.16419e+00
+Step   23 : Displace = [0m6.931e-02[0m/[0m1.514e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m1.336e-03[0m/[0m4.510e-03[0m (rms/max) E (change) = -2062.6215398740 ([0m-1.898e-04[0m) Quality = [0m1.094[0m
+Hessian Eigenvalues: 1.21655e-03 2.58083e-03 5.82989e-03 ... 1.09140e+00 1.12856e+00 1.16316e+00
+Step   24 : Displace = [0m3.461e-02[0m/[0m6.905e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m8.970e-04[0m/[0m2.676e-03[0m (rms/max) E (change) = -2062.6217550606 ([0m-2.152e-04[0m) Quality = [0m1.225[0m
+Hessian Eigenvalues: 1.29973e-03 2.78877e-03 3.93902e-03 ... 1.08803e+00 1.09839e+00 1.16324e+00
+Step   25 : Displace = [0m1.101e-01[0m/[0m2.614e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m5.409e-04[0m/[0m1.250e-03[0m (rms/max) E (change) = -2062.6217477268 ([91m+7.334e-06[0m) Quality = [91m-0.034[0m
+Hessian Eigenvalues: 1.30154e-03 3.55659e-03 5.62807e-03 ... 1.08782e+00 1.09884e+00 1.16354e+00
+Step   26 : Displace = [0m5.628e-02[0m/[0m1.246e-01[0m (rms/max) Trust = 5.504e-02 ([91m-[0m) Grad = [0m4.251e-04[0m/[0m1.080e-03[0m (rms/max) E (change) = -2062.6219421478 ([0m-1.944e-04[0m) Quality = [0m1.159[0m
+Hessian Eigenvalues: 1.30391e-03 3.57549e-03 7.95344e-03 ... 1.08786e+00 1.09766e+00 1.16370e+00
+Step   27 : Displace = [0m2.556e-02[0m/[0m4.983e-02[0m (rms/max) Trust = 7.783e-02 ([92m+[0m) Grad = [0m3.131e-04[0m/[0m1.064e-03[0m (rms/max) E (change) = -2062.6219987635 ([0m-5.662e-05[0m) Quality = [0m1.504[0m
+Hessian Eigenvalues: 1.30854e-03 3.24745e-03 5.68599e-03 ... 1.08769e+00 1.09987e+00 1.16365e+00
+Step   28 : Displace = [0m5.946e-02[0m/[0m1.310e-01[0m (rms/max) Trust = 1.101e-01 ([92m+[0m) Grad = [0m3.896e-04[0m/[0m9.166e-04[0m (rms/max) E (change) = -2062.6220851867 ([0m-8.642e-05[0m) Quality = [0m1.149[0m
+Hessian Eigenvalues: 1.32427e-03 2.53627e-03 5.60488e-03 ... 1.08831e+00 1.10322e+00 1.16421e+00
+Step   29 : Displace = [0m1.700e-02[0m/[0m3.554e-02[0m (rms/max) Trust = 1.557e-01 ([92m+[0m) Grad = [92m2.821e-04[0m/[0m6.322e-04[0m (rms/max) E (change) = -2062.6221332829 ([0m-4.810e-05[0m) Quality = [0m1.570[0m
+Hessian Eigenvalues: 1.30214e-03 1.80476e-03 5.39137e-03 ... 1.08815e+00 1.10349e+00 1.16351e+00
+Step   30 : Displace = [0m2.768e-02[0m/[0m6.792e-02[0m (rms/max) Trust = 2.201e-01 ([92m+[0m) Grad = [92m2.624e-04[0m/[0m8.901e-04[0m (rms/max) E (change) = -2062.6221911824 ([0m-5.790e-05[0m) Quality = [0m1.431[0m
+Hessian Eigenvalues: 9.70359e-04 1.75151e-03 4.97168e-03 ... 1.08915e+00 1.10477e+00 1.16438e+00
+Step   31 : Displace = [0m4.431e-02[0m/[0m1.053e-01[0m (rms/max) Trust = 3.000e-01 ([92m+[0m) Grad = [0m3.959e-04[0m/[0m1.237e-03[0m (rms/max) E (change) = -2062.6222562619 ([0m-6.508e-05[0m) Quality = [0m1.340[0m
+Hessian Eigenvalues: 9.54118e-04 1.68867e-03 4.44553e-03 ... 1.09137e+00 1.11138e+00 1.16620e+00
+Step   32 : Displace = [0m5.682e-02[0m/[0m1.394e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m5.031e-04[0m/[0m1.233e-03[0m (rms/max) E (change) = -2062.6223204243 ([0m-6.416e-05[0m) Quality = [0m1.116[0m
+Hessian Eigenvalues: 7.90638e-04 2.34659e-03 4.16155e-03 ... 1.08952e+00 1.10627e+00 1.16488e+00
+Step   33 : Displace = [0m3.599e-02[0m/[0m6.827e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m3.897e-04[0m/[0m8.965e-04[0m (rms/max) E (change) = -2062.6223866628 ([0m-6.624e-05[0m) Quality = [0m1.506[0m
+Hessian Eigenvalues: 5.10484e-04 2.47864e-03 3.94452e-03 ... 1.08885e+00 1.10422e+00 1.16257e+00
+Step   34 : Displace = [0m8.711e-02[0m/[0m1.860e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m4.458e-04[0m/[0m1.276e-03[0m (rms/max) E (change) = -2062.6224830448 ([0m-9.638e-05[0m) Quality = [0m1.080[0m
+Hessian Eigenvalues: 5.10631e-04 2.61880e-03 3.93205e-03 ... 1.08940e+00 1.10483e+00 1.16456e+00
+Step   35 : Displace = [0m4.247e-02[0m/[0m1.318e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m5.810e-04[0m/[0m1.607e-03[0m (rms/max) E (change) = -2062.6225555602 ([0m-7.252e-05[0m) Quality = [0m1.252[0m
+Hessian Eigenvalues: 8.33391e-04 2.64033e-03 3.72554e-03 ... 1.08955e+00 1.10523e+00 1.16535e+00
+Step   36 : Displace = [0m5.018e-02[0m/[0m8.306e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m6.105e-04[0m/[0m1.336e-03[0m (rms/max) E (change) = -2062.6226674225 ([0m-1.119e-04[0m) Quality = [0m0.993[0m
+Hessian Eigenvalues: 1.10244e-03 2.44609e-03 3.58843e-03 ... 1.08932e+00 1.10544e+00 1.16342e+00
+Step   37 : Displace = [0m5.704e-02[0m/[0m1.887e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m4.545e-04[0m/[0m1.260e-03[0m (rms/max) E (change) = -2062.6227759563 ([0m-1.085e-04[0m) Quality = [0m1.240[0m
+Hessian Eigenvalues: 8.77524e-04 2.40150e-03 3.57308e-03 ... 1.08933e+00 1.10341e+00 1.16291e+00
+Step   38 : Displace = [0m5.484e-02[0m/[0m1.945e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.479e-04[0m/[0m6.355e-04[0m (rms/max) E (change) = -2062.6228363337 ([0m-6.038e-05[0m) Quality = [0m0.963[0m
+Hessian Eigenvalues: 1.11660e-03 2.42299e-03 3.58644e-03 ... 1.08892e+00 1.10371e+00 1.16341e+00
+Step   39 : Displace = [0m2.313e-02[0m/[0m5.205e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.288e-04[0m/[0m6.686e-04[0m (rms/max) E (change) = -2062.6228702051 ([0m-3.387e-05[0m) Quality = [0m1.409[0m
+Hessian Eigenvalues: 1.12035e-03 2.42207e-03 3.50402e-03 ... 1.08918e+00 1.10410e+00 1.16342e+00
+Step   40 : Displace = [0m2.247e-02[0m/[0m6.591e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.140e-04[0m/[0m6.037e-04[0m (rms/max) E (change) = -2062.6228944701 ([0m-2.427e-05[0m) Quality = [0m1.250[0m
+Hessian Eigenvalues: 1.14821e-03 2.35130e-03 2.91555e-03 ... 1.08917e+00 1.10382e+00 1.16263e+00
+Step   41 : Displace = [0m2.913e-02[0m/[0m8.544e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.811e-04[0m/[0m8.459e-04[0m (rms/max) E (change) = -2062.6229205353 ([0m-2.607e-05[0m) Quality = [0m1.073[0m
+Hessian Eigenvalues: 1.14692e-03 2.24788e-03 2.54990e-03 ... 1.09011e+00 1.10360e+00 1.16254e+00
+Step   42 : Displace = [0m2.010e-02[0m/[0m5.703e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m3.271e-04[0m/[0m9.181e-04[0m (rms/max) E (change) = -2062.6229502643 ([0m-2.973e-05[0m) Quality = [0m1.382[0m
+Hessian Eigenvalues: 1.08612e-03 1.56311e-03 2.43768e-03 ... 1.08933e+00 1.10359e+00 1.16389e+00
+Step   43 : Displace = [0m5.074e-02[0m/[0m1.596e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m3.523e-04[0m/[0m1.005e-03[0m (rms/max) E (change) = -2062.6230003978 ([0m-5.013e-05[0m) Quality = [0m1.114[0m
+Hessian Eigenvalues: 6.94046e-04 1.49268e-03 2.45042e-03 ... 1.08926e+00 1.10362e+00 1.16368e+00
+Step   44 : Displace = [0m7.057e-02[0m/[0m2.400e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m3.267e-04[0m/[0m8.866e-04[0m (rms/max) E (change) = -2062.6230546560 ([0m-5.426e-05[0m) Quality = [0m1.349[0m
+Hessian Eigenvalues: 6.67465e-04 1.46895e-03 2.48085e-03 ... 1.08927e+00 1.10367e+00 1.16364e+00
+Step   45 : Displace = [0m3.072e-02[0m/[0m9.386e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.475e-04[0m/[0m7.017e-04[0m (rms/max) E (change) = -2062.6230914868 ([0m-3.683e-05[0m) Quality = [0m1.660[0m
+Hessian Eigenvalues: 5.44437e-04 1.53237e-03 2.47155e-03 ... 1.08974e+00 1.10393e+00 1.16311e+00
+Step   46 : Displace = [0m5.032e-02[0m/[0m1.500e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.840e-04[0m/[0m4.936e-04[0m (rms/max) E (change) = -2062.6231198608 ([0m-2.837e-05[0m) Quality = [0m1.170[0m
+Hessian Eigenvalues: 7.60940e-04 1.52971e-03 2.41415e-03 ... 1.08980e+00 1.10416e+00 1.16434e+00
+Step   47 : Displace = [0m1.831e-02[0m/[0m5.431e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.860e-04[0m/[0m5.231e-04[0m (rms/max) E (change) = -2062.6231328566 ([0m-1.300e-05[0m) Quality = [0m1.179[0m
+Hessian Eigenvalues: 1.11157e-03 1.64568e-03 2.93674e-03 ... 1.08993e+00 1.10399e+00 1.16597e+00
+Step   48 : Displace = [0m4.313e-02[0m/[0m1.089e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.787e-04[0m/[0m8.053e-04[0m (rms/max) E (change) = -2062.6231459542 ([0m-1.310e-05[0m) Quality = [0m0.657[0m
+Hessian Eigenvalues: 1.43789e-03 1.59121e-03 2.65244e-03 ... 1.09001e+00 1.10638e+00 1.16477e+00
+Step   49 : Displace = [0m1.582e-02[0m/[0m3.268e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.992e-04[0m/[0m4.590e-04[0m (rms/max) E (change) = -2062.6231660019 ([0m-2.005e-05[0m) Quality = [0m1.608[0m
+Hessian Eigenvalues: 8.85065e-04 1.70017e-03 2.65967e-03 ... 1.09006e+00 1.10399e+00 1.16488e+00
+Step   50 : Displace = [0m5.953e-02[0m/[0m1.241e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.348e-04[0m/[0m7.562e-04[0m (rms/max) E (change) = -2062.6231832656 ([0m-1.726e-05[0m) Quality = [0m0.642[0m
+Hessian Eigenvalues: 1.21097e-03 1.68085e-03 2.74733e-03 ... 1.09017e+00 1.10491e+00 1.16473e+00
+Step   51 : Displace = [0m1.779e-02[0m/[0m3.894e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.513e-04[0m/[92m3.532e-04[0m (rms/max) E (change) = -2062.6231939679 ([0m-1.070e-05[0m) Quality = [0m1.057[0m
+Hessian Eigenvalues: 1.59840e-03 1.86705e-03 2.73302e-03 ... 1.09086e+00 1.10511e+00 1.16472e+00
+Step   52 : Displace = [0m1.997e-02[0m/[0m4.284e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.330e-04[0m/[92m3.270e-04[0m (rms/max) E (change) = -2062.6232075747 ([0m-1.361e-05[0m) Quality = [0m1.128[0m
+Hessian Eigenvalues: 1.41673e-03 1.77752e-03 2.76333e-03 ... 1.09072e+00 1.10549e+00 1.16599e+00
+Step   53 : Displace = [0m1.878e-02[0m/[0m3.793e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.368e-04[0m/[92m3.566e-04[0m (rms/max) E (change) = -2062.6232177601 ([0m-1.019e-05[0m) Quality = [0m1.259[0m
+Hessian Eigenvalues: 1.13008e-03 1.71746e-03 2.78071e-03 ... 1.09079e+00 1.10515e+00 1.16721e+00
+Step   54 : Displace = [0m2.188e-02[0m/[0m3.957e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.419e-04[0m/[0m5.104e-04[0m (rms/max) E (change) = -2062.6232285676 ([0m-1.081e-05[0m) Quality = [0m1.380[0m
+Hessian Eigenvalues: 9.70882e-04 1.68027e-03 2.66294e-03 ... 1.09022e+00 1.10483e+00 1.16717e+00
+Step   55 : Displace = [0m1.808e-02[0m/[0m3.836e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.386e-04[0m/[92m4.233e-04[0m (rms/max) E (change) = -2062.6232378665 ([0m-9.299e-06[0m) Quality = [0m1.406[0m
+Hessian Eigenvalues: 1.60451e-03 1.87834e-03 2.47227e-03 ... 1.09036e+00 1.10478e+00 1.16835e+00
+Step   56 : Displace = [0m1.081e-02[0m/[0m2.095e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.150e-04[0m/[92m3.639e-04[0m (rms/max) E (change) = -2062.6232450230 ([0m-7.156e-06[0m) Quality = [0m1.238[0m
+Hessian Eigenvalues: 1.46706e-03 2.19279e-03 3.04529e-03 ... 1.09435e+00 1.10551e+00 1.16891e+00
+Step   57 : Displace = [0m1.370e-02[0m/[0m2.972e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.734e-04[0m/[0m6.712e-04[0m (rms/max) E (change) = -2062.6232505363 ([0m-5.513e-06[0m) Quality = [0m0.818[0m
+Hessian Eigenvalues: 1.62959e-03 2.49268e-03 3.00612e-03 ... 1.09435e+00 1.10531e+00 1.16923e+00
+Step   58 : Displace = [0m4.285e-03[0m/[0m1.048e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.420e-04[0m/[0m5.472e-04[0m (rms/max) E (change) = -2062.6232542362 ([0m-3.700e-06[0m) Quality = [0m1.228[0m
+Hessian Eigenvalues: 1.39951e-03 2.03873e-03 2.88321e-03 ... 1.08945e+00 1.10608e+00 1.17236e+00
+Step   59 : Displace = [0m1.502e-02[0m/[0m3.370e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.278e-04[0m/[0m6.868e-04[0m (rms/max) E (change) = -2062.6232570246 ([0m-2.788e-06[0m) Quality = [0m0.289[0m
+Hessian Eigenvalues: 1.52378e-03 2.11947e-03 2.82954e-03 ... 1.09324e+00 1.10783e+00 1.17138e+00
+Step   60 : Displace = [0m7.144e-03[0m/[0m1.546e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.221e-04[0m/[92m3.071e-04[0m (rms/max) E (change) = -2062.6232636050 ([0m-6.580e-06[0m) Quality = [0m1.439[0m
+Hessian Eigenvalues: 1.52683e-03 2.04810e-03 2.58061e-03 ... 1.08824e+00 1.10965e+00 1.16762e+00
+Step   61 : Displace = [0m9.531e-03[0m/[0m1.756e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.480e-04[0m/[92m4.378e-04[0m (rms/max) E (change) = -2062.6232749595 ([0m-1.135e-05[0m) Quality = [0m1.803[0m
+Hessian Eigenvalues: 9.49126e-04 1.59106e-03 2.56827e-03 ... 1.09177e+00 1.13070e+00 1.18565e+00
+Step   62 : Displace = [0m2.467e-02[0m/[0m5.100e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.931e-04[0m/[0m5.002e-04[0m (rms/max) E (change) = -2062.6232860463 ([0m-1.109e-05[0m) Quality = [0m1.084[0m
+Hessian Eigenvalues: 9.56961e-04 1.58249e-03 2.59008e-03 ... 1.09372e+00 1.12619e+00 1.18538e+00
+Step   63 : Displace = [0m6.886e-03[0m/[0m1.321e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.418e-04[0m/[92m3.545e-04[0m (rms/max) E (change) = -2062.6232913888 ([0m-5.343e-06[0m) Quality = [0m1.331[0m
+Hessian Eigenvalues: 1.00112e-03 1.58872e-03 2.56299e-03 ... 1.09268e+00 1.10972e+00 1.16272e+00
+Step   64 : Displace = [0m8.484e-03[0m/[0m1.610e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m7.471e-05[0m/[92m1.970e-04[0m (rms/max) E (change) = -2062.6232960771 ([0m-4.688e-06[0m) Quality = [0m1.194[0m
+Hessian Eigenvalues: 7.93154e-04 1.58742e-03 2.59928e-03 ... 1.09528e+00 1.12588e+00 1.18086e+00
+Step   65 : Displace = [0m1.778e-02[0m/[0m3.733e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.154e-04[0m/[92m3.457e-04[0m (rms/max) E (change) = -2062.6232991515 ([0m-3.074e-06[0m) Quality = [0m0.720[0m
+Hessian Eigenvalues: 1.45326e-03 1.65772e-03 2.63219e-03 ... 1.09616e+00 1.12506e+00 1.18533e+00
+Step   66 : Displace = [0m5.540e-03[0m/[0m1.097e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.349e-04[0m/[92m4.378e-04[0m (rms/max) E (change) = -2062.6233018666 ([0m-2.715e-06[0m) Quality = [0m1.040[0m
+Hessian Eigenvalues: 1.51381e-03 2.32574e-03 2.82764e-03 ... 1.09169e+00 1.11957e+00 1.16438e+00
+Step   67 : Displace = [0m9.573e-03[0m/[0m2.245e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.271e-04[0m/[92m4.478e-04[0m (rms/max) E (change) = -2062.6233051069 ([0m-3.240e-06[0m) Quality = [0m0.860[0m
+Hessian Eigenvalues: 1.61052e-03 2.38814e-03 3.27652e-03 ... 1.09363e+00 1.11198e+00 1.16065e+00
+Step   68 : Displace = [0m5.715e-03[0m/[0m1.104e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m9.647e-05[0m/[92m3.313e-04[0m (rms/max) E (change) = -2062.6233094899 ([0m-4.383e-06[0m) Quality = [0m1.969[0m
+Hessian Eigenvalues: 7.73105e-04 1.68786e-03 2.67377e-03 ... 1.09329e+00 1.11716e+00 1.16038e+00
+Step   69 : Displace = [0m2.840e-02[0m/[0m5.647e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.424e-04[0m/[0m5.575e-04[0m (rms/max) E (change) = -2062.6233146040 ([0m-5.114e-06[0m) Quality = [0m0.498[0m
+Hessian Eigenvalues: 9.40327e-04 1.68718e-03 2.66709e-03 ... 1.09508e+00 1.13811e+00 1.16221e+00
+Step   70 : Displace = [0m7.038e-03[0m/[0m1.382e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.246e-04[0m/[92m3.375e-04[0m (rms/max) E (change) = -2062.6233208943 ([0m-6.290e-06[0m) Quality = [0m1.184[0m
+Hessian Eigenvalues: 1.27307e-03 1.68673e-03 2.58076e-03 ... 1.09257e+00 1.11461e+00 1.16005e+00
+Step   71 : Displace = [0m1.806e-02[0m/[0m3.604e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m1.862e-04[0m/[0m8.336e-04[0m (rms/max) E (change) = -2062.6233292892 ([0m-8.395e-06[0m) Quality = [0m0.898[0m
+Hessian Eigenvalues: 6.50941e-04 1.68892e-03 2.64730e-03 ... 1.09873e+00 1.15591e+00 1.15982e+00
+Step   72 : Displace = [0m2.225e-02[0m/[0m4.777e-02[0m (rms/max) Trust = 3.000e-01 (=) Grad = [92m2.126e-04[0m/[0m8.516e-04[0m (rms/max) E (change) = -2062.6233421091 ([0m-1.282e-05[0m) Quality = [0m1.645[0m
+Hessian Eigenvalues: 1.04547e-04 1.72249e-03 2.64857e-03 ... 1.09597e+00 1.15499e+00 1.17640e+00
+Step   73 : Displace = [0m1.618e-01[0m/[0m3.700e-01[0m (rms/max) Trust = 3.000e-01 (=) Grad = [0m4.411e-04[0m/[0m1.159e-03[0m (rms/max) E (change) = -2062.6232883512 ([91m+5.376e-05[0m) Quality = [91m-1.031[0m
+[93mRejecting step - quality is lower than -1.0[0m
+Hessian Eigenvalues: 1.04547e-04 1.72249e-03 2.64857e-03 ... 1.09597e+00 1.15499e+00 1.17640e+00
+Step   74 : Displace = [0m8.079e-02[0m/[0m1.842e-01[0m (rms/max) Trust = 8.089e-02 ([1;91mx[0m) Grad = [92m2.703e-04[0m/[0m7.013e-04[0m (rms/max) E (change) = -2062.6233448207 ([0m-2.712e-06[0m) Quality = [0m0.068[0m
+Hessian Eigenvalues: 1.65553e-04 1.73010e-03 2.67852e-03 ... 1.09363e+00 1.14204e+00 1.16757e+00
+Step   75 : Displace = [0m2.922e-02[0m/[0m6.778e-02[0m (rms/max) Trust = 4.040e-02 ([91m-[0m) Grad = [92m1.832e-04[0m/[0m5.209e-04[0m (rms/max) E (change) = -2062.6233545428 ([0m-9.722e-06[0m) Quality = [0m0.962[0m
+Hessian Eigenvalues: 3.12811e-04 1.72966e-03 2.57691e-03 ... 1.08956e+00 1.11661e+00 1.16038e+00
+Step   76 : Displace = [0m1.701e-02[0m/[0m5.616e-02[0m (rms/max) Trust = 5.713e-02 ([92m+[0m) Grad = [92m1.639e-04[0m/[0m6.467e-04[0m (rms/max) E (change) = -2062.6233686907 ([0m-1.415e-05[0m) Quality = [0m1.117[0m
+Hessian Eigenvalues: 3.71000e-04 1.75246e-03 2.74129e-03 ... 1.09283e+00 1.12818e+00 1.16006e+00
+Step   77 : Displace = [0m2.905e-02[0m/[0m5.994e-02[0m (rms/max) Trust = 8.079e-02 ([92m+[0m) Grad = [92m2.352e-04[0m/[0m6.405e-04[0m (rms/max) E (change) = -2062.6233785789 ([0m-9.888e-06[0m) Quality = [0m0.811[0m
+Hessian Eigenvalues: 4.89100e-04 1.64639e-03 2.69014e-03 ... 1.09322e+00 1.14565e+00 1.16780e+00
+Step   78 : Displace = [0m1.726e-02[0m/[0m2.845e-02[0m (rms/max) Trust = 1.143e-01 ([92m+[0m) Grad = [92m1.725e-04[0m/[0m4.924e-04[0m (rms/max) E (change) = -2062.6233929128 ([0m-1.433e-05[0m) Quality = [0m1.197[0m
+Hessian Eigenvalues: 4.16857e-04 1.44732e-03 2.30490e-03 ... 1.08913e+00 1.12110e+00 1.16179e+00
+Step   79 : Displace = [0m4.474e-02[0m/[0m7.566e-02[0m (rms/max) Trust = 1.616e-01 ([92m+[0m) Grad = [92m2.313e-04[0m/[0m7.919e-04[0m (rms/max) E (change) = -2062.6234047203 ([0m-1.181e-05[0m) Quality = [0m0.467[0m
+Hessian Eigenvalues: 6.14374e-04 1.29556e-03 2.00188e-03 ... 1.09028e+00 1.11837e+00 1.16159e+00
+Step   80 : Displace = [0m2.459e-02[0m/[0m4.043e-02[0m (rms/max) Trust = 1.616e-01 (=) Grad = [92m2.009e-04[0m/[0m7.324e-04[0m (rms/max) E (change) = -2062.6234143282 ([0m-9.608e-06[0m) Quality = [0m0.823[0m
+Hessian Eigenvalues: 7.47763e-04 1.10652e-03 1.82152e-03 ... 1.09127e+00 1.12977e+00 1.16054e+00
+Step   81 : Displace = [0m2.793e-02[0m/[0m5.318e-02[0m (rms/max) Trust = 2.285e-01 ([92m+[0m) Grad = [92m1.442e-04[0m/[92m3.995e-04[0m (rms/max) E (change) = -2062.6234224087 ([0m-8.080e-06[0m) Quality = [0m0.671[0m
+Hessian Eigenvalues: 5.82943e-04 1.43049e-03 1.70561e-03 ... 1.09594e+00 1.12615e+00 1.16340e+00
+Step   82 : Displace = [0m2.591e-02[0m/[0m5.190e-02[0m (rms/max) Trust = 2.285e-01 (=) Grad = [92m1.388e-04[0m/[92m4.289e-04[0m (rms/max) E (change) = -2062.6234260005 ([0m-3.592e-06[0m) Quality = [0m0.383[0m
+Hessian Eigenvalues: 6.89007e-04 1.42449e-03 1.66565e-03 ... 1.09619e+00 1.12391e+00 1.16248e+00
+Step   83 : Displace = [0m7.781e-03[0m/[0m1.365e-02[0m (rms/max) Trust = 2.285e-01 (=) Grad = [92m1.368e-04[0m/[0m5.234e-04[0m (rms/max) E (change) = -2062.6234326833 ([0m-6.683e-06[0m) Quality = [0m1.520[0m
+Hessian Eigenvalues: 5.66958e-04 1.37953e-03 1.86170e-03 ... 1.09645e+00 1.13216e+00 1.16653e+00
+Step   84 : Displace = [0m3.717e-02[0m/[0m7.413e-02[0m (rms/max) Trust = 3.000e-01 ([92m+[0m) Grad = [92m2.296e-04[0m/[0m6.267e-04[0m (rms/max) E (change) = -2062.6234227979 ([91m+9.885e-06[0m) Quality = [91m-0.665[0m
+Hessian Eigenvalues: 8.16685e-04 1.39020e-03 1.80492e-03 ... 1.10061e+00 1.13224e+00 1.17684e+00
+Step   85 : Displace = [0m1.242e-02[0m/[0m2.410e-02[0m (rms/max) Trust = 1.859e-02 ([91m-[0m) Grad = [92m1.494e-04[0m/[92m4.385e-04[0m (rms/max) E (change) = -2062.6234322040 ([0m-9.406e-06[0m) Quality = [0m1.348[0m
+Hessian Eigenvalues: 1.14069e-03 1.23401e-03 1.81348e-03 ... 1.09244e+00 1.12772e+00 1.16292e+00
+Step   86 : Displace = [0m1.996e-02[0m/[0m4.219e-02[0m (rms/max) Trust = 2.629e-02 ([92m+[0m) Grad = [92m2.020e-04[0m/[0m8.010e-04[0m (rms/max) E (change) = -2062.6234273623 ([91m+4.842e-06[0m) Quality = [91m-0.817[0m
+Hessian Eigenvalues: 1.10887e-03 1.44584e-03 1.86578e-03 ... 1.10899e+00 1.14347e+00 1.16129e+00
+Step   87 : Displace = [0m4.232e-03[0m/[0m9.422e-03[0m (rms/max) Trust = 9.978e-03 ([91m-[0m) Grad = [92m9.612e-05[0m/[92m2.597e-04[0m (rms/max) E (change) = -2062.6234318628 ([0m-4.501e-06[0m) Quality = [0m1.670[0m
+Hessian Eigenvalues: 6.81917e-04 1.50172e-03 1.97855e-03 ... 1.12084e+00 1.12853e+00 1.17138e+00
+Step   88 : Displace = [0m1.440e-02[0m/[0m3.053e-02[0m (rms/max) Trust = 1.411e-02 ([92m+[0m) Grad = [92m1.666e-04[0m/[0m7.206e-04[0m (rms/max) E (change) = -2062.6234314578 ([92m+4.050e-07[0m) Quality = [91m-0.065[0m
+Hessian Eigenvalues: 9.81075e-04 1.62826e-03 1.98517e-03 ... 1.12076e+00 1.12535e+00 1.17507e+00
+Step   89 : Displace = [0m3.531e-03[0m/[0m8.257e-03[0m (rms/max) Trust = 7.055e-03 ([91m-[0m) Grad = [92m1.368e-04[0m/[0m5.565e-04[0m (rms/max) E (change) = -2062.6234344871 ([0m-3.029e-06[0m) Quality = [0m1.305[0m
+Hessian Eigenvalues: 8.86629e-04 1.72297e-03 1.97131e-03 ... 1.12400e+00 1.15900e+00 1.16629e+00
+Step   90 : Displace = [0m1.020e-02[0m/[0m1.860e-02[0m (rms/max) Trust = 9.978e-03 ([92m+[0m) Grad = [92m1.856e-04[0m/[0m6.708e-04[0m (rms/max) E (change) = -2062.6234337340 ([92m+7.531e-07[0m) Quality = [91m-0.110[0m
+Hessian Eigenvalues: 1.38358e-03 1.65576e-03 2.04117e-03 ... 1.12372e+00 1.15465e+00 1.19228e+00
+Step   91 : Displace = [0m5.049e-03[0m/[0m9.152e-03[0m (rms/max) Trust = 4.989e-03 ([91m-[0m) Grad = [92m1.632e-04[0m/[0m5.569e-04[0m (rms/max) E (change) = -2062.6234363435 ([0m-2.609e-06[0m) Quality = [0m0.887[0m
+Hessian Eigenvalues: 6.80910e-04 1.58910e-03 2.50081e-03 ... 1.11050e+00 1.13564e+00 1.16400e+00
+Step   92 : Displace = [0m6.701e-03[0m/[0m1.378e-02[0m (rms/max) Trust = 7.055e-03 ([92m+[0m) Grad = [92m1.105e-04[0m/[92m3.372e-04[0m (rms/max) E (change) = -2062.6234379250 ([0m-1.582e-06[0m) Quality = [0m0.262[0m
+Hessian Eigenvalues: 7.93515e-04 1.59491e-03 2.51605e-03 ... 1.11747e+00 1.15568e+00 1.16739e+00
+Step   93 : Displace = [0m6.939e-03[0m/[0m1.457e-02[0m (rms/max) Trust = 7.055e-03 (=) Grad = [92m1.152e-04[0m/[92m4.198e-04[0m (rms/max) E (change) = -2062.6234394486 ([0m-1.524e-06[0m) Quality = [0m0.377[0m
+Hessian Eigenvalues: 6.55893e-04 1.59618e-03 2.25330e-03 ... 1.12533e+00 1.14451e+00 1.16887e+00
+Step   94 : Displace = [0m6.806e-03[0m/[0m1.389e-02[0m (rms/max) Trust = 7.055e-03 (=) Grad = [92m1.546e-04[0m/[0m6.490e-04[0m (rms/max) E (change) = -2062.6234410272 ([0m-1.579e-06[0m) Quality = [0m0.341[0m
+Hessian Eigenvalues: 2.48531e-04 1.59309e-03 2.07832e-03 ... 1.12905e+00 1.16224e+00 1.20844e+00
+Step   95 : Displace = [0m7.465e-03[0m/[0m1.552e-02[0m (rms/max) Trust = 7.055e-03 (=) Grad = [92m1.597e-04[0m/[0m5.870e-04[0m (rms/max) E (change) = -2062.6234441369 ([0m-3.110e-06[0m) Quality = [0m0.547[0m
+Hessian Eigenvalues: 1.99626e-04 1.57315e-03 1.93719e-03 ... 1.12774e+00 1.16252e+00 1.22432e+00
+Step   96 : Displace = [0m7.002e-03[0m/[0m1.579e-02[0m (rms/max) Trust = 7.055e-03 (=) Grad = [92m1.703e-04[0m/[0m5.712e-04[0m (rms/max) E (change) = -2062.6234487169 ([0m-4.580e-06[0m) Quality = [0m0.733[0m
+Hessian Eigenvalues: 1.52627e-04 1.46026e-03 1.78218e-03 ... 1.14143e+00 1.16517e+00 1.18778e+00
+Step   97 : Displace = [0m7.167e-03[0m/[0m1.281e-02[0m (rms/max) Trust = 7.055e-03 (=) Grad = [92m1.155e-04[0m/[92m4.223e-04[0m (rms/max) E (change) = -2062.6234553876 ([0m-6.671e-06[0m) Quality = [0m0.866[0m
+Hessian Eigenvalues: 1.27305e-04 1.48977e-03 1.80687e-03 ... 1.13593e+00 1.15988e+00 1.17559e+00
+Step   98 : Displace = [0m9.527e-03[0m/[0m2.275e-02[0m (rms/max) Trust = 9.978e-03 ([92m+[0m) Grad = [92m1.595e-04[0m/[0m6.929e-04[0m (rms/max) E (change) = -2062.6234620945 ([0m-6.707e-06[0m) Quality = [0m0.727[0m
+Hessian Eigenvalues: 1.67832e-04 1.32264e-03 1.72433e-03 ... 1.13730e+00 1.15061e+00 1.17878e+00
+Step   99 : Displace = [0m9.972e-03[0m/[0m2.251e-02[0m (rms/max) Trust = 9.978e-03 (=) Grad = [92m1.242e-04[0m/[0m5.406e-04[0m (rms/max) E (change) = -2062.6234720346 ([0m-9.940e-06[0m) Quality = [0m0.912[0m
+Hessian Eigenvalues: 2.08564e-04 1.36400e-03 1.78746e-03 ... 1.14713e+00 1.17295e+00 1.19085e+00
+Step  100 : Displace = [0m1.365e-02[0m/[0m3.240e-02[0m (rms/max) Trust = 1.411e-02 ([92m+[0m) Grad = [92m1.192e-04[0m/[0m4.509e-04[0m (rms/max) E (change) = -2062.6234814099 ([0m-9.375e-06[0m) Quality = [0m0.883[0m
+Hessian Eigenvalues: 2.08564e-04 1.36400e-03 1.78746e-03 ... 1.14713e+00 1.17295e+00 1.19085e+00
+Maximum iterations reached (100); increase --maxiter for more
+overwrite output file: /home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/logs/SSIP_000150_0001.opt_q.log
+{
+  "schema_version": 1,
+  "stage": "stage1_optimize_reference_q",
+  "tag": "SSIP_000150_0001",
+  "status": "success",
+  "input_metadata_json": "/home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/cluster_radius_preprocessed_results/pure_EC/313K/3.00A_Li/SSIP_000150_0001.json",
+  "input_metadata_sha256": "9c1b271a6b5192d623d3fe7082bfb4b79469eff61d9c1e37b7597f918eb49b2f",
+  "input_xyz_path": "/home/rhosh/find_redox_mol/cluster_generation/sevennet-omni/results/run_pure_EC/prod/313K/cluster_radius/3.00A_Li/SSIP_000150_0001.xyz",
+  "input_xyz_sha256": "86cefcd64d431ef5490c6838d913dc47e12ae932cf0d6427b123f384b617d320",
+  "reference_state": {
+    "charge": 1,
+    "spin": 0,
+    "spin_source": "metadata"
+  },
+  "states": {
+    "reference_q": {
+      "charge": 1,
+      "spin": 0,
+      "spin_source": "metadata"
+    },
+    "reduction_q_minus_1": {
+      "charge": 0,
+      "spin": 1,
+      "spin_source": "metadata"
+    },
+    "oxidation_q_plus_1": {
+      "charge": 2,
+      "spin": 1,
+      "spin_source": "metadata"
+    }
+  },
+  "fragments": [
+    {
+      "fragment_id": 0,
+      "name": "EC",
+      "atom_indices": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "fragment_id": 1,
+      "name": "EC",
+      "atom_indices": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20
+      ]
+    },
+    {
+      "fragment_id": 2,
+      "name": "EC",
+      "atom_indices": [
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30
+      ]
+    },
+    {
+      "fragment_id": 3,
+      "name": "EC",
+      "atom_indices": [
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40
+      ]
+    },
+    {
+      "fragment_id": 4,
+      "name": "EC",
+      "atom_indices": [
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50
+      ]
+    },
+    {
+      "fragment_id": 5,
+      "name": "EC",
+      "atom_indices": [
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60
+      ]
+    },
+    {
+      "fragment_id": 6,
+      "name": "Li",
+      "atom_indices": [
+        0
+      ]
+    }
+  ],
+  "fragment_warnings": [],
+  "optimized_xyz_path": "/home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/xyz/SSIP_000150_0001.q_opt.xyz",
+  "optimization_trajectory_xyz_path": "/home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/xyz/SSIP_000150_0001.q_opt_trajectory.xyz",
+  "geometry_sha256": "ee346a12314dfbaa3ecec17dbfa3f5eb214e094f7672788827cee0e2c9ea8823",
+  "elements": [
+    "Li",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "H",
+    "H",
+    "H",
+    "H",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "H",
+    "H",
+    "H",
+    "H",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "H",
+    "H",
+    "H",
+    "H",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "H",
+    "H",
+    "H",
+    "H",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "H",
+    "H",
+    "H",
+    "H",
+    "O",
+    "C",
+    "O",
+    "C",
+    "C",
+    "O",
+    "H",
+    "H",
+    "H",
+    "H"
+  ],
+  "method": {
+    "xc": "B3LYP",
+    "basis": "6-311++G(d,p)",
+    "grid_level": 3,
+    "conv_tol": 1e-05,
+    "max_cycle": 100,
+    "max_geometry_steps": 100,
+    "solvent": "PCM(IEF-PCM)",
+    "solvent_eps": 18.5,
+    "solvent_model": "pcm",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 18.5,
+    "pcm_lebedev_order": 29
+  },
+  "method_signature": "796ec8fac7ebcb75d091d2bc00336688f86f9de9bff4d2b8bb2af0742f2fd113",
+  "solvent_model": "pcm",
+  "device": "gpu",
+  "log_path": "/home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/logs/SSIP_000150_0001.opt_q.log",
+  "output_json_path": "/home/rhosh/find_redox_mol/PySCF_B3LYP_6-311Gdp/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/json/SSIP_000150_0001.opt_q.json",
+  "wall_time_sec": 3547.0704209804535
+}

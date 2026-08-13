@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "stage": "stage5_adiabatic_relaxation",
+  "tag": "SSIP_000000_0002",
+  "status": "success",
+  "mode": "reduction",
+  "input_frontier_json": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li/results_stage2/json/SSIP_000000_0002.frontier_q.json",
+  "reference_xyz_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li/results_stage1/xyz/SSIP_000000_0002.q_opt.xyz",
+  "reference_geometry_sha256": "f95bf8def1d3a3d6f45e7b3395b2eada043b501a4a3d6b7feb62177805c561c0",
+  "initial_geometry_source": "stage1_optimized",
+  "relaxed_xyz_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li/results_stage5/reduction/xyz/SSIP_000000_0002.reduction_relaxed.xyz",
+  "relaxed_geometry_trajectory_xyz_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li/results_stage5/reduction/xyz/SSIP_000000_0002.reduction_relaxed_trajectory.xyz",
+  "relaxed_geometry_sha256": "57a0f4697809bf4eab22fc4c7298f627a10393983249719d7f7b04046d87a01e",
+  "reference_state": {
+    "charge": 1,
+    "spin": 0,
+    "spin_source": "metadata"
+  },
+  "target_state": {
+    "charge": 0,
+    "spin": 1,
+    "spin_source": "metadata"
+  },
+  "reference_energy_hartree": -1880.6271435354083,
+  "reference_energy_reused_from_stage2": true,
+  "target_relaxed_energy_hartree": -1880.6870665173594,
+  "adiabatic_ea_eV": 1.6305874068828528,
+  "geometry_optimization_method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-svpd",
+    "grid_level": 3,
+    "conv_tol": 1e-05,
+    "max_cycle": 100,
+    "max_geometry_steps": 100,
+    "solvent": "IEF-PCM",
+    "solvent_eps": 18.5
+  },
+  "geometry_optimization_method_signature": "b95a2311edadf8593f46d489b0968cdde07cf0bf6f5ccc35ee5024daf5f8a6cc",
+  "final_energy_method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-tzvpd",
+    "grid_level": 3,
+    "conv_tol": 1e-07,
+    "max_cycle": 100,
+    "solvent": "PCM(IEF-PCM)",
+    "solvent_eps": 18.5,
+    "solvent_model": "pcm",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 18.5,
+    "pcm_lebedev_order": 29
+  },
+  "final_energy_method_signature": "cb5ad4b7d9b6dc05183feb04e7ef2b48ffea59276aa22463015080f2cc8f2087",
+  "adiabatic_protocol": "same_final_method_energy_difference_with_target_geometry_relaxed_at_lower_level",
+  "analysis_scope": "stable_relaxed_geometry_and_energy_only_no_fragment_no_ocr",
+  "scf": {
+    "converged": true,
+    "attempts": [
+      {
+        "attempt": 1,
+        "converged": true,
+        "energy_hartree": -1880.6870665173594,
+        "level_shift": 0.0,
+        "damp": 0.0
+      }
+    ]
+  },
+  "spin_square": {
+    "s2": 0.7532899283477548,
+    "multiplicity_estimate": 2.0032872268826103
+  },
+  "solvent_model": "pcm",
+  "device": "gpu",
+  "opt_log_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li/results_stage5/reduction/logs/SSIP_000000_0002.adiabatic_reduction_opt.log",
+  "sp_log_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_EC_DEC_1to1/3.00A_Li/results_stage5/reduction/logs/SSIP_000000_0002.adiabatic_reduction_sp.log",
+  "wall_time_sec": 15676.923759698868
+}

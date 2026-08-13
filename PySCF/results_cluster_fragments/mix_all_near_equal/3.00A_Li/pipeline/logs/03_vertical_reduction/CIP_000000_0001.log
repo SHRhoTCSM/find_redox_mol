@@ -1,0 +1,60 @@
+WARN: HOMO 0.0215367383689034 >= LUMO 0.0224894139388867
+output file: /home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage3/logs/CIP_000000_0001.vertical_qm1.log
+{
+  "schema_version": 1,
+  "stage": "stage3_vertical_reduction_qm1",
+  "tag": "CIP_000000_0001",
+  "status": "success",
+  "input_frontier_json": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage2/json/CIP_000000_0001.frontier_q.json",
+  "optimized_xyz_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage1/xyz/CIP_000000_0001.q_opt.xyz",
+  "geometry_sha256": "9341b8bb2d84947e7fbb651ebc29ab58f995bb0428ba22ccd4efaa1796bb7bec",
+  "reference_state": {
+    "charge": 0,
+    "spin": 0,
+    "spin_source": "metadata"
+  },
+  "target_state": {
+    "charge": -1,
+    "spin": 1,
+    "spin_source": "metadata"
+  },
+  "reference_energy_hartree": -2057.7378665985107,
+  "reference_energy_reused_from_stage2": true,
+  "target_energy_hartree": -2057.7501326570446,
+  "vertical_ea_eV": 0.3337764564817491,
+  "method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-tzvpd",
+    "grid_level": 3,
+    "conv_tol": 1e-07,
+    "max_cycle": 100,
+    "solvent": "PCM(IEF-PCM)",
+    "solvent_eps": 18.5,
+    "solvent_model": "pcm",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 18.5,
+    "pcm_lebedev_order": 29
+  },
+  "method_signature": "cb5ad4b7d9b6dc05183feb04e7ef2b48ffea59276aa22463015080f2cc8f2087",
+  "analysis_scope": "energy_only_no_fragment_no_ocr",
+  "scf": {
+    "converged": true,
+    "attempts": [
+      {
+        "attempt": 1,
+        "converged": true,
+        "energy_hartree": -2057.7501326570446,
+        "level_shift": 0.0,
+        "damp": 0.0
+      }
+    ]
+  },
+  "spin_square": {
+    "s2": 0.7502530131546052,
+    "multiplicity_estimate": 2.000252997152715
+  },
+  "solvent_model": "pcm",
+  "device": "gpu",
+  "log_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage3/logs/CIP_000000_0001.vertical_qm1.log",
+  "wall_time_sec": 771.8301060199738
+}

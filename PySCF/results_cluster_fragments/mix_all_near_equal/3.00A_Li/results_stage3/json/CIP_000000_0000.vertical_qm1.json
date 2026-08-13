@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "stage": "stage3_vertical_reduction_qm1",
+  "tag": "CIP_000000_0000",
+  "status": "success",
+  "input_frontier_json": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage2/json/CIP_000000_0000.frontier_q.json",
+  "optimized_xyz_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage1/xyz/CIP_000000_0000.q_opt.xyz",
+  "geometry_sha256": "f660c39f212ef22473a5407bedb0a1f113c2e7bbb0f15b1208d5a3a2af662d0a",
+  "reference_state": {
+    "charge": 0,
+    "spin": 0,
+    "spin_source": "metadata"
+  },
+  "target_state": {
+    "charge": -1,
+    "spin": 1,
+    "spin_source": "metadata"
+  },
+  "reference_energy_hartree": -2017.17459339067,
+  "reference_energy_reused_from_stage2": true,
+  "target_energy_hartree": -2017.185493972303,
+  "vertical_ea_eV": 0.2966199371213619,
+  "method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-tzvpd",
+    "grid_level": 3,
+    "conv_tol": 1e-07,
+    "max_cycle": 100,
+    "solvent": "PCM(IEF-PCM)",
+    "solvent_eps": 18.5,
+    "solvent_model": "pcm",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 18.5,
+    "pcm_lebedev_order": 29
+  },
+  "method_signature": "cb5ad4b7d9b6dc05183feb04e7ef2b48ffea59276aa22463015080f2cc8f2087",
+  "analysis_scope": "energy_only_no_fragment_no_ocr",
+  "scf": {
+    "converged": true,
+    "attempts": [
+      {
+        "attempt": 1,
+        "converged": false,
+        "energy_hartree": -2017.1853540304623,
+        "level_shift": 0.0,
+        "damp": 0.0
+      },
+      {
+        "attempt": 2,
+        "converged": true,
+        "energy_hartree": -2017.185493972303,
+        "level_shift": 0.2,
+        "damp": 0.2
+      }
+    ]
+  },
+  "spin_square": {
+    "s2": 0.750317310287528,
+    "multiplicity_estimate": 2.000317285120066
+  },
+  "solvent_model": "pcm",
+  "device": "gpu",
+  "log_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage3/logs/CIP_000000_0000.vertical_qm1.log",
+  "wall_time_sec": 2789.130939722061
+}

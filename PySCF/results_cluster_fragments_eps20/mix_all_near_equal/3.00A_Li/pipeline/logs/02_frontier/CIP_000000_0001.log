@@ -1,0 +1,2513 @@
+output file: /home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage2/logs/CIP_000000_0001.frontier_q.log
+{
+  "schema_version": 1,
+  "stage": "stage2_frontier_screen_q",
+  "tag": "CIP_000000_0001",
+  "status": "success",
+  "input_opt_json": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage1/json/CIP_000000_0001.opt_q.json",
+  "optimized_xyz_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage1/xyz/CIP_000000_0001.q_opt.xyz",
+  "geometry_sha256": "3061d4283eea775c5411c7bbed6b9c779b29e6472ac3bdde92ed631bd9ae9937",
+  "reference_state": {
+    "charge": 0,
+    "spin": 0,
+    "spin_source": "metadata"
+  },
+  "states": {
+    "reference_q": {
+      "charge": 0,
+      "spin": 0,
+      "spin_source": "metadata"
+    },
+    "reduction_q_minus_1": {
+      "charge": -1,
+      "spin": 1,
+      "spin_source": "metadata"
+    },
+    "oxidation_q_plus_1": {
+      "charge": 1,
+      "spin": 1,
+      "spin_source": "metadata"
+    }
+  },
+  "fragments": [
+    {
+      "fragment_id": 0,
+      "name": "EC",
+      "atom_indices": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "fragment_id": 1,
+      "name": "DEC",
+      "atom_indices": [
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28
+      ]
+    },
+    {
+      "fragment_id": 2,
+      "name": "PF6",
+      "atom_indices": [
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35
+      ]
+    },
+    {
+      "fragment_id": 3,
+      "name": "DMC",
+      "atom_indices": [
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47
+      ]
+    },
+    {
+      "fragment_id": 4,
+      "name": "Li",
+      "atom_indices": [
+        0
+      ]
+    }
+  ],
+  "fragment_warnings": [],
+  "reference_energy_hartree": -2057.738209758997,
+  "reference_energy_method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-tzvpd",
+    "grid_level": 3,
+    "conv_tol": 1e-07,
+    "max_cycle": 100,
+    "solvent": "PCM(IEF-PCM)",
+    "solvent_eps": 20.0,
+    "solvent_model": "pcm",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 20.0,
+    "pcm_lebedev_order": 29
+  },
+  "reference_energy_method_signature": "9c182493520e18d039aa6d9753df74b9b55a3d2e9571852445077bf2e53c56c0",
+  "frontier": {
+    "window": 3,
+    "global": {
+      "homo": {
+        "channel": "restricted",
+        "mo_index": 114,
+        "energy_hartree": -0.4207601592007752,
+        "energy_eV": -11.449467208935696
+      },
+      "lumo": {
+        "channel": "restricted",
+        "mo_index": 115,
+        "energy_hartree": 0.043365196262570266,
+        "energy_eV": 1.1800271051338747
+      },
+      "gap_eV": 12.62949431406957
+    },
+    "channels": [
+      {
+        "label": "restricted",
+        "homo_index": 114,
+        "lumo_index": 115,
+        "homo_energy_eV": -11.449467208935696,
+        "lumo_energy_eV": 1.1800271051338747,
+        "gap_eV": 12.62949431406957,
+        "homo_window_indices": [
+          112,
+          113,
+          114
+        ],
+        "lumo_window_indices": [
+          115,
+          116,
+          117
+        ],
+        "orbitals": [
+          {
+            "kind": "occupied_frontier",
+            "mo_index": 112,
+            "energy_hartree": -0.4263628122038723,
+            "energy_eV": -11.601923163805214,
+            "occupation": 2.0,
+            "atom_population_sum": 0.9999999999999888,
+            "atom_populations": [
+              {
+                "atom_index": 0,
+                "element": "Li",
+                "population": 0.00012188156557344598,
+                "normalized_population": 0.00012188156557344735
+              },
+              {
+                "atom_index": 1,
+                "element": "O",
+                "population": 0.015289993331800377,
+                "normalized_population": 0.015289993331800549
+              },
+              {
+                "atom_index": 2,
+                "element": "C",
+                "population": 0.00025206290681577904,
+                "normalized_population": 0.00025206290681578186
+              },
+              {
+                "atom_index": 3,
+                "element": "O",
+                "population": 0.0009520784194077954,
+                "normalized_population": 0.000952078419407806
+              },
+              {
+                "atom_index": 4,
+                "element": "C",
+                "population": 0.0001543401370485144,
+                "normalized_population": 0.00015434013704851613
+              },
+              {
+                "atom_index": 5,
+                "element": "C",
+                "population": 0.0007636561920434009,
+                "normalized_population": 0.0007636561920434094
+              },
+              {
+                "atom_index": 6,
+                "element": "O",
+                "population": 0.0034140308952568714,
+                "normalized_population": 0.0034140308952569096
+              },
+              {
+                "atom_index": 7,
+                "element": "H",
+                "population": 2.3206317771300255e-05,
+                "normalized_population": 2.3206317771300516e-05
+              },
+              {
+                "atom_index": 8,
+                "element": "H",
+                "population": 1.76674702961204e-05,
+                "normalized_population": 1.7667470296120595e-05
+              },
+              {
+                "atom_index": 9,
+                "element": "H",
+                "population": 0.0006053311559753574,
+                "normalized_population": 0.0006053311559753642
+              },
+              {
+                "atom_index": 10,
+                "element": "H",
+                "population": 0.0002999193978215556,
+                "normalized_population": 0.00029991939782155895
+              },
+              {
+                "atom_index": 11,
+                "element": "C",
+                "population": 0.002157997758700573,
+                "normalized_population": 0.002157997758700597
+              },
+              {
+                "atom_index": 12,
+                "element": "C",
+                "population": 0.008899199999341073,
+                "normalized_population": 0.008899199999341174
+              },
+              {
+                "atom_index": 13,
+                "element": "O",
+                "population": 0.03060945675059583,
+                "normalized_population": 0.030609456750596172
+              },
+              {
+                "atom_index": 14,
+                "element": "C",
+                "population": 0.00020690465638390697,
+                "normalized_population": 0.0002069046563839093
+              },
+              {
+                "atom_index": 15,
+                "element": "O",
+                "population": 0.006817432552924534,
+                "normalized_population": 0.006817432552924611
+              },
+              {
+                "atom_index": 16,
+                "element": "O",
+                "population": 0.01272713949594064,
+                "normalized_population": 0.012727139495940782
+              },
+              {
+                "atom_index": 17,
+                "element": "C",
+                "population": 0.00451713634074905,
+                "normalized_population": 0.0045171363407491005
+              },
+              {
+                "atom_index": 18,
+                "element": "C",
+                "population": 0.0008758779291132382,
+                "normalized_population": 0.0008758779291132481
+              },
+              {
+                "atom_index": 19,
+                "element": "H",
+                "population": 0.0013448433432837314,
+                "normalized_population": 0.0013448433432837466
+              },
+              {
+                "atom_index": 20,
+                "element": "H",
+                "population": 2.3367889156594646e-06,
+                "normalized_population": 2.336788915659491e-06
+              },
+              {
+                "atom_index": 21,
+                "element": "H",
+                "population": 0.001986361206369694,
+                "normalized_population": 0.0019863612063697163
+              },
+              {
+                "atom_index": 22,
+                "element": "H",
+                "population": 0.005928686515150543,
+                "normalized_population": 0.0059286865151506095
+              },
+              {
+                "atom_index": 23,
+                "element": "H",
+                "population": 0.006818595704259223,
+                "normalized_population": 0.0068185957042592995
+              },
+              {
+                "atom_index": 24,
+                "element": "H",
+                "population": 0.0026757036697384485,
+                "normalized_population": 0.0026757036697384784
+              },
+              {
+                "atom_index": 25,
+                "element": "H",
+                "population": 0.002927018130907382,
+                "normalized_population": 0.002927018130907415
+              },
+              {
+                "atom_index": 26,
+                "element": "H",
+                "population": 0.000620003438976616,
+                "normalized_population": 0.0006200034389766229
+              },
+              {
+                "atom_index": 27,
+                "element": "H",
+                "population": 0.0008775571848818391,
+                "normalized_population": 0.0008775571848818489
+              },
+              {
+                "atom_index": 28,
+                "element": "H",
+                "population": 0.00010742807156226698,
+                "normalized_population": 0.00010742807156226818
+              },
+              {
+                "atom_index": 29,
+                "element": "P",
+                "population": 2.2687331009574075e-05,
+                "normalized_population": 2.268733100957433e-05
+              },
+              {
+                "atom_index": 30,
+                "element": "F",
+                "population": 1.685699050962155e-05,
+                "normalized_population": 1.685699050962174e-05
+              },
+              {
+                "atom_index": 31,
+                "element": "F",
+                "population": 8.757887195464311e-05,
+                "normalized_population": 8.757887195464409e-05
+              },
+              {
+                "atom_index": 32,
+                "element": "F",
+                "population": 0.00022435186845884907,
+                "normalized_population": 0.0002243518684588516
+              },
+              {
+                "atom_index": 33,
+                "element": "F",
+                "population": 8.468115137325207e-05,
+                "normalized_population": 8.468115137325301e-05
+              },
+              {
+                "atom_index": 34,
+                "element": "F",
+                "population": 0.001102640358510399,
+                "normalized_population": 0.0011026403585104115
+              },
+              {
+                "atom_index": 35,
+                "element": "F",
+                "population": 3.24208871321317e-05,
+                "normalized_population": 3.242088713213207e-05
+              },
+              {
+                "atom_index": 36,
+                "element": "C",
+                "population": 0.004042287123374147,
+                "normalized_population": 0.004042287123374192
+              },
+              {
+                "atom_index": 37,
+                "element": "O",
+                "population": 0.11290703296322373,
+                "normalized_population": 0.11290703296322499
+              },
+              {
+                "atom_index": 38,
+                "element": "C",
+                "population": 0.0056059500268926706,
+                "normalized_population": 0.005605950026892733
+              },
+              {
+                "atom_index": 39,
+                "element": "O",
+                "population": 0.6540300117514778,
+                "normalized_population": 0.6540300117514851
+              },
+              {
+                "atom_index": 40,
+                "element": "O",
+                "population": 0.09674285779312053,
+                "normalized_population": 0.09674285779312161
+              },
+              {
+                "atom_index": 41,
+                "element": "C",
+                "population": 0.004270733354785728,
+                "normalized_population": 0.004270733354785776
+              },
+              {
+                "atom_index": 42,
+                "element": "H",
+                "population": 0.003574269745513516,
+                "normalized_population": 0.003574269745513556
+              },
+              {
+                "atom_index": 43,
+                "element": "H",
+                "population": 0.0002198278580662217,
+                "normalized_population": 0.00021982785806622416
+              },
+              {
+                "atom_index": 44,
+                "element": "H",
+                "population": 0.0008785497791310659,
+                "normalized_population": 0.0008785497791310758
+              },
+              {
+                "atom_index": 45,
+                "element": "H",
+                "population": 0.0003904309363008108,
+                "normalized_population": 0.0003904309363008152
+              },
+              {
+                "atom_index": 46,
+                "element": "H",
+                "population": 0.000645784975304507,
+                "normalized_population": 0.0006457849753045143
+              },
+              {
+                "atom_index": 47,
+                "element": "H",
+                "population": 0.0031271989062447597,
+                "normalized_population": 0.003127198906244795
+              }
+            ],
+            "fragment_populations": [
+              {
+                "fragment_id": 0,
+                "name": "EC",
+                "atom_indices": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10
+                ],
+                "population": 0.02177228622423707,
+                "normalized_population": 0.021772286224237315
+              },
+              {
+                "fragment_id": 1,
+                "name": "DEC",
+                "atom_indices": [
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28
+                ],
+                "population": 0.09009967953779423,
+                "normalized_population": 0.09009967953779524
+              },
+              {
+                "fragment_id": 2,
+                "name": "PF6",
+                "atom_indices": [
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35
+                ],
+                "population": 0.0015712174589484706,
+                "normalized_population": 0.0015712174589484881
+              },
+              {
+                "fragment_id": 3,
+                "name": "DMC",
+                "atom_indices": [
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "population": 0.8864349352134355,
+                "normalized_population": 0.8864349352134455
+              },
+              {
+                "fragment_id": 4,
+                "name": "Li",
+                "atom_indices": [
+                  0
+                ],
+                "population": 0.00012188156557344598,
+                "normalized_population": 0.00012188156557344735
+              }
+            ]
+          },
+          {
+            "kind": "occupied_frontier",
+            "mo_index": 113,
+            "energy_hartree": -0.421666042531704,
+            "energy_eV": -11.4741175501474,
+            "occupation": 2.0,
+            "atom_population_sum": 1.0000000000000184,
+            "atom_populations": [
+              {
+                "atom_index": 0,
+                "element": "Li",
+                "population": 0.00010132480024468972,
+                "normalized_population": 0.00010132480024468785
+              },
+              {
+                "atom_index": 1,
+                "element": "O",
+                "population": 0.004912753295554519,
+                "normalized_population": 0.004912753295554429
+              },
+              {
+                "atom_index": 2,
+                "element": "C",
+                "population": 0.00016657410099532873,
+                "normalized_population": 0.00016657410099532566
+              },
+              {
+                "atom_index": 3,
+                "element": "O",
+                "population": 0.00039999033460000647,
+                "normalized_population": 0.0003999903345999991
+              },
+              {
+                "atom_index": 4,
+                "element": "C",
+                "population": 1.6611202924536106e-05,
+                "normalized_population": 1.66112029245358e-05
+              },
+              {
+                "atom_index": 5,
+                "element": "C",
+                "population": 0.0004352727954929701,
+                "normalized_population": 0.0004352727954929621
+              },
+              {
+                "atom_index": 6,
+                "element": "O",
+                "population": 0.002723025678818468,
+                "normalized_population": 0.0027230256788184177
+              },
+              {
+                "atom_index": 7,
+                "element": "H",
+                "population": 2.2579326822769316e-05,
+                "normalized_population": 2.25793268227689e-05
+              },
+              {
+                "atom_index": 8,
+                "element": "H",
+                "population": 4.739463290261484e-07,
+                "normalized_population": 4.7394632902613965e-07
+              },
+              {
+                "atom_index": 9,
+                "element": "H",
+                "population": 0.0003229165282918647,
+                "normalized_population": 0.00032291652829185874
+              },
+              {
+                "atom_index": 10,
+                "element": "H",
+                "population": 0.00025886278049172757,
+                "normalized_population": 0.0002588627804917228
+              },
+              {
+                "atom_index": 11,
+                "element": "C",
+                "population": 0.003621926783123537,
+                "normalized_population": 0.0036219267831234703
+              },
+              {
+                "atom_index": 12,
+                "element": "C",
+                "population": 0.0022508266924006724,
+                "normalized_population": 0.002250826692400631
+              },
+              {
+                "atom_index": 13,
+                "element": "O",
+                "population": 0.10220779037364901,
+                "normalized_population": 0.10220779037364712
+              },
+              {
+                "atom_index": 14,
+                "element": "C",
+                "population": 0.005653911654464544,
+                "normalized_population": 0.00565391165446444
+              },
+              {
+                "atom_index": 15,
+                "element": "O",
+                "population": 0.7256818875224301,
+                "normalized_population": 0.7256818875224168
+              },
+              {
+                "atom_index": 16,
+                "element": "O",
+                "population": 0.10810747590295948,
+                "normalized_population": 0.10810747590295748
+              },
+              {
+                "atom_index": 17,
+                "element": "C",
+                "population": 0.004895226940155817,
+                "normalized_population": 0.004895226940155727
+              },
+              {
+                "atom_index": 18,
+                "element": "C",
+                "population": 0.004079365876134328,
+                "normalized_population": 0.0040793658761342525
+              },
+              {
+                "atom_index": 19,
+                "element": "H",
+                "population": 0.000674150378390426,
+                "normalized_population": 0.0006741503783904135
+              },
+              {
+                "atom_index": 20,
+                "element": "H",
+                "population": 0.0031231385765055405,
+                "normalized_population": 0.003123138576505483
+              },
+              {
+                "atom_index": 21,
+                "element": "H",
+                "population": 0.0001862362737680091,
+                "normalized_population": 0.00018623627376800566
+              },
+              {
+                "atom_index": 22,
+                "element": "H",
+                "population": 0.00024495099479657955,
+                "normalized_population": 0.00024495099479657505
+              },
+              {
+                "atom_index": 23,
+                "element": "H",
+                "population": 0.0005621859422879932,
+                "normalized_population": 0.0005621859422879828
+              },
+              {
+                "atom_index": 24,
+                "element": "H",
+                "population": 0.0005737894173587401,
+                "normalized_population": 0.0005737894173587295
+              },
+              {
+                "atom_index": 25,
+                "element": "H",
+                "population": 0.0028569973657258073,
+                "normalized_population": 0.002856997365725755
+              },
+              {
+                "atom_index": 26,
+                "element": "H",
+                "population": 6.827997884472754e-05,
+                "normalized_population": 6.827997884472628e-05
+              },
+              {
+                "atom_index": 27,
+                "element": "H",
+                "population": 0.0018827354199461555,
+                "normalized_population": 0.0018827354199461208
+              },
+              {
+                "atom_index": 28,
+                "element": "H",
+                "population": 0.002629258942608645,
+                "normalized_population": 0.0026292589426085964
+              },
+              {
+                "atom_index": 29,
+                "element": "P",
+                "population": 1.0929626010137833e-05,
+                "normalized_population": 1.0929626010137631e-05
+              },
+              {
+                "atom_index": 30,
+                "element": "F",
+                "population": 5.418272264765888e-05,
+                "normalized_population": 5.4182722647657884e-05
+              },
+              {
+                "atom_index": 31,
+                "element": "F",
+                "population": 4.888783202590935e-05,
+                "normalized_population": 4.888783202590845e-05
+              },
+              {
+                "atom_index": 32,
+                "element": "F",
+                "population": 6.363612719544067e-05,
+                "normalized_population": 6.36361271954395e-05
+              },
+              {
+                "atom_index": 33,
+                "element": "F",
+                "population": 2.942472576926283e-06,
+                "normalized_population": 2.9424725769262287e-06
+              },
+              {
+                "atom_index": 34,
+                "element": "F",
+                "population": 0.00029665963829483773,
+                "normalized_population": 0.00029665963829483225
+              },
+              {
+                "atom_index": 35,
+                "element": "F",
+                "population": 5.892814527106971e-06,
+                "normalized_population": 5.892814527106863e-06
+              },
+              {
+                "atom_index": 36,
+                "element": "C",
+                "population": 0.0008263655220026928,
+                "normalized_population": 0.0008263655220026776
+              },
+              {
+                "atom_index": 37,
+                "element": "O",
+                "population": 0.00836808842891116,
+                "normalized_population": 0.008368088428911005
+              },
+              {
+                "atom_index": 38,
+                "element": "C",
+                "population": 0.0001408697489713883,
+                "normalized_population": 0.0001408697489713857
+              },
+              {
+                "atom_index": 39,
+                "element": "O",
+                "population": 0.009169757573180936,
+                "normalized_population": 0.009169757573180767
+              },
+              {
+                "atom_index": 40,
+                "element": "O",
+                "population": 0.0006630849494995408,
+                "normalized_population": 0.0006630849494995286
+              },
+              {
+                "atom_index": 41,
+                "element": "C",
+                "population": 0.00016233672512965398,
+                "normalized_population": 0.000162336725129651
+              },
+              {
+                "atom_index": 42,
+                "element": "H",
+                "population": 0.00018833764421749224,
+                "normalized_population": 0.00018833764421748877
+              },
+              {
+                "atom_index": 43,
+                "element": "H",
+                "population": 0.0010364901266068686,
+                "normalized_population": 0.0010364901266068495
+              },
+              {
+                "atom_index": 44,
+                "element": "H",
+                "population": 0.00011120374240351087,
+                "normalized_population": 0.00011120374240350883
+              },
+              {
+                "atom_index": 45,
+                "element": "H",
+                "population": 2.091601092337669e-05,
+                "normalized_population": 2.0916010923376303e-05
+              },
+              {
+                "atom_index": 46,
+                "element": "H",
+                "population": 0.0001542513534397628,
+                "normalized_population": 0.00015425135343975996
+              },
+              {
+                "atom_index": 47,
+                "element": "H",
+                "population": 1.4647115337983542e-05,
+                "normalized_population": 1.4647115337983273e-05
+              }
+            ],
+            "fragment_populations": [
+              {
+                "fragment_id": 0,
+                "name": "EC",
+                "atom_indices": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10
+                ],
+                "population": 0.009259059990321216,
+                "normalized_population": 0.009259059990321046
+              },
+              {
+                "fragment_id": 1,
+                "name": "DEC",
+                "atom_indices": [
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28
+                ],
+                "population": 0.9693001350355502,
+                "normalized_population": 0.9693001350355324
+              },
+              {
+                "fragment_id": 2,
+                "name": "PF6",
+                "atom_indices": [
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35
+                ],
+                "population": 0.0004831312332780177,
+                "normalized_population": 0.0004831312332780088
+              },
+              {
+                "fragment_id": 3,
+                "name": "DMC",
+                "atom_indices": [
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "population": 0.020856348940624363,
+                "normalized_population": 0.020856348940623978
+              },
+              {
+                "fragment_id": 4,
+                "name": "Li",
+                "atom_indices": [
+                  0
+                ],
+                "population": 0.00010132480024468972,
+                "normalized_population": 0.00010132480024468785
+              }
+            ]
+          },
+          {
+            "kind": "occupied_frontier",
+            "mo_index": 114,
+            "energy_hartree": -0.4207601592007752,
+            "energy_eV": -11.449467208935696,
+            "occupation": 2.0,
+            "atom_population_sum": 1.0000000000000018,
+            "atom_populations": [
+              {
+                "atom_index": 0,
+                "element": "Li",
+                "population": 1.2605246335964355e-05,
+                "normalized_population": 1.2605246335964333e-05
+              },
+              {
+                "atom_index": 1,
+                "element": "O",
+                "population": 0.008268040562824359,
+                "normalized_population": 0.008268040562824345
+              },
+              {
+                "atom_index": 2,
+                "element": "C",
+                "population": 0.00011453510427253874,
+                "normalized_population": 0.00011453510427253853
+              },
+              {
+                "atom_index": 3,
+                "element": "O",
+                "population": 0.0006988729222801669,
+                "normalized_population": 0.0006988729222801657
+              },
+              {
+                "atom_index": 4,
+                "element": "C",
+                "population": 0.00011539934861834701,
+                "normalized_population": 0.00011539934861834681
+              },
+              {
+                "atom_index": 5,
+                "element": "C",
+                "population": 0.00032038327021621565,
+                "normalized_population": 0.0003203832702162151
+              },
+              {
+                "atom_index": 6,
+                "element": "O",
+                "population": 0.0016208536319330161,
+                "normalized_population": 0.0016208536319330133
+              },
+              {
+                "atom_index": 7,
+                "element": "H",
+                "population": 9.230793363359102e-05,
+                "normalized_population": 9.230793363359086e-05
+              },
+              {
+                "atom_index": 8,
+                "element": "H",
+                "population": 1.7063585096029858e-06,
+                "normalized_population": 1.7063585096029829e-06
+              },
+              {
+                "atom_index": 9,
+                "element": "H",
+                "population": 0.0002162541004652035,
+                "normalized_population": 0.0002162541004652031
+              },
+              {
+                "atom_index": 10,
+                "element": "H",
+                "population": 7.363947613951696e-05,
+                "normalized_population": 7.363947613951683e-05
+              },
+              {
+                "atom_index": 11,
+                "element": "C",
+                "population": 0.018353401218209477,
+                "normalized_population": 0.018353401218209445
+              },
+              {
+                "atom_index": 12,
+                "element": "C",
+                "population": 0.065118318494769,
+                "normalized_population": 0.06511831849476889
+              },
+              {
+                "atom_index": 13,
+                "element": "O",
+                "population": 0.20999351704747543,
+                "normalized_population": 0.20999351704747507
+              },
+              {
+                "atom_index": 14,
+                "element": "C",
+                "population": 0.0015838589974807088,
+                "normalized_population": 0.001583858997480706
+              },
+              {
+                "atom_index": 15,
+                "element": "O",
+                "population": 0.009193065050896215,
+                "normalized_population": 0.009193065050896199
+              },
+              {
+                "atom_index": 16,
+                "element": "O",
+                "population": 0.2455398556722107,
+                "normalized_population": 0.24553985567221026
+              },
+              {
+                "atom_index": 17,
+                "element": "C",
+                "population": 0.07053297603383762,
+                "normalized_population": 0.0705329760338375
+              },
+              {
+                "atom_index": 18,
+                "element": "C",
+                "population": 0.01881844118598524,
+                "normalized_population": 0.018818441185985205
+              },
+              {
+                "atom_index": 19,
+                "element": "H",
+                "population": 0.012715159118803445,
+                "normalized_population": 0.012715159118803422
+              },
+              {
+                "atom_index": 20,
+                "element": "H",
+                "population": 0.0005610006928401562,
+                "normalized_population": 0.0005610006928401552
+              },
+              {
+                "atom_index": 21,
+                "element": "H",
+                "population": 0.012084491894511327,
+                "normalized_population": 0.012084491894511306
+              },
+              {
+                "atom_index": 22,
+                "element": "H",
+                "population": 0.0402222855125547,
+                "normalized_population": 0.04022228551255463
+              },
+              {
+                "atom_index": 23,
+                "element": "H",
+                "population": 0.04950388997260859,
+                "normalized_population": 0.0495038899726085
+              },
+              {
+                "atom_index": 24,
+                "element": "H",
+                "population": 0.046017120775742944,
+                "normalized_population": 0.04601712077574286
+              },
+              {
+                "atom_index": 25,
+                "element": "H",
+                "population": 0.05464826823586169,
+                "normalized_population": 0.054648268235861594
+              },
+              {
+                "atom_index": 26,
+                "element": "H",
+                "population": 0.014107980638386575,
+                "normalized_population": 0.014107980638386551
+              },
+              {
+                "atom_index": 27,
+                "element": "H",
+                "population": 0.01181588277319102,
+                "normalized_population": 0.011815882773190999
+              },
+              {
+                "atom_index": 28,
+                "element": "H",
+                "population": 3.8940734403416095e-05,
+                "normalized_population": 3.894073440341603e-05
+              },
+              {
+                "atom_index": 29,
+                "element": "P",
+                "population": 6.4688387693503e-05,
+                "normalized_population": 6.468838769350289e-05
+              },
+              {
+                "atom_index": 30,
+                "element": "F",
+                "population": 0.00013304732662744776,
+                "normalized_population": 0.00013304732662744752
+              },
+              {
+                "atom_index": 31,
+                "element": "F",
+                "population": 0.00013125632152528486,
+                "normalized_population": 0.00013125632152528462
+              },
+              {
+                "atom_index": 32,
+                "element": "F",
+                "population": 0.0008595512115926172,
+                "normalized_population": 0.0008595512115926157
+              },
+              {
+                "atom_index": 33,
+                "element": "F",
+                "population": 1.9814214498767886e-05,
+                "normalized_population": 1.9814214498767852e-05
+              },
+              {
+                "atom_index": 34,
+                "element": "F",
+                "population": 0.0006539662067856057,
+                "normalized_population": 0.0006539662067856046
+              },
+              {
+                "atom_index": 35,
+                "element": "F",
+                "population": 0.00010637614945870618,
+                "normalized_population": 0.00010637614945870599
+              },
+              {
+                "atom_index": 36,
+                "element": "C",
+                "population": 0.0018700380756671699,
+                "normalized_population": 0.0018700380756671666
+              },
+              {
+                "atom_index": 37,
+                "element": "O",
+                "population": 0.024633188448929262,
+                "normalized_population": 0.024633188448929217
+              },
+              {
+                "atom_index": 38,
+                "element": "C",
+                "population": 0.0003673636405511658,
+                "normalized_population": 0.00036736364055116517
+              },
+              {
+                "atom_index": 39,
+                "element": "O",
+                "population": 0.057926506336586185,
+                "normalized_population": 0.05792650633658608
+              },
+              {
+                "atom_index": 40,
+                "element": "O",
+                "population": 0.01550574974983389,
+                "normalized_population": 0.015505749749833863
+              },
+              {
+                "atom_index": 41,
+                "element": "C",
+                "population": 0.0009178909944929058,
+                "normalized_population": 0.0009178909944929041
+              },
+              {
+                "atom_index": 42,
+                "element": "H",
+                "population": 0.000716131120215979,
+                "normalized_population": 0.0007161311202159777
+              },
+              {
+                "atom_index": 43,
+                "element": "H",
+                "population": 0.0021532214290452523,
+                "normalized_population": 0.0021532214290452484
+              },
+              {
+                "atom_index": 44,
+                "element": "H",
+                "population": 0.00015742923992707953,
+                "normalized_population": 0.00015742923992707926
+              },
+              {
+                "atom_index": 45,
+                "element": "H",
+                "population": 7.658414666220037e-05,
+                "normalized_population": 7.658414666220023e-05
+              },
+              {
+                "atom_index": 46,
+                "element": "H",
+                "population": 0.0010598779230826018,
+                "normalized_population": 0.0010598779230825998
+              },
+              {
+                "atom_index": 47,
+                "element": "H",
+                "population": 0.00026426707182931235,
+                "normalized_population": 0.00026426707182931186
+              }
+            ],
+            "fragment_populations": [
+              {
+                "fragment_id": 0,
+                "name": "EC",
+                "atom_indices": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10
+                ],
+                "population": 0.011521992708892557,
+                "normalized_population": 0.011521992708892537
+              },
+              {
+                "fragment_id": 1,
+                "name": "DEC",
+                "atom_indices": [
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28
+                ],
+                "population": 0.8808484540497683,
+                "normalized_population": 0.8808484540497667
+              },
+              {
+                "fragment_id": 2,
+                "name": "PF6",
+                "atom_indices": [
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35
+                ],
+                "population": 0.0019686998181819328,
+                "normalized_population": 0.0019686998181819293
+              },
+              {
+                "fragment_id": 3,
+                "name": "DMC",
+                "atom_indices": [
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "population": 0.10564824817682301,
+                "normalized_population": 0.10564824817682282
+              },
+              {
+                "fragment_id": 4,
+                "name": "Li",
+                "atom_indices": [
+                  0
+                ],
+                "population": 1.2605246335964355e-05,
+                "normalized_population": 1.2605246335964333e-05
+              }
+            ]
+          },
+          {
+            "kind": "virtual_frontier",
+            "mo_index": 115,
+            "energy_hartree": 0.043365196262570266,
+            "energy_eV": 1.1800271051338747,
+            "occupation": 0.0,
+            "atom_population_sum": 0.9999999999995608,
+            "atom_populations": [
+              {
+                "atom_index": 0,
+                "element": "Li",
+                "population": 0.46924877006321936,
+                "normalized_population": 0.46924877006342547
+              },
+              {
+                "atom_index": 1,
+                "element": "O",
+                "population": 0.01848175742813641,
+                "normalized_population": 0.018481757428144528
+              },
+              {
+                "atom_index": 2,
+                "element": "C",
+                "population": 0.024790617513032378,
+                "normalized_population": 0.024790617513043265
+              },
+              {
+                "atom_index": 3,
+                "element": "O",
+                "population": 0.060004620445053766,
+                "normalized_population": 0.06000462044508012
+              },
+              {
+                "atom_index": 4,
+                "element": "C",
+                "population": 0.06003325283285689,
+                "normalized_population": 0.06003325283288326
+              },
+              {
+                "atom_index": 5,
+                "element": "C",
+                "population": 0.030641131620177713,
+                "normalized_population": 0.03064113162019117
+              },
+              {
+                "atom_index": 6,
+                "element": "O",
+                "population": 0.017147684230354496,
+                "normalized_population": 0.017147684230362028
+              },
+              {
+                "atom_index": 7,
+                "element": "H",
+                "population": 0.012141480424049483,
+                "normalized_population": 0.012141480424054815
+              },
+              {
+                "atom_index": 8,
+                "element": "H",
+                "population": 0.008072326799756299,
+                "normalized_population": 0.008072326799759845
+              },
+              {
+                "atom_index": 9,
+                "element": "H",
+                "population": 0.0035917796267805596,
+                "normalized_population": 0.0035917796267821373
+              },
+              {
+                "atom_index": 10,
+                "element": "H",
+                "population": 0.008980025453253165,
+                "normalized_population": 0.00898002545325711
+              },
+              {
+                "atom_index": 11,
+                "element": "C",
+                "population": 0.07236963040647171,
+                "normalized_population": 0.07236963040650349
+              },
+              {
+                "atom_index": 12,
+                "element": "C",
+                "population": 0.022930898444920425,
+                "normalized_population": 0.022930898444930497
+              },
+              {
+                "atom_index": 13,
+                "element": "O",
+                "population": 0.008061316240945055,
+                "normalized_population": 0.008061316240948595
+              },
+              {
+                "atom_index": 14,
+                "element": "C",
+                "population": 0.006817023247255885,
+                "normalized_population": 0.006817023247258879
+              },
+              {
+                "atom_index": 15,
+                "element": "O",
+                "population": 0.009016734716907556,
+                "normalized_population": 0.009016734716911516
+              },
+              {
+                "atom_index": 16,
+                "element": "O",
+                "population": 0.008168244780742753,
+                "normalized_population": 0.00816824478074634
+              },
+              {
+                "atom_index": 17,
+                "element": "C",
+                "population": 0.0018874795040771748,
+                "normalized_population": 0.0018874795040780038
+              },
+              {
+                "atom_index": 18,
+                "element": "C",
+                "population": 0.0023818535365768287,
+                "normalized_population": 0.0023818535365778748
+              },
+              {
+                "atom_index": 19,
+                "element": "H",
+                "population": 0.015321988202359476,
+                "normalized_population": 0.015321988202366205
+              },
+              {
+                "atom_index": 20,
+                "element": "H",
+                "population": 0.008655035140789412,
+                "normalized_population": 0.008655035140793212
+              },
+              {
+                "atom_index": 21,
+                "element": "H",
+                "population": 0.005052095783588373,
+                "normalized_population": 0.005052095783590592
+              },
+              {
+                "atom_index": 22,
+                "element": "H",
+                "population": 0.0005407604823857734,
+                "normalized_population": 0.000540760482386011
+              },
+              {
+                "atom_index": 23,
+                "element": "H",
+                "population": 0.008909401520201282,
+                "normalized_population": 0.008909401520205196
+              },
+              {
+                "atom_index": 24,
+                "element": "H",
+                "population": 0.00046133938843425233,
+                "normalized_population": 0.00046133938843445497
+              },
+              {
+                "atom_index": 25,
+                "element": "H",
+                "population": 0.0008607993659806221,
+                "normalized_population": 0.0008607993659810002
+              },
+              {
+                "atom_index": 26,
+                "element": "H",
+                "population": 0.00023218887139584075,
+                "normalized_population": 0.00023218887139594271
+              },
+              {
+                "atom_index": 27,
+                "element": "H",
+                "population": 0.00056989102640178,
+                "normalized_population": 0.0005698910264020303
+              },
+              {
+                "atom_index": 28,
+                "element": "H",
+                "population": 0.0012511165138043017,
+                "normalized_population": 0.0012511165138048511
+              },
+              {
+                "atom_index": 29,
+                "element": "P",
+                "population": 0.004198060881283029,
+                "normalized_population": 0.004198060881284873
+              },
+              {
+                "atom_index": 30,
+                "element": "F",
+                "population": 0.0015134276041539362,
+                "normalized_population": 0.0015134276041546008
+              },
+              {
+                "atom_index": 31,
+                "element": "F",
+                "population": 0.005176579800169997,
+                "normalized_population": 0.00517657980017227
+              },
+              {
+                "atom_index": 32,
+                "element": "F",
+                "population": 0.0018827277927576068,
+                "normalized_population": 0.0018827277927584336
+              },
+              {
+                "atom_index": 33,
+                "element": "F",
+                "population": 0.008113124148145011,
+                "normalized_population": 0.008113124148148574
+              },
+              {
+                "atom_index": 34,
+                "element": "F",
+                "population": 0.007609443777355309,
+                "normalized_population": 0.007609443777358651
+              },
+              {
+                "atom_index": 35,
+                "element": "F",
+                "population": 0.003710738871867551,
+                "normalized_population": 0.003710738871869181
+              },
+              {
+                "atom_index": 36,
+                "element": "C",
+                "population": 0.03687765865072785,
+                "normalized_population": 0.03687765865074404
+              },
+              {
+                "atom_index": 37,
+                "element": "O",
+                "population": 0.005646805218367235,
+                "normalized_population": 0.005646805218369715
+              },
+              {
+                "atom_index": 38,
+                "element": "C",
+                "population": 0.0028855677597863574,
+                "normalized_population": 0.0028855677597876246
+              },
+              {
+                "atom_index": 39,
+                "element": "O",
+                "population": 0.003943744651759686,
+                "normalized_population": 0.003943744651761418
+              },
+              {
+                "atom_index": 40,
+                "element": "O",
+                "population": 0.004206251524996769,
+                "normalized_population": 0.004206251524998617
+              },
+              {
+                "atom_index": 41,
+                "element": "C",
+                "population": 0.00326473812078318,
+                "normalized_population": 0.0032647381207846137
+              },
+              {
+                "atom_index": 42,
+                "element": "H",
+                "population": 0.002268812908933541,
+                "normalized_population": 0.0022688129089345377
+              },
+              {
+                "atom_index": 43,
+                "element": "H",
+                "population": 0.0043574059916220405,
+                "normalized_population": 0.004357405991623954
+              },
+              {
+                "atom_index": 44,
+                "element": "H",
+                "population": 0.015733669684410305,
+                "normalized_population": 0.015733669684417216
+              },
+              {
+                "atom_index": 45,
+                "element": "H",
+                "population": 0.000326389924515678,
+                "normalized_population": 0.00032638992451582133
+              },
+              {
+                "atom_index": 46,
+                "element": "H",
+                "population": 0.0011263165399966713,
+                "normalized_population": 0.001126316539997166
+              },
+              {
+                "atom_index": 47,
+                "element": "H",
+                "population": 0.0005372925380200885,
+                "normalized_population": 0.0005372925380203246
+              }
+            ],
+            "fragment_populations": [
+              {
+                "fragment_id": 0,
+                "name": "EC",
+                "atom_indices": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10
+                ],
+                "population": 0.24388467637345115,
+                "normalized_population": 0.24388467637355826
+              },
+              {
+                "fragment_id": 1,
+                "name": "DEC",
+                "atom_indices": [
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28
+                ],
+                "population": 0.1734877971732385,
+                "normalized_population": 0.1734877971733147
+              },
+              {
+                "fragment_id": 2,
+                "name": "PF6",
+                "atom_indices": [
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35
+                ],
+                "population": 0.03220410287573244,
+                "normalized_population": 0.032204102875746585
+              },
+              {
+                "fragment_id": 3,
+                "name": "DMC",
+                "atom_indices": [
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "population": 0.08117465351391939,
+                "normalized_population": 0.08117465351395504
+              },
+              {
+                "fragment_id": 4,
+                "name": "Li",
+                "atom_indices": [
+                  0
+                ],
+                "population": 0.46924877006321936,
+                "normalized_population": 0.46924877006342547
+              }
+            ]
+          },
+          {
+            "kind": "virtual_frontier",
+            "mo_index": 116,
+            "energy_hartree": 0.044944673349050904,
+            "energy_eV": 1.2230068662007871,
+            "occupation": 0.0,
+            "atom_population_sum": 0.9999999999989975,
+            "atom_populations": [
+              {
+                "atom_index": 0,
+                "element": "Li",
+                "population": 0.5670420030152676,
+                "normalized_population": 0.5670420030158361
+              },
+              {
+                "atom_index": 1,
+                "element": "O",
+                "population": 0.01306814461588195,
+                "normalized_population": 0.01306814461589505
+              },
+              {
+                "atom_index": 2,
+                "element": "C",
+                "population": 0.006787782980507153,
+                "normalized_population": 0.006787782980513958
+              },
+              {
+                "atom_index": 3,
+                "element": "O",
+                "population": 0.022759957052227064,
+                "normalized_population": 0.022759957052249882
+              },
+              {
+                "atom_index": 4,
+                "element": "C",
+                "population": 0.0018490699111542472,
+                "normalized_population": 0.001849069911156101
+              },
+              {
+                "atom_index": 5,
+                "element": "C",
+                "population": 0.01684265700810481,
+                "normalized_population": 0.016842657008121695
+              },
+              {
+                "atom_index": 6,
+                "element": "O",
+                "population": 0.013930153946917389,
+                "normalized_population": 0.013930153946931355
+              },
+              {
+                "atom_index": 7,
+                "element": "H",
+                "population": 0.0010561218658408427,
+                "normalized_population": 0.0010561218658419016
+              },
+              {
+                "atom_index": 8,
+                "element": "H",
+                "population": 0.001816701205837056,
+                "normalized_population": 0.0018167012058388772
+              },
+              {
+                "atom_index": 9,
+                "element": "H",
+                "population": 0.0009059931660165134,
+                "normalized_population": 0.0009059931660174216
+              },
+              {
+                "atom_index": 10,
+                "element": "H",
+                "population": 0.008215143387029174,
+                "normalized_population": 0.00821514338703741
+              },
+              {
+                "atom_index": 11,
+                "element": "C",
+                "population": 0.00403660376400756,
+                "normalized_population": 0.004036603764011607
+              },
+              {
+                "atom_index": 12,
+                "element": "C",
+                "population": 0.024295269685302268,
+                "normalized_population": 0.024295269685326623
+              },
+              {
+                "atom_index": 13,
+                "element": "O",
+                "population": 0.012305465164173558,
+                "normalized_population": 0.012305465164185896
+              },
+              {
+                "atom_index": 14,
+                "element": "C",
+                "population": 0.01600516149665143,
+                "normalized_population": 0.016005161496667475
+              },
+              {
+                "atom_index": 15,
+                "element": "O",
+                "population": 0.035001169496783814,
+                "normalized_population": 0.035001169496818904
+              },
+              {
+                "atom_index": 16,
+                "element": "O",
+                "population": 0.0076840563735408405,
+                "normalized_population": 0.007684056373548544
+              },
+              {
+                "atom_index": 17,
+                "element": "C",
+                "population": 0.02780779745828647,
+                "normalized_population": 0.027807797458314347
+              },
+              {
+                "atom_index": 18,
+                "element": "C",
+                "population": 0.016323572299506164,
+                "normalized_population": 0.01632357229952253
+              },
+              {
+                "atom_index": 19,
+                "element": "H",
+                "population": 0.002096593264122852,
+                "normalized_population": 0.002096593264124954
+              },
+              {
+                "atom_index": 20,
+                "element": "H",
+                "population": 0.0015550043281685692,
+                "normalized_population": 0.001555004328170128
+              },
+              {
+                "atom_index": 21,
+                "element": "H",
+                "population": 0.0027441116566879744,
+                "normalized_population": 0.0027441116566907257
+              },
+              {
+                "atom_index": 22,
+                "element": "H",
+                "population": 0.0025051073108554754,
+                "normalized_population": 0.002505107310857987
+              },
+              {
+                "atom_index": 23,
+                "element": "H",
+                "population": 0.014000418434898399,
+                "normalized_population": 0.014000418434912435
+              },
+              {
+                "atom_index": 24,
+                "element": "H",
+                "population": 0.012707646630002933,
+                "normalized_population": 0.012707646630015673
+              },
+              {
+                "atom_index": 25,
+                "element": "H",
+                "population": 0.0029960352757479104,
+                "normalized_population": 0.002996035275750914
+              },
+              {
+                "atom_index": 26,
+                "element": "H",
+                "population": 0.0027317251809107703,
+                "normalized_population": 0.002731725180913509
+              },
+              {
+                "atom_index": 27,
+                "element": "H",
+                "population": 0.00023717726918786277,
+                "normalized_population": 0.00023717726918810053
+              },
+              {
+                "atom_index": 28,
+                "element": "H",
+                "population": 0.002622254882107585,
+                "normalized_population": 0.002622254882110214
+              },
+              {
+                "atom_index": 29,
+                "element": "P",
+                "population": 0.004523638028246011,
+                "normalized_population": 0.004523638028250547
+              },
+              {
+                "atom_index": 30,
+                "element": "F",
+                "population": 0.004079983893663604,
+                "normalized_population": 0.004079983893667694
+              },
+              {
+                "atom_index": 31,
+                "element": "F",
+                "population": 0.011813826558582222,
+                "normalized_population": 0.011813826558594065
+              },
+              {
+                "atom_index": 32,
+                "element": "F",
+                "population": 0.0013626209516590573,
+                "normalized_population": 0.0013626209516604234
+              },
+              {
+                "atom_index": 33,
+                "element": "F",
+                "population": 0.008836646159796426,
+                "normalized_population": 0.008836646159805285
+              },
+              {
+                "atom_index": 34,
+                "element": "F",
+                "population": 0.0071028212798166296,
+                "normalized_population": 0.007102821279823751
+              },
+              {
+                "atom_index": 35,
+                "element": "F",
+                "population": 0.0033785437896437375,
+                "normalized_population": 0.0033785437896471245
+              },
+              {
+                "atom_index": 36,
+                "element": "C",
+                "population": 0.05100801857628884,
+                "normalized_population": 0.05100801857633998
+              },
+              {
+                "atom_index": 37,
+                "element": "O",
+                "population": 0.005244683156464354,
+                "normalized_population": 0.0052446831564696116
+              },
+              {
+                "atom_index": 38,
+                "element": "C",
+                "population": 0.001086724326247158,
+                "normalized_population": 0.0010867243262482475
+              },
+              {
+                "atom_index": 39,
+                "element": "O",
+                "population": 0.0032205977256191502,
+                "normalized_population": 0.003220597725622379
+              },
+              {
+                "atom_index": 40,
+                "element": "O",
+                "population": 0.003962630629250148,
+                "normalized_population": 0.00396263062925412
+              },
+              {
+                "atom_index": 41,
+                "element": "C",
+                "population": 0.013928774496076386,
+                "normalized_population": 0.01392877449609035
+              },
+              {
+                "atom_index": 42,
+                "element": "H",
+                "population": 0.006254461948727278,
+                "normalized_population": 0.0062544619487335485
+              },
+              {
+                "atom_index": 43,
+                "element": "H",
+                "population": 0.0022940261795433158,
+                "normalized_population": 0.0022940261795456156
+              },
+              {
+                "atom_index": 44,
+                "element": "H",
+                "population": 0.02089903243514936,
+                "normalized_population": 0.02089903243517031
+              },
+              {
+                "atom_index": 45,
+                "element": "H",
+                "population": 0.0024300302424589216,
+                "normalized_population": 0.0024300302424613575
+              },
+              {
+                "atom_index": 46,
+                "element": "H",
+                "population": 0.005940358675098738,
+                "normalized_population": 0.005940358675104693
+              },
+              {
+                "atom_index": 47,
+                "element": "H",
+                "population": 0.00070368282093986,
+                "normalized_population": 0.0007036828209405655
+              }
+            ],
+            "fragment_populations": [
+              {
+                "fragment_id": 0,
+                "name": "EC",
+                "atom_indices": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10
+                ],
+                "population": 0.08723172513951619,
+                "normalized_population": 0.08723172513960364
+              },
+              {
+                "fragment_id": 1,
+                "name": "DEC",
+                "atom_indices": [
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28
+                ],
+                "population": 0.18765516997094245,
+                "normalized_population": 0.18765516997113058
+              },
+              {
+                "fragment_id": 2,
+                "name": "PF6",
+                "atom_indices": [
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35
+                ],
+                "population": 0.04109808066140769,
+                "normalized_population": 0.04109808066144889
+              },
+              {
+                "fragment_id": 3,
+                "name": "DMC",
+                "atom_indices": [
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "population": 0.1169730212118635,
+                "normalized_population": 0.11697302121198076
+              },
+              {
+                "fragment_id": 4,
+                "name": "Li",
+                "atom_indices": [
+                  0
+                ],
+                "population": 0.5670420030152676,
+                "normalized_population": 0.5670420030158361
+              }
+            ]
+          },
+          {
+            "kind": "virtual_frontier",
+            "mo_index": 117,
+            "energy_hartree": 0.0470136414322786,
+            "energy_eV": 1.2793063558441173,
+            "occupation": 0.0,
+            "atom_population_sum": 1.0000000000014246,
+            "atom_populations": [
+              {
+                "atom_index": 0,
+                "element": "Li",
+                "population": 0.43851346805722186,
+                "normalized_population": 0.43851346805659713
+              },
+              {
+                "atom_index": 1,
+                "element": "O",
+                "population": 0.0010686808192002227,
+                "normalized_population": 0.0010686808191987002
+              },
+              {
+                "atom_index": 2,
+                "element": "C",
+                "population": 0.0009512591074231605,
+                "normalized_population": 0.0009512591074218053
+              },
+              {
+                "atom_index": 3,
+                "element": "O",
+                "population": 0.0025051829685737107,
+                "normalized_population": 0.0025051829685701415
+              },
+              {
+                "atom_index": 4,
+                "element": "C",
+                "population": 0.01822237047924175,
+                "normalized_population": 0.018222370479215787
+              },
+              {
+                "atom_index": 5,
+                "element": "C",
+                "population": 0.03655657763246962,
+                "normalized_population": 0.036556577632417535
+              },
+              {
+                "atom_index": 6,
+                "element": "O",
+                "population": 0.005592862345396378,
+                "normalized_population": 0.00559286234538841
+              },
+              {
+                "atom_index": 7,
+                "element": "H",
+                "population": 0.0019281190889645266,
+                "normalized_population": 0.0019281190889617796
+              },
+              {
+                "atom_index": 8,
+                "element": "H",
+                "population": 0.007152725311802309,
+                "normalized_population": 0.0071527253117921194
+              },
+              {
+                "atom_index": 9,
+                "element": "H",
+                "population": 0.0127039510000467,
+                "normalized_population": 0.012703951000028602
+              },
+              {
+                "atom_index": 10,
+                "element": "H",
+                "population": 0.00540654862568265,
+                "normalized_population": 0.005406548625674948
+              },
+              {
+                "atom_index": 11,
+                "element": "C",
+                "population": 0.041063357240326503,
+                "normalized_population": 0.041063357240268
+              },
+              {
+                "atom_index": 12,
+                "element": "C",
+                "population": 0.026923837095254713,
+                "normalized_population": 0.026923837095216355
+              },
+              {
+                "atom_index": 13,
+                "element": "O",
+                "population": 0.004305797269024651,
+                "normalized_population": 0.004305797269018517
+              },
+              {
+                "atom_index": 14,
+                "element": "C",
+                "population": 0.002270476502750909,
+                "normalized_population": 0.0022704765027476747
+              },
+              {
+                "atom_index": 15,
+                "element": "O",
+                "population": 0.021676813905902995,
+                "normalized_population": 0.021676813905872113
+              },
+              {
+                "atom_index": 16,
+                "element": "O",
+                "population": 0.001194805219378853,
+                "normalized_population": 0.0011948052193771507
+              },
+              {
+                "atom_index": 17,
+                "element": "C",
+                "population": 0.0018315460379298698,
+                "normalized_population": 0.0018315460379272606
+              },
+              {
+                "atom_index": 18,
+                "element": "C",
+                "population": 0.01553387940593039,
+                "normalized_population": 0.01553387940590826
+              },
+              {
+                "atom_index": 19,
+                "element": "H",
+                "population": 0.0014498389488583577,
+                "normalized_population": 0.0014498389488562923
+              },
+              {
+                "atom_index": 20,
+                "element": "H",
+                "population": 0.01116118899919735,
+                "normalized_population": 0.01116118899918145
+              },
+              {
+                "atom_index": 21,
+                "element": "H",
+                "population": 0.00534011369042434,
+                "normalized_population": 0.005340113690416732
+              },
+              {
+                "atom_index": 22,
+                "element": "H",
+                "population": 0.010415008961036372,
+                "normalized_population": 0.010415008961021535
+              },
+              {
+                "atom_index": 23,
+                "element": "H",
+                "population": 0.0027810294959429633,
+                "normalized_population": 0.002781029495939001
+              },
+              {
+                "atom_index": 24,
+                "element": "H",
+                "population": 0.0007467493821996557,
+                "normalized_population": 0.0007467493821985919
+              },
+              {
+                "atom_index": 25,
+                "element": "H",
+                "population": 0.0019001784454046298,
+                "normalized_population": 0.0019001784454019228
+              },
+              {
+                "atom_index": 26,
+                "element": "H",
+                "population": 0.004476179490435007,
+                "normalized_population": 0.00447617949042863
+              },
+              {
+                "atom_index": 27,
+                "element": "H",
+                "population": 0.0015099338622527182,
+                "normalized_population": 0.0015099338622505671
+              },
+              {
+                "atom_index": 28,
+                "element": "H",
+                "population": 0.0036607155341260847,
+                "normalized_population": 0.0036607155341208696
+              },
+              {
+                "atom_index": 29,
+                "element": "P",
+                "population": 0.010599857213424648,
+                "normalized_population": 0.010599857213409548
+              },
+              {
+                "atom_index": 30,
+                "element": "F",
+                "population": 0.011293643849438265,
+                "normalized_population": 0.011293643849422176
+              },
+              {
+                "atom_index": 31,
+                "element": "F",
+                "population": 0.0046270821703616434,
+                "normalized_population": 0.0046270821703550515
+              },
+              {
+                "atom_index": 32,
+                "element": "F",
+                "population": 0.002115403586801051,
+                "normalized_population": 0.0021154035867980373
+              },
+              {
+                "atom_index": 33,
+                "element": "F",
+                "population": 0.028836106645556844,
+                "normalized_population": 0.028836106645515763
+              },
+              {
+                "atom_index": 34,
+                "element": "F",
+                "population": 0.0031036225310403518,
+                "normalized_population": 0.0031036225310359304
+              },
+              {
+                "atom_index": 35,
+                "element": "F",
+                "population": 0.012919856944633674,
+                "normalized_population": 0.012919856944615268
+              },
+              {
+                "atom_index": 36,
+                "element": "C",
+                "population": 0.077364362257582,
+                "normalized_population": 0.07736436225747179
+              },
+              {
+                "atom_index": 37,
+                "element": "O",
+                "population": 0.0051950184518246385,
+                "normalized_population": 0.005195018451817237
+              },
+              {
+                "atom_index": 38,
+                "element": "C",
+                "population": 0.00968089804695037,
+                "normalized_population": 0.009680898046936578
+              },
+              {
+                "atom_index": 39,
+                "element": "O",
+                "population": 0.052196260057021,
+                "normalized_population": 0.052196260056946636
+              },
+              {
+                "atom_index": 40,
+                "element": "O",
+                "population": 0.004646307591086763,
+                "normalized_population": 0.004646307591080144
+              },
+              {
+                "atom_index": 41,
+                "element": "C",
+                "population": 0.03382417226347965,
+                "normalized_population": 0.03382417226343146
+              },
+              {
+                "atom_index": 42,
+                "element": "H",
+                "population": 0.014599818193272837,
+                "normalized_population": 0.014599818193252038
+              },
+              {
+                "atom_index": 43,
+                "element": "H",
+                "population": 0.011448010218067082,
+                "normalized_population": 0.011448010218050772
+              },
+              {
+                "atom_index": 44,
+                "element": "H",
+                "population": 0.009978587316941144,
+                "normalized_population": 0.009978587316926928
+              },
+              {
+                "atom_index": 45,
+                "element": "H",
+                "population": 0.0010143509699753785,
+                "normalized_population": 0.0010143509699739334
+              },
+              {
+                "atom_index": 46,
+                "element": "H",
+                "population": 0.01019306835166378,
+                "normalized_population": 0.010193068351649258
+              },
+              {
+                "atom_index": 47,
+                "element": "H",
+                "population": 0.007520378419904098,
+                "normalized_population": 0.007520378419893384
+              }
+            ],
+            "fragment_populations": [
+              {
+                "fragment_id": 0,
+                "name": "EC",
+                "atom_indices": [
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10
+                ],
+                "population": 0.09208827737880103,
+                "normalized_population": 0.09208827737866984
+              },
+              {
+                "fragment_id": 1,
+                "name": "DEC",
+                "atom_indices": [
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25,
+                  26,
+                  27,
+                  28
+                ],
+                "population": 0.15824144948637633,
+                "normalized_population": 0.1582414494861509
+              },
+              {
+                "fragment_id": 2,
+                "name": "PF6",
+                "atom_indices": [
+                  29,
+                  30,
+                  31,
+                  32,
+                  33,
+                  34,
+                  35
+                ],
+                "population": 0.07349557294125647,
+                "normalized_population": 0.07349557294115176
+              },
+              {
+                "fragment_id": 3,
+                "name": "DMC",
+                "atom_indices": [
+                  36,
+                  37,
+                  38,
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45,
+                  46,
+                  47
+                ],
+                "population": 0.2376612321377687,
+                "normalized_population": 0.23766123213743012
+              },
+              {
+                "fragment_id": 4,
+                "name": "Li",
+                "atom_indices": [
+                  0
+                ],
+                "population": 0.43851346805722186,
+                "normalized_population": 0.43851346805659713
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "scf": {
+    "converged": true,
+    "attempts": [
+      {
+        "attempt": 1,
+        "converged": true,
+        "energy_hartree": -2057.738209758997,
+        "level_shift": 0.0,
+        "damp": 0.0
+      }
+    ]
+  },
+  "spin_square": null,
+  "solvent_model": "pcm",
+  "device": "gpu",
+  "log_path": "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/mix_all_near_equal/3.00A_Li/results_stage2/logs/CIP_000000_0001.frontier_q.log",
+  "wall_time_sec": 1133.2179279327393
+}

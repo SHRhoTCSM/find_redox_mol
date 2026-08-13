@@ -1,0 +1,508 @@
+#INFO: **** input file is /home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/scripts/stage2_frontier_screen_q.py ****
+#!/usr/bin/env python3
+"""Stage 2: frontier-orbital screening of the reference charge state Q.
+
+The reference-state total energy produced here is deliberately reused by stages
+3, 4, and 5.  Those stages verify the geometry hash and method signature before
+using it, so Q is not recalculated unnecessarily.
+
+Production default
+------------------
+wB97X-D3(BJ)/def2-SVPD + SMD(EC), grid level 3, SCF tolerance 1e-8.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+from pyscf.lo import orth
+
+from redox_common import (
+    default_stage_output_dir,
+    prepare_result_layout,
+    HARTREE2EV,
+    SCHEMA_VERSION,
+    atomic_write_json,
+    build_mol,
+    geometry_sha256,
+    load_json,
+    make_mf,
+    read_xyz,
+    result_failure,
+    run_scf_with_retry,
+    settings_signature,
+    spin_square_summary,
+    to_cpu_array,
+)
+
+FRONTIER_SETTINGS: Dict[str, Any] = {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-tzvpd",
+    "grid_level": 3,
+    "conv_tol": 1e-7,
+    "max_cycle": 100,
+    "solvent": "SMD(EC-custom)",
+    "solvent_eps": 18.5,
+}
+
+
+def _mo_channels(mf) -> List[Dict[str, Any]]:
+    """Return MO arrays in a unified restricted/unrestricted representation."""
+    energy_raw = mf.mo_energy
+    occ_raw = mf.mo_occ
+    coeff_raw = mf.mo_coeff
+
+    if isinstance(energy_raw, (tuple, list)):
+        energies = [to_cpu_array(value) for value in energy_raw]
+    else:
+        energy_array = to_cpu_array(energy_raw)
+        energies = [energy_array] if energy_array.ndim == 1 else [energy_array[0], energy_array[1]]
+
+    if isinstance(occ_raw, (tuple, list)):
+        occupations = [to_cpu_array(value) for value in occ_raw]
+    else:
+        occ_array = to_cpu_array(occ_raw)
+        occupations = [occ_array] if occ_array.ndim == 1 else [occ_array[0], occ_array[1]]
+
+    if isinstance(coeff_raw, (tuple, list)):
+        coefficients = [to_cpu_array(value) for value in coeff_raw]
+    else:
+        coeff_array = to_cpu_array(coeff_raw)
+        coefficients = [coeff_array] if coeff_array.ndim == 2 else [coeff_array[0], coeff_array[1]]
+
+    if not (len(energies) == len(occupations) == len(coefficients)):
+        raise ValueError("Inconsistent restricted/unrestricted MO array dimensions.")
+
+    labels = ["restricted"] if len(energies) == 1 else ["alpha", "beta"]
+    return [
+        {
+            "label": label,
+            "energy": np.asarray(energy, dtype=float),
+            "occupation": np.asarray(occ, dtype=float),
+            "coefficient": np.asarray(coeff),
+        }
+        for label, energy, occ, coeff in zip(labels, energies, occupations, coefficients)
+    ]
+
+
+def meta_lowdin_atom_population(
+    mol, overlap: np.ndarray, orthogonalizer: np.ndarray, mo_coeff: np.ndarray, mo_index: int
+) -> np.ndarray:
+    coeff = np.asarray(mo_coeff[:, mo_index])
+    coeff_orth = orthogonalizer.T @ overlap @ coeff
+    atom_population = np.zeros(mol.natm, dtype=float)
+    for atom_index, (_, _, ao_start, ao_stop) in enumerate(mol.aoslice_by_atom()):
+        atom_population[atom_index] = float(
+            np.sum(np.abs(coeff_orth[ao_start:ao_stop]) ** 2).real
+        )
+    return atom_population
+
+
+def aggregate_fragment_population(
+    atom_population: np.ndarray, fragments: Sequence[Mapping[str, Any]]
+) -> List[Dict[str, Any]]:
+    total = float(np.sum(atom_population))
+    records: List[Dict[str, Any]] = []
+    for fragment in fragments:
+        indices = [int(index) for index in fragment.get("atom_indices", [])]
+        raw_value = float(sum(atom_population[index] for index in indices)) if indices else 0.0
+        records.append(
+            {
+                "fragment_id": fragment.get("fragment_id"),
+                "name": fragment.get("name"),
+                "atom_indices": indices,
+                "population": raw_value,
+                "normalized_population": raw_value / total if total > 0 else None,
+            }
+        )
+    return records
+
+
+def analyze_frontier(mf, fragments: Sequence[Mapping[str, Any]], window: int = 3) -> Dict[str, Any]:
+    overlap = to_cpu_array(mf.mol.intor_symmetric("int1e_ovlp"))
+    orthogonalizer = to_cpu_array(orth.orth_ao(mf.mol, "meta_lowdin", s=overlap))
+
+    channels_output: List[Dict[str, Any]] = []
+    global_homo_candidates: List[Tuple[float, str, int]] = []
+    global_lumo_candidates: List[Tuple[float, str, int]] = []
+
+    for channel in _mo_channels(mf):
+        energy = channel["energy"]
+        occupation = channel["occupation"]
+        coefficient = channel["coefficient"]
+        occupied = np.where(occupation > 1e-8)[0]
+        virtual = np.where(occupation <= 1e-8)[0]
+        if occupied.size == 0 or virtual.size == 0:
+            raise RuntimeError(f"Cannot identify frontier orbitals for {channel['label']} channel.")
+
+        homo_index = int(occupied[-1])
+        lumo_index = int(virtual[0])
+        homo_indices = [int(value) for value in occupied[-window:]]
+        lumo_indices = [int(value) for value in virtual[:window]]
+        global_homo_candidates.append((float(energy[homo_index]), channel["label"], homo_index))
+        global_lumo_candidates.append((float(energy[lumo_index]), channel["label"], lumo_index))
+
+        orbital_records: List[Dict[str, Any]] = []
+        for kind, indices in [("occupied_frontier", homo_indices), ("virtual_frontier", lumo_indices)]:
+            for mo_index in indices:
+                atom_pop = meta_lowdin_atom_population(
+                    mf.mol, overlap, orthogonalizer, coefficient, mo_index
+                )
+                total = float(atom_pop.sum())
+                orbital_records.append(
+                    {
+                        "kind": kind,
+                        "mo_index": int(mo_index),
+                        "energy_hartree": float(energy[mo_index]),
+                        "energy_eV": float(energy[mo_index] * HARTREE2EV),
+                        "occupation": float(occupation[mo_index]),
+                        "atom_population_sum": total,
+                        "atom_populations": [
+                            {
+                                "atom_index": atom_index,
+                                "element": mf.mol.atom_symbol(atom_index),
+                                "population": float(value),
+                                "normalized_population": float(value / total) if total > 0 else None,
+                            }
+                            for atom_index, value in enumerate(atom_pop)
+                        ],
+                        "fragment_populations": aggregate_fragment_population(atom_pop, fragments),
+                    }
+                )
+
+        channels_output.append(
+            {
+                "label": channel["label"],
+                "homo_index": homo_index,
+                "lumo_index": lumo_index,
+                "homo_energy_eV": float(energy[homo_index] * HARTREE2EV),
+                "lumo_energy_eV": float(energy[lumo_index] * HARTREE2EV),
+                "gap_eV": float((energy[lumo_index] - energy[homo_index]) * HARTREE2EV),
+                "homo_window_indices": homo_indices,
+                "lumo_window_indices": lumo_indices,
+                "orbitals": orbital_records,
+            }
+        )
+
+    global_homo = max(global_homo_candidates, key=lambda item: item[0])
+    global_lumo = min(global_lumo_candidates, key=lambda item: item[0])
+    return {
+        "window": int(window),
+        "global": {
+            "homo": {
+                "channel": global_homo[1],
+                "mo_index": global_homo[2],
+                "energy_hartree": global_homo[0],
+                "energy_eV": global_homo[0] * HARTREE2EV,
+            },
+            "lumo": {
+                "channel": global_lumo[1],
+                "mo_index": global_lumo[2],
+                "energy_hartree": global_lumo[0],
+                "energy_eV": global_lumo[0] * HARTREE2EV,
+            },
+            "gap_eV": (global_lumo[0] - global_homo[0]) * HARTREE2EV,
+        },
+        "channels": channels_output,
+    }
+
+
+def frontier_screen_q(
+    opt_json: str,
+    output_dir: str,
+    device: str = "gpu",
+    solvent_eps: Optional[float] = None,
+    window: int = 3,
+    solvent_model: str = "smd",
+    pcm_method: Optional[str] = None,
+    pcm_eps: Optional[float] = None,
+    pcm_lebedev_order: Optional[int] = None,
+) -> Dict[str, Any]:
+    started_at = time.time()
+    opt_result = load_json(opt_json)
+    tag = str(opt_result.get("tag", Path(opt_json).stem))
+    layout = prepare_result_layout(output_dir)
+    json_path = layout["json"] / f"{tag}.frontier_q.json"
+    log_path = layout["logs"] / f"{tag}.frontier_q.log"
+
+    settings = dict(FRONTIER_SETTINGS)
+    if solvent_eps is not None:
+        settings["solvent_eps"] = float(solvent_eps)
+
+    method = dict(settings)
+    method["solvent_model"] = solvent_model
+    if solvent_model == "pcm":
+        pcm_eps_value = float(
+            pcm_eps if pcm_eps is not None else (solvent_eps if solvent_eps is not None else 20.0)
+        )
+        method["solvent"] = f"PCM({pcm_method or 'IEF-PCM'})"
+        method["solvent_eps"] = pcm_eps_value
+        method["pcm_method"] = pcm_method or "IEF-PCM"
+        method["pcm_eps"] = pcm_eps_value
+        method["pcm_lebedev_order"] = int(
+            pcm_lebedev_order if pcm_lebedev_order is not None else 29
+        )
+
+    try:
+        if opt_result.get("status") != "success":
+            raise RuntimeError(f"Stage 1 result is not successful: {opt_json}")
+        xyz_path = str(opt_result["optimized_xyz_path"])
+        elems, xyz = read_xyz(xyz_path)
+        geom_hash = geometry_sha256(elems, xyz)
+        if geom_hash != opt_result.get("geometry_sha256"):
+            raise RuntimeError("Optimized XYZ geometry hash does not match the stage 1 JSON.")
+
+        state = opt_result["reference_state"]
+        mol = build_mol(
+            elems,
+            xyz,
+            charge=int(state["charge"]),
+            spin=int(state["spin"]),
+            basis=str(settings["basis"]),
+            log_path=log_path,
+        )
+        mf = make_mf(
+            mol,
+            settings=settings,
+            device=device,
+            solvent_eps=solvent_eps,
+            solvent_model=solvent_model,
+            pcm_method=pcm_method,
+            pcm_eps=pcm_eps,
+            pcm_lebedev_order=pcm_lebedev_order,
+        )
+        energy, scf_summary = run_scf_with_retry(mf)
+        frontier = analyze_frontier(mf, opt_result.get("fragments", []), window=window)
+
+        result: Dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "stage": "stage2_frontier_screen_q",
+            "tag": tag,
+            "status": "success",
+            "input_opt_json": str(Path(opt_json).resolve()),
+            "optimized_xyz_path": str(Path(xyz_path).resolve()),
+            "geometry_sha256": geom_hash,
+            "reference_state": state,
+            "states": opt_result["states"],
+            "fragments": opt_result.get("fragments", []),
+            "fragment_warnings": opt_result.get("fragment_warnings", []),
+            "reference_energy_hartree": float(energy),
+            "reference_energy_method": method,
+            "reference_energy_method_signature": settings_signature(method),
+            "frontier": frontier,
+            "scf": scf_summary,
+            "spin_square": spin_square_summary(mf),
+            "solvent_model": solvent_model,
+            "device": device,
+            "log_path": str(log_path.resolve()),
+            "wall_time_sec": time.time() - started_at,
+        }
+        atomic_write_json(json_path, result)
+        return result
+    except Exception as exc:
+        failed = result_failure(
+            "stage2_frontier_screen_q", tag, str(Path(opt_json).resolve()), started_at, exc
+        )
+        atomic_write_json(json_path, failed)
+        raise
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Calculate frontier orbitals and the reusable reference-state Q energy."
+    )
+    parser.add_argument("opt_json", help="Stage 1 *.opt_q.json")
+    parser.add_argument("--output-dir", default=str(default_stage_output_dir(2)),
+                        help="Stage 2 root; files are organized into json/ and logs/")
+    parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
+    parser.add_argument("--solvent-eps", type=float, default=None)
+    parser.add_argument("--window", type=int, default=3)
+    parser.add_argument(
+        "--solvent-model",
+        choices=["smd", "pcm"],
+        default="smd",
+        help="Solvent model: 'smd' (default, custom EC descriptors) or 'pcm' (IEF-PCM).",
+    )
+    parser.add_argument(
+        "--pcm-method",
+        default=None,
+        help="PCM variant when --solvent-model pcm is used (default: IEF-PCM).",
+    )
+    parser.add_argument(
+        "--pcm-eps",
+        type=float,
+        default=None,
+        help="Dielectric constant for PCM (default: 20.0).",
+    )
+    parser.add_argument(
+        "--pcm-lebedev-order",
+        type=int,
+        default=None,
+        help="Lebedev grid order for PCM cavity discretization (default: 29).",
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    result = frontier_screen_q(
+        opt_json=args.opt_json,
+        output_dir=args.output_dir,
+        device=args.device,
+        solvent_eps=args.solvent_eps,
+        window=args.window,
+        solvent_model=args.solvent_model,
+        pcm_method=args.pcm_method,
+        pcm_eps=args.pcm_eps,
+        pcm_lebedev_order=args.pcm_lebedev_order,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='ai-optimization02', release='5.15.0-177-generic', version='#187-Ubuntu SMP Sat Apr 11 22:54:33 UTC 2026', machine='x86_64')  Threads 6
+Python 3.12.13 | packaged by Anaconda, Inc. | (main, Mar 19 2026, 20:20:58) [GCC 14.3.0]
+numpy 2.2.6  scipy 1.17.1  h5py 3.16.0
+Date: Fri Aug  7 02:31:47 2026
+PySCF version 2.13.1
+PySCF path  /home/rhosh/.local/lib/python3.12/site-packages/pyscf
+
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 43
+[INPUT] num. electrons = 220
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 0
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 Li     0.310097129600   0.461176124300   0.283607861600 AA    0.585998646958   0.871496570115   0.535941185198 Bohr   0.0
+[INPUT]  2 O     -0.106033448100   2.140062106300  -0.595201588700 AA   -0.200374176952   4.044131270467  -1.124767991549 Bohr   0.0
+[INPUT]  3 C     -1.157341269800   2.692399722800  -0.835431852200 AA   -2.187058032578   5.087898093947  -1.578737396396 Bohr   0.0
+[INPUT]  4 O     -1.253249072800   3.867314763800  -1.441965370400 AA   -2.368297513457   7.308165741069  -2.724919631163 Bohr   0.0
+[INPUT]  5 C     -2.643482375300   4.179038675900  -1.695430497100 AA   -4.995457704432   7.897238561416  -3.203899302754 Bohr   0.0
+[INPUT]  6 C     -3.383943089600   3.154551804400  -0.827209124000 AA   -6.394725660459   5.961238956069  -1.563198692101 Bohr   0.0
+[INPUT]  7 O     -2.348581743900   2.191664423100  -0.523974363200 AA   -4.438176277124   4.141645516612  -0.990168042741 Bohr   0.0
+[INPUT]  8 H     -2.822168945800   5.216592378900  -1.397192183000 AA   -5.333126384815   9.857930899614  -2.640310569253 Bohr   0.0
+[INPUT]  9 H     -2.827618838400   4.047867280000  -2.768446811700 AA   -5.343425189237   7.649360547788  -5.231606264538 Bohr   0.0
+[INPUT] 10 H     -4.191876945600   2.635724019800  -1.352076712300 AA   -7.921499375062   4.980796537360  -2.555054685649 Bohr   0.0
+[INPUT] 11 H     -3.744459646000   3.571560334100   0.120494234700 AA   -7.076003215426   6.749270868809   0.227701103172 Bohr   0.0
+[INPUT] 12 O      1.572281078600  -0.555758632400  -0.805910264800 AA    2.971180629390  -1.050231606599  -1.522949681448 Bohr   0.0
+[INPUT] 13 C      1.904933180300  -1.682187640200  -0.505611159400 AA    3.599801996364  -3.178873930106  -0.955466616790 Bohr   0.0
+[INPUT] 14 O      3.034954691400  -2.253335355300  -0.898460654700 AA    5.735233167210  -4.258186688317  -1.697844571080 Bohr   0.0
+[INPUT] 15 C      3.078933982500  -3.623167234700  -0.434143245500 AA    5.818341982541  -6.846793777081  -0.820411832825 Bohr   0.0
+[INPUT] 16 C      1.932777477700  -3.670500630500   0.583428648600 AA    3.652420092581  -6.936240931688   1.102520359079 Bohr   0.0
+[INPUT] 17 O      1.171918126900  -2.488200498900   0.252890569500 AA    2.214604300254  -4.702017485927   0.477893915840 Bohr   0.0
+[INPUT] 18 H      2.915862407700  -4.278469637400  -1.298262921500 AA    5.510181367468  -8.085135846953  -2.453361359313 Bohr   0.0
+[INPUT] 19 H      4.063774225600  -3.803565835700   0.007096453300 AA    7.679420318450  -7.187697726225   0.013410353193 Bohr   0.0
+[INPUT] 20 H      2.273947442000  -3.572475732300   1.620868007200 AA    4.297137887035  -6.751000720702   3.062996617678 Bohr   0.0
+[INPUT] 21 H      1.281410332500  -4.542579734100   0.471223358900 AA    2.421514581613  -8.584231596449   0.890483091819 Bohr   0.0
+[INPUT] 22 C     -1.284385189700  -1.507818567000  -2.692086772900 AA   -2.427136246981  -2.849364137164  -5.087306704345 Bohr   0.0
+[INPUT] 23 C     -2.275163831100  -1.271376332300  -1.574603803200 AA   -4.299436529295  -2.402553069301  -2.975569942747 Bohr   0.0
+[INPUT] 24 O     -1.541944493300  -0.727061537700  -0.451844726300 AA   -2.913852791618  -1.373947181958  -0.853862783536 Bohr   0.0
+[INPUT] 25 C     -2.224129469900  -0.438717254100   0.649295558100 AA   -4.202995563685  -0.829055456370   1.226990778706 Bohr   0.0
+[INPUT] 26 O     -3.395828829500  -0.630792557500   0.854248469900 AA   -6.417186453657  -1.192025175089   1.614295650440 Bohr   0.0
+[INPUT] 27 O     -1.350894370300   0.111825449000   1.497056769100 AA   -2.552820383084   0.211319472367   2.829027286525 Bohr   0.0
+[INPUT] 28 C     -1.848008565600   0.560142452600   2.770176679900 AA   -3.492230064834   1.058515826156   5.234875241668 Bohr   0.0
+[INPUT] 29 H     -0.794511750400  -0.568210205300  -2.981575074000 AA   -1.501409611005  -1.073761669200  -5.634360309690 Bohr   0.0
+[INPUT] 30 H     -0.516942909400  -2.230779889200  -2.384557673900 AA   -0.976880520802  -4.215563034776  -4.506160931901 Bohr   0.0
+[INPUT] 31 H     -1.817828590800  -1.910480101300  -3.563549645000 AA   -3.435198178016  -3.610284157888  -6.734132860341 Bohr   0.0
+[INPUT] 32 H     -3.050106763300  -0.545059650300  -1.854816286300 AA   -5.763866433321  -1.030013460618  -3.505094792490 Bohr   0.0
+[INPUT] 33 H     -2.759651508600  -2.200217549600  -1.246101836500 AA   -5.214985550497  -4.157808583206  -2.354791194303 Bohr   0.0
+[INPUT] 34 H     -2.267631078200  -0.290582246300   3.319116449300 AA   -4.285201689350  -0.549120862168   6.272221064716 Bohr   0.0
+[INPUT] 35 H     -2.611589826600   1.331503443800   2.612718369400 AA   -4.935189521974   2.516176842697   4.937322158786 Bohr   0.0
+[INPUT] 36 H     -0.980874755500   0.968283829900   3.294235954300 AA   -1.853584650395   1.829791249356   6.225203743322 Bohr   0.0
+[INPUT] 37 P      2.277808181500   0.183618062900   2.962265500600 AA    4.304433627329   0.346987850404   5.597870504382 Bohr   0.0
+[INPUT] 38 F      1.081379414200  -0.932701065600   2.955480933400 AA    2.043510929581  -1.762549570074   5.585049530500 Bohr   0.0
+[INPUT] 39 F      3.453025630500   1.320459552900   2.931874440000 AA    6.525272742749   2.495306913547   5.540439723213 Bohr   0.0
+[INPUT] 40 F      1.437355530600   1.077489015300   4.048643986100 AA    2.716208296463   2.036159141144   7.650828309596 Bohr   0.0
+[INPUT] 41 F      3.096777395000  -0.694171230800   1.844079327900 AA    5.852061145294  -1.311793509764   3.484804881703 Bohr   0.0
+[INPUT] 42 F      1.497543190400   0.995762607800   1.727601029300 AA    2.829946489563   1.881718613825   3.264692797894 Bohr   0.0
+[INPUT] 43 F      3.042131089100  -0.609356107200   4.170749533000 AA    5.748794593424  -1.151516154939   7.881574351528 Bohr   0.0
+
+nuclear repulsion = 3251.72693488603
+number of shells = 444
+number of NR pGTOs = 1613
+number of NR cGTOs = 1174
+basis = def2-tzvpd
+ecp = {}
+CPU time:         1.26
+
+
+******** <class 'gpu4pyscf.solvent._attach_solvent.PCMRKS'> ********
+method = PCMRKS
+initial guess = minao
+damping factor = None
+level_shift factor = None
+DIIS = <class 'gpu4pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-07
+SCF conv_tol_grad = None
+SCF max_cycles = 100
+direct_scf = True
+direct_scf_tol = 1e-13
+XC library gpu4pyscf.dft.libxc version 7.0.0 (CUDA)
+    unable to decode the reference due to https://github.com/NVIDIA/cuda-python/issues/29
+XC functionals = wb97x-d3bj
+radial grids: 
+    Treutler-Ahlrichs [JCP 102, 346 (1995); DOI:10.1063/1.469408] (M4) radial grids
+    
+becke partition: Becke, JCP 88, 2547 (1988); DOI:10.1063/1.454033
+pruning grids: <function nwchem_prune at 0x14ac4c101760>
+grids dens level: 3
+symmetrized grids: False
+atomic radii adjust function: <function treutler_atomic_radii_adjust at 0x14ac4c1018a0>
+small_rho_cutoff = 0
+******** <class 'gpu4pyscf.solvent.pcm.PCM'> ********
+lebedev_order = 29 (302 grids per sphere)
+eps = 20.0
+frozen = False
+equilibrium_solvation = False
+Set gradient conv threshold to 0.000316228
+tot grids = 543488
+Solvent Energy = -0.00134713158303445
+Calc dispersion correction with DFTD3.
+Parameters: xc=wb97x, version=d3bj, atm=False
+init E= -2021.81796355463
+  HOMO = -0.332181732292389  LUMO = -0.0115279611135378  gap = 8.72543 eV
+Solvent Energy = -0.094966929358022
+cycle= 1 E= -2016.32220952558  delta_E=  5.5  |g|=  2.2  |ddm|= 7.63
+  HOMO = -0.314152536572022  LUMO = 0.0393579991117295  gap = 9.61951 eV
+Solvent Energy = -0.0458472245226206
+cycle= 2 E= -2016.24923646124  delta_E= 0.073  |g|= 2.48  |ddm|= 3.89
+  HOMO = -0.423294188896711  LUMO = 0.040759086058324  gap = 12.62753 eV
+Solvent Energy = -0.0616881151537345
+cycle= 3 E= -2017.16845033912  delta_E= -0.919  |g|= 0.19  |ddm|= 1.74
+  HOMO = -0.417412938051223  LUMO = 0.0411789823002568  gap = 12.47892 eV
+Solvent Energy = -0.0601080350946744
+cycle= 4 E= -2017.17276440767  delta_E= -0.00431  |g|= 0.117  |ddm|= 0.301
+  HOMO = -0.421799643627707  LUMO = 0.0412486690668977  gap = 12.60019 eV
+Solvent Energy = -0.0607904389783935
+cycle= 5 E= -2017.17499622198  delta_E= -0.00223  |g|= 0.0157  |ddm|= 0.126
+  HOMO = -0.422603821072252  LUMO = 0.0412215444201429  gap = 12.62133 eV
+Solvent Energy = -0.0607471564318298
+cycle= 6 E= -2017.17505291889  delta_E= -5.67e-05  |g|= 0.00506  |ddm|= 0.0339
+  HOMO = -0.422689443522392  LUMO = 0.0412383912060815  gap = 12.62412 eV
+Solvent Energy = -0.0607573648706195
+cycle= 7 E= -2017.17505939788  delta_E= -6.48e-06  |g|= 0.00184  |ddm|= 0.0106
+  HOMO = -0.422570550971418  LUMO = 0.0412369950736679  gap = 12.62085 eV
+Solvent Energy = -0.0607642859740732
+cycle= 8 E= -2017.17506020306  delta_E= -8.05e-07  |g|= 0.000916  |ddm|= 0.00336
+  HOMO = -0.422657474625597  LUMO = 0.0412363385709906  gap = 12.62319 eV
+Solvent Energy = -0.0607599666504692
+cycle= 9 E= -2017.17506040006  delta_E= -1.97e-07  |g|= 0.000239  |ddm|= 0.00149
+  HOMO = -0.422663289804063  LUMO = 0.0412364938285467  gap = 12.62336 eV
+Solvent Energy = -0.0607594971675055
+cycle= 10 E= -2017.17506042002  delta_E= -2e-08  |g|= 0.000113  |ddm|= 0.00056
+converged SCF energy = -2017.17506042002

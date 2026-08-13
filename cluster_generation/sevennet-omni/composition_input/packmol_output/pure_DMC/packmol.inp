@@ -1,0 +1,23 @@
+tolerance 2.000000
+filetype xyz
+output /home/rhosh/find_redox_mol/cluster_generation/sevennet-omni/composition_input/packmol_output/pure_DMC/pure_DMC.xyz
+seed 20260804
+add_box_sides 1.0
+
+# LiPF6: 3 formula units
+structure /home/rhosh/find_redox_mol/cluster_generation/sevennet-omni/molecules/Li.xyz
+  number 3
+  inside box 0. 0. 0. 17.373587 17.373587 17.373587
+end structure
+
+# LiPF6: 3 formula units
+structure /home/rhosh/find_redox_mol/cluster_generation/sevennet-omni/molecules/PF6.xyz
+  number 3
+  inside box 0. 0. 0. 17.373587 17.373587 17.373587
+end structure
+
+# DMC: 30 formula units
+structure /home/rhosh/find_redox_mol/cluster_generation/sevennet-omni/molecules/DMC.xyz
+  number 30
+  inside box 0. 0. 0. 17.373587 17.373587 17.373587
+end structure

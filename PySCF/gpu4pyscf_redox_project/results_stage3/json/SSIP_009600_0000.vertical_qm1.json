@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "stage": "stage3_vertical_reduction_qm1",
+  "tag": "SSIP_009600_0000",
+  "status": "success",
+  "input_frontier_json": "/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/results_stage2/json/SSIP_009600_0000.frontier_q.json",
+  "optimized_xyz_path": "/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/results_stage1/xyz/SSIP_009600_0000.q_opt.xyz",
+  "geometry_sha256": "c74b9c21957370bff6c714bcbb2a0ce56c5c19058e2917baec582225ba78bc4c",
+  "reference_state": {
+    "charge": 1,
+    "spin": 0,
+    "spin_source": "metadata"
+  },
+  "target_state": {
+    "charge": 0,
+    "spin": 1,
+    "spin_source": "metadata"
+  },
+  "reference_energy_hartree": -1376.655026460022,
+  "reference_energy_reused_from_stage2": true,
+  "target_energy_hartree": -1376.671274038614,
+  "vertical_ea_eV": 0.44211913662627483,
+  "method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-svpd",
+    "grid_level": 3,
+    "conv_tol": 1e-08,
+    "max_cycle": 100,
+    "solvent": "SMD(EC-custom)",
+    "solvent_eps": 18.5
+  },
+  "method_signature": "ead8c367472548691d26e2d43b946bbff0069f0129517654945d7851bd2a970f",
+  "analysis_scope": "energy_only_no_fragment_no_ocr",
+  "scf": {
+    "converged": true,
+    "attempts": [
+      {
+        "attempt": 1,
+        "converged": true,
+        "energy_hartree": -1376.671274038614,
+        "level_shift": 0.0,
+        "damp": 0.0
+      }
+    ]
+  },
+  "spin_square": {
+    "s2": 0.7501449514192444,
+    "multiplicity_estimate": 2.0001449461668965
+  },
+  "device": "gpu",
+  "log_path": "/home/rhosh/find_redox_mol/PySCF/gpu4pyscf_redox_project/results_stage3/logs/SSIP_009600_0000.vertical_qm1.log",
+  "wall_time_sec": 75.89751601219177
+}
