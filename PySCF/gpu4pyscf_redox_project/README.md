@@ -241,6 +241,13 @@ python scripts/run_redox_pipeline.py \
 
 논문은 “PCM”만 적고 variant/cavity를 공개하지 않았으므로 `IEF-PCM`은 합리적인 실행값이지 exact Gaussian reproduction의 증거가 아니다. 비교 대상도 Table 1의 KS LUMO와 구조 motif이며 EA/전위가 아니다.
 
+Li+(EC)5 fragment metadata/XYZ에서 Li+(EC)1–4 local seed를 만들 때는
+[`validation_test_ami.py`](validation_test_ami.py)를 사용한다. 이 도구는 가능한
+30개 retained-EC subset을 stage 1/2로 먼저 screen하고, 선택된 구조에만 v2
+stage 3–5를 실행한다. 사용법과 산출물 계약은 [test-set.md](test-set.md)의
+`validation_test_ami.py` 절에 있다. 논문 Table 1 LUMO와 sourced-profile 기반
+계산 전위는 `comparison.csv`의 서로 다른 열에 저장되며 상호 환산하지 않는다.
+
 ## solvent 일관성 확인
 
 각 stage 계산 로그에는 다음 block이 자동 기록된다.
