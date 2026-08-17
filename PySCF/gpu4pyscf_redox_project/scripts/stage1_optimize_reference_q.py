@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stage 1: optimize the reference charge state Q.
 
-Production default: PBE-D3(BJ)/def2-SVP + IEF-PCM(18.5), grid level 3,
-SCF tolerance 1e-7.
+Production default: wB97X-D3(BJ)/def2-SVPD + custom EC-like SMD(18.5),
+grid level 3, SCF tolerance 1e-5.
 """
 from __future__ import annotations
 
@@ -29,9 +29,11 @@ from redox_common import (
     make_trajectory_callback,
     normalize_metadata,
     prepare_result_layout,
+    resolved_method_settings,
     result_failure,
     run_geometry_optimization,
     settings_signature,
+    software_versions,
     write_xyz,
 )
 
@@ -101,19 +103,14 @@ def optimize_reference_q(
             callback=trajectory_callback,
         )
 
-        method = dict(settings)
-        method["solvent_model"] = solvent_model
-        if solvent_model == "pcm":
-            pcm_eps_value = float(
-                pcm_eps if pcm_eps is not None else (solvent_eps if solvent_eps is not None else 20.0)
-            )
-            method["solvent"] = f"PCM({pcm_method or 'IEF-PCM'})"
-            method["solvent_eps"] = pcm_eps_value
-            method["pcm_method"] = pcm_method or "IEF-PCM"
-            method["pcm_eps"] = pcm_eps_value
-            method["pcm_lebedev_order"] = int(
-                pcm_lebedev_order if pcm_lebedev_order is not None else 29
-            )
+        method = resolved_method_settings(
+            settings,
+            solvent_model=solvent_model,
+            solvent_eps=solvent_eps,
+            pcm_method=pcm_method,
+            pcm_eps=pcm_eps,
+            pcm_lebedev_order=pcm_lebedev_order,
+        )
 
         elems_opt = [mol_opt.atom_symbol(i) for i in range(mol_opt.natm)]
         xyz_opt = np.asarray(mol_opt.atom_coords(unit="Angstrom"), dtype=float)
@@ -152,6 +149,7 @@ def optimize_reference_q(
             "elements": elems_opt,
             "method": method,
             "method_signature": settings_signature(method),
+            "software_versions": software_versions(),
             "solvent_model": solvent_model,
             "device": device,
             "log_path": str(log_path.resolve()),
@@ -199,7 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--solvent-model",
-        choices=["smd", "pcm"],
+        choices=["gas", "smd", "pcm"],
         default="smd",
         help="Solvent model: 'smd' (default, custom EC descriptors) or 'pcm' (IEF-PCM).",
     )

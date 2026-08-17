@@ -22,14 +22,17 @@ from redox_common import (
     append_catalog_entry,
     atomic_write_json,
     build_mol,
+    electronic_only_correction_status,
     geometry_sha256,
     is_extremizing_direction,
     load_json,
     make_mf,
     read_xyz,
+    require_execution_backend_match,
+    require_runtime_method_match,
+    require_software_versions_match,
     result_failure,
     run_scf_with_retry,
-    settings_signature,
     spin_square_summary,
 )
 
@@ -56,11 +59,24 @@ def vertical_oxidation_qp1(
     try:
         if frontier_result.get("status") != "success":
             raise RuntimeError(f"Stage 2 result is not successful: {frontier_json}")
+        runtime_versions = require_software_versions_match(
+            frontier_result.get("software_versions"), source="stage 2 result"
+        )
+        require_execution_backend_match(
+            frontier_result.get("device"), device, source="stage 2 result"
+        )
 
-        settings = dict(frontier_result["reference_energy_method"])
+        stored_settings = dict(frontier_result["reference_energy_method"])
         stored_signature = str(frontier_result["reference_energy_method_signature"])
-        if settings_signature(settings) != stored_signature:
-            raise RuntimeError("Stage 2 reference-energy method signature is internally inconsistent.")
+        settings = require_runtime_method_match(
+            stored_settings,
+            stored_signature,
+            solvent_model=solvent_model,
+            solvent_eps=float(stored_settings.get("solvent_eps", 18.5)),
+            pcm_method=pcm_method,
+            pcm_eps=pcm_eps,
+            pcm_lebedev_order=pcm_lebedev_order,
+        )
         # Absent "level" means a pre-existing stage2 result computed before the
         # level tag was introduced; those were always the final-tier energy, so
         # default to "final" for backward compatibility rather than rejecting them.
@@ -107,11 +123,11 @@ def vertical_oxidation_qp1(
             mol,
             settings=settings,
             device=device,
-            solvent_eps=float(settings.get("solvent_eps", 18.5)),
-            solvent_model=solvent_model,
-            pcm_method=pcm_method,
-            pcm_eps=pcm_eps,
-            pcm_lebedev_order=pcm_lebedev_order,
+            solvent_eps=float(settings["solvent_eps"]),
+            solvent_model=str(settings["solvent_model"]),
+            pcm_method=settings.get("pcm_method"),
+            pcm_eps=settings.get("pcm_eps"),
+            pcm_lebedev_order=settings.get("pcm_lebedev_order"),
         )
         target_energy, scf_summary = run_scf_with_retry(mf)
         reference_energy = float(frontier_result["reference_energy_hartree"])
@@ -131,8 +147,12 @@ def vertical_oxidation_qp1(
             "reference_energy_reused_from_stage2": True,
             "target_energy_hartree": float(target_energy),
             "vertical_ip_eV": float(vertical_ip),
+            "corrections": electronic_only_correction_status(
+                "equilibrium_solvent_fixed_geometry_electronic_ip"
+            ),
             "method": settings,
             "method_signature": stored_signature,
+            "software_versions": runtime_versions,
             "analysis_scope": "energy_only_no_fragment_no_ocr",
             "scf": scf_summary,
             "spin_square": spin_square_summary(mf),

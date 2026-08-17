@@ -31,6 +31,7 @@ from redox_common import (
     append_catalog_entry,
     atomic_write_json,
     build_mol,
+    electronic_only_correction_status,
     file_sha256,
     fragment_integrity_report,
     geometry_sha256,
@@ -39,6 +40,10 @@ from redox_common import (
     make_mf,
     make_trajectory_callback,
     read_xyz,
+    require_execution_backend_match,
+    require_runtime_method_match,
+    require_software_versions_match,
+    resolved_method_settings,
     result_failure,
     run_geometry_optimization,
     run_scf_with_retry,
@@ -92,11 +97,24 @@ def adiabatic_relaxation(
     try:
         if frontier_result.get("status") != "success":
             raise RuntimeError(f"Stage 2 result is not successful: {frontier_json}")
+        runtime_versions = require_software_versions_match(
+            frontier_result.get("software_versions"), source="stage 2 result"
+        )
+        require_execution_backend_match(
+            frontier_result.get("device"), device, source="stage 2 result"
+        )
 
-        final_settings = dict(frontier_result["reference_energy_method"])
+        stored_final_settings = dict(frontier_result["reference_energy_method"])
         final_signature = str(frontier_result["reference_energy_method_signature"])
-        if settings_signature(final_settings) != final_signature:
-            raise RuntimeError("Stage 2 reference-energy method signature is internally inconsistent.")
+        final_settings = require_runtime_method_match(
+            stored_final_settings,
+            final_signature,
+            solvent_model=solvent_model,
+            solvent_eps=float(stored_final_settings.get("solvent_eps", 18.5)),
+            pcm_method=pcm_method,
+            pcm_eps=pcm_eps,
+            pcm_lebedev_order=pcm_lebedev_order,
+        )
         # Absent "level" means a pre-existing stage2 result computed before the
         # level tag was introduced; those were always the final-tier energy, so
         # default to "final" for backward compatibility rather than rejecting them.
@@ -157,6 +175,14 @@ def adiabatic_relaxation(
             optimization_settings["max_geometry_steps"] = 200
         if maxsteps is not None:
             optimization_settings["max_geometry_steps"] = int(maxsteps)
+        optimization_method = resolved_method_settings(
+            optimization_settings,
+            solvent_model=str(final_settings["solvent_model"]),
+            solvent_eps=float(final_settings["solvent_eps"]),
+            pcm_method=final_settings.get("pcm_method"),
+            pcm_eps=final_settings.get("pcm_eps"),
+            pcm_lebedev_order=final_settings.get("pcm_lebedev_order"),
+        )
 
         mol_target = build_mol(
             elems,
@@ -168,13 +194,13 @@ def adiabatic_relaxation(
         )
         mf_target_opt = make_mf(
             mol_target,
-            settings=optimization_settings,
+            settings=optimization_method,
             device=device,
-            solvent_eps=float(optimization_settings.get("solvent_eps", 18.5)),
-            solvent_model=solvent_model,
-            pcm_method=pcm_method,
-            pcm_eps=pcm_eps,
-            pcm_lebedev_order=pcm_lebedev_order,
+            solvent_eps=float(optimization_method["solvent_eps"]),
+            solvent_model=str(optimization_method["solvent_model"]),
+            pcm_method=optimization_method.get("pcm_method"),
+            pcm_eps=optimization_method.get("pcm_eps"),
+            pcm_lebedev_order=optimization_method.get("pcm_lebedev_order"),
         )
         trajectory_callback = (
             make_trajectory_callback(trajectory_xyz_path, tag) if save_trajectory else None
@@ -198,7 +224,8 @@ def adiabatic_relaxation(
             xyz_relaxed,
             comment=(
                 f"relaxed {suffix} state; charge={target_state['charge']} spin={target_state['spin']}; "
-                f"geometry={optimization_settings['xc']}/{optimization_settings['basis']} SMD(EC)"
+                f"geometry={optimization_method['xc']}/{optimization_method['basis']} "
+                f"solvent={optimization_method['solvent']}"
             ),
         )
 
@@ -215,10 +242,10 @@ def adiabatic_relaxation(
             settings=final_settings,
             device=device,
             solvent_eps=float(final_settings.get("solvent_eps", 18.5)),
-            solvent_model=solvent_model,
-            pcm_method=pcm_method,
-            pcm_eps=pcm_eps,
-            pcm_lebedev_order=pcm_lebedev_order,
+            solvent_model=str(final_settings["solvent_model"]),
+            pcm_method=final_settings.get("pcm_method"),
+            pcm_eps=final_settings.get("pcm_eps"),
+            pcm_lebedev_order=final_settings.get("pcm_lebedev_order"),
         )
         target_energy, scf_summary = run_scf_with_retry(mf_target_sp)
         reference_energy = float(frontier_result["reference_energy_hartree"])
@@ -253,15 +280,19 @@ def adiabatic_relaxation(
             "reference_energy_reused_from_stage2": True,
             "target_relaxed_energy_hartree": float(target_energy),
             energy_name: float(redox_energy),
-            "geometry_optimization_method": optimization_settings,
-            "geometry_optimization_method_signature": settings_signature(optimization_settings),
+            "corrections": electronic_only_correction_status(
+                "adiabatic_electronic_ea" if mode == "reduction" else "adiabatic_electronic_ip"
+            ),
+            "geometry_optimization_method": optimization_method,
+            "geometry_optimization_method_signature": settings_signature(optimization_method),
             "final_energy_method": final_settings,
             "final_energy_method_signature": final_signature,
+            "software_versions": runtime_versions,
             "adiabatic_protocol": (
                 "same_final_method_energy_difference_with_target_geometry_relaxed_at_"
                 + ("lower_level" if opt_level == "low" else "final_level")
             ),
-            "analysis_scope": "stable_relaxed_geometry_and_energy_only_no_fragment_no_ocr",
+            "analysis_scope": "relaxed_geometry_and_electronic_energy_only_no_stability_no_frequency",
             "scf": scf_summary,
             "spin_square": spin_square_summary(mf_target_sp),
             "solvent_model": solvent_model,
@@ -300,7 +331,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--opt-level",
         choices=["low", "high"],
         default="low",
-        help="low=PBE-D3BJ/def2-SVP; high=stage-2 final method",
+        help=(
+            f"low={OPT_SETTINGS['xc']}/{OPT_SETTINGS['basis']}; "
+            "high=stage-2 final method"
+        ),
     )
     parser.add_argument("--charge", type=int, default=None, help="Override target-state charge")
     parser.add_argument("--spin", type=int, default=None, help="Override target-state spin=2S")

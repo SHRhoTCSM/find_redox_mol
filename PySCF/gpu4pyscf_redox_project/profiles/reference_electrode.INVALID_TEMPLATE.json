@@ -1,0 +1,43 @@
+{
+  "schema_version": "redox-reference-electrode-profile-v1",
+  "profile_id": "INVALID_TEMPLATE_REPLACE_WITH_SOURCED_PROFILE_ID",
+  "calibration_mode": "absolute_reference_electrode_potential",
+  "electron_count": 1,
+  "reference_electrode": {
+    "label": "INVALID_TEMPLATE_REPLACE_WITH_REFERENCE_ELECTRODE",
+    "absolute_potential_V": null,
+    "potential_zero": "electron_at_rest_in_vacuum"
+  },
+  "applicability": {
+    "phase": "implicit_solution",
+    "temperature_K": 298.15,
+    "pressure_Pa": 101325.0,
+    "solvent_models": [
+      "pcm"
+    ],
+    "solvent_identity": "INVALID_TEMPLATE_REPLACE_WITH_SOLVENT_IDENTITY",
+    "electrolyte_context": "INVALID_TEMPLATE_REPLACE_WITH_ELECTROLYTE_AND_REFERENCE_CONDITIONS",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 20.0,
+    "pcm_lebedev_order": 29,
+    "cavity_definition": "INVALID_TEMPLATE_REPLACE_WITH_PCM_CAVITY_AND_RADII_DEFINITION",
+    "standard_state": "1_mol_L"
+  },
+  "thermal_qrrho": {
+    "variant": "orca6_grimme_entropy_interpolation",
+    "reference_frequency_cm1": 100.0,
+    "alpha": 4.0,
+    "numerical_frequency_cutoff_cm1": 1.0,
+    "frequency_scale_factor": 1.0,
+    "rotor_inertia": "state_isotropic_trace_principal_moments_over_3",
+    "source_status": "project_qrrho",
+    "source_citation": "Grimme, Chem. Eur. J. 2012, 18, 9955-9964; project implementation policy",
+    "source_locator": "DOI 10.1002/chem.201200497; protocol.md raw-RRHO/qRRHO section"
+  },
+  "provenance": {
+    "citation": "INVALID_TEMPLATE_REPLACE_WITH_REFERENCE_VALUE_CITATION",
+    "locator": "INVALID_TEMPLATE_REPLACE_WITH_DOI_PAGE_TABLE_OR_EQUATION",
+    "value_origin": "INVALID_TEMPLATE_REPLACE_WITH_EXPERIMENTAL_OR_COMPUTED_ORIGIN",
+    "notes": "PCM solution-calibration template. It is intentionally non-runnable because the value is null and INVALID_TEMPLATE applicability/provenance placeholders remain. Gas thermal runs still require a sourced profile, but must not apply its electrode offset."
+  }
+}

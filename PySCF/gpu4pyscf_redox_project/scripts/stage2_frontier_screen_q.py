@@ -7,7 +7,8 @@ using it, so Q is not recalculated unnecessarily.
 
 Production default
 ------------------
-wB97X-D3(BJ)/def2-SVPD + IEF-PCM(18.5), grid level 3, SCF tolerance 1e-8.
+wB97X-D3(BJ)/def2-TZVPD with the requested gas/SMD/PCM phase, explicit
+bench-compatible grids, density fitting, and SCF/direct-SCF tolerance 1e-8.
 """
 
 from __future__ import annotations
@@ -29,10 +30,14 @@ from redox_common import (
     append_catalog_entry,
     atomic_write_json,
     build_mol,
+    file_sha256,
     geometry_sha256,
     load_json,
     make_mf,
     read_xyz,
+    resolved_method_settings,
+    require_execution_backend_match,
+    require_software_versions_match,
     result_failure,
     run_scf_with_retry,
     settings_signature,
@@ -49,12 +54,36 @@ FRONTIER_SETTINGS: Dict[str, Any] = {
     "xc": "wb97x-d3bj",
     "basis": "def2-tzvpd",
     "grid_level": 3,
-    "conv_tol": 1e-7,
-    "max_cycle": 100,
+    "conv_tol": 1e-8,
+    "direct_scf_tol": 1e-8,
+    "max_cycle": 50,
     "solvent": "IEF-PCM",
     "solvent_eps": 18.5,
     "level": "final",
 }
+
+
+def _phase_contract(method: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return only the phase/continuum settings that all tiers must share."""
+    model = str(method.get("solvent_model", "")).lower()
+    contract: Dict[str, Any] = {
+        "phase": method.get("phase"),
+        "solvent_model": model,
+    }
+    if model == "smd":
+        for key in (
+            "solvent_eps",
+            "smd_solvent_name",
+            "smd_descriptors",
+            "smd_lebedev_order",
+        ):
+            contract[key] = method.get(key)
+    elif model == "pcm":
+        for key in ("pcm_method", "pcm_eps", "pcm_lebedev_order"):
+            contract[key] = method.get(key)
+    elif model != "gas":
+        raise RuntimeError(f"Unsupported upstream solvent_model: {model!r}")
+    return contract
 
 
 def _mo_channels(mf) -> List[Dict[str, Any]]:
@@ -246,23 +275,35 @@ def frontier_screen_q(
     if basis is not None:
         settings["basis"] = str(basis)
 
-    method = dict(settings)
-    method["solvent_model"] = solvent_model
-    if solvent_model == "pcm":
-        pcm_eps_value = float(
-            pcm_eps if pcm_eps is not None else (solvent_eps if solvent_eps is not None else 20.0)
-        )
-        method["solvent"] = f"PCM({pcm_method or 'IEF-PCM'})"
-        method["solvent_eps"] = pcm_eps_value
-        method["pcm_method"] = pcm_method or "IEF-PCM"
-        method["pcm_eps"] = pcm_eps_value
-        method["pcm_lebedev_order"] = int(
-            pcm_lebedev_order if pcm_lebedev_order is not None else 29
-        )
+    method = resolved_method_settings(
+        settings,
+        solvent_model=solvent_model,
+        solvent_eps=solvent_eps,
+        pcm_method=pcm_method,
+        pcm_eps=pcm_eps,
+        pcm_lebedev_order=pcm_lebedev_order,
+    )
 
     try:
         if opt_result.get("status") != "success":
             raise RuntimeError(f"Stage 1 result is not successful: {opt_json}")
+        opt_method = opt_result.get("method")
+        opt_method_signature = opt_result.get("method_signature")
+        if not isinstance(opt_method, Mapping) or not isinstance(opt_method_signature, str):
+            raise RuntimeError("Stage 1 result lacks complete method provenance.")
+        if settings_signature(opt_method) != opt_method_signature:
+            raise RuntimeError("Stage 1 method payload does not match its stored signature.")
+        if _phase_contract(opt_method) != _phase_contract(method):
+            raise RuntimeError(
+                "Stage 1 and stage 2 phase/continuum settings differ; rerun both stages "
+                "with one gas/SMD/PCM contract."
+            )
+        runtime_versions = require_software_versions_match(
+            opt_result.get("software_versions"), source="stage 1 result"
+        )
+        require_execution_backend_match(
+            opt_result.get("device"), device, source="stage 1 result"
+        )
         xyz_path = str(opt_result["optimized_xyz_path"])
         elems, xyz = read_xyz(xyz_path)
         geom_hash = geometry_sha256(elems, xyz)
@@ -297,6 +338,7 @@ def frontier_screen_q(
             "tag": tag,
             "status": "success",
             "input_opt_json": str(Path(opt_json).resolve()),
+            "input_opt_json_sha256": file_sha256(opt_json),
             "optimized_xyz_path": str(Path(xyz_path).resolve()),
             "geometry_sha256": geom_hash,
             "reference_state": state,
@@ -306,6 +348,7 @@ def frontier_screen_q(
             "reference_energy_hartree": float(energy),
             "reference_energy_method": method,
             "reference_energy_method_signature": settings_signature(method),
+            "software_versions": runtime_versions,
             "frontier": frontier,
             "scf": scf_summary,
             "spin_square": spin_square_summary(mf),
@@ -351,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--solvent-model",
-        choices=["smd", "pcm"],
+        choices=["gas", "smd", "pcm"],
         default="smd",
         help="Solvent model: 'smd' (default, custom EC descriptors) or 'pcm' (IEF-PCM).",
     )

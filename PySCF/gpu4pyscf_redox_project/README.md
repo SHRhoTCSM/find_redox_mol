@@ -1,172 +1,552 @@
-# GPU4PySCF Redox Pipeline
+# GPU4PySCF cluster redox validation
 
-## 목적과 범위
+이 프로젝트의 검증 범위는 전해액 **cluster/pair**이고, 허용 전자구조 조건은 다음 두 계열뿐이다.
 
-전해질(Li+/PF6- 등) MLIP MD snapshot에서 추출한 **클러스터**의 산화환원성을 예측하는 것이 목적이다.
-단분자가 아니라 클러스터 단위로, 클러스터 조성(양이온/음이온 개수차)이 정하는
-**reference charge Q** 상태에서의 HOMO, LUMO, reduction potential(RP), oxidation
-potential(OP)을 구하는 것이 핵심 산출물이다.
+1. `wB97X-D3BJ/def2-SVPD` geometry + `wB97X-D3BJ/def2-TZVPD` final SPE
+2. `B3LYP/6-311++G(d,p)` geometry/SPE
 
-- **범위 밖:** 클러스터의 분해 안정성(decomposition stability)은 다루지 않는다.
-- **범위 안:** Q-1(환원)/Q+1(산화) 상태에서 spin density, attachment/hole density를
-  살펴 어느 fragment가 radical을 갖는지(=radical fragment 식별)만 확인한다.
-  `make_spin_density_cube.py` / `stage5`의 spin-density cube 출력이 이 목적으로 쓰인다.
-  fragment 단위의 분해 반응 경로나 결합 파괴 여부는 분석하지 않는다.
+단분자 benchmark는 필수 조건에서 제거했다. cluster/pair만으로 domain case 수는 충분하지만, **논문값이 10개 있다는 사실과 exact Cartesian을 가진 실행 benchmark가 10개 있다는 사실은 다르다.** 현재 multi-Li SMD 11건은 전위의 문헌 target이며 exact source Cartesian이 없어 아직 strict numerical reproduction set이 아니다. 모든 현재 기계 판독 기준은 `validation_data/benchmark_manifest.json`에 있다.
 
-## 계산 방법론
+두 실행 lane을 구분한다. `scripts/run_redox_pipeline.py`와 기존 `stage3_vertical_reduction_qm1.py`/`stage4_vertical_oxidation_qp1.py`/`stage5_adiabatic_relaxation.py`는 **legacy schema-v1 electronic-only** lane이다. 반면 canonical `scripts/run_redox_pipeline_v2.py`의 stage 5는 direct implicit-solution Hessian과 RRHO/qRRHO를 실제 계산하고, 필수 reference profile로 reaction ΔG를 기준전극 전위로 변환한다. Conformer ensemble은 아직 어느 lane에도 연결되지 않았으므로 v2 결과는 `single-conformer direct-solution protocol`로만 보고한다.
 
-- Born-Haber cycle(진공 계산 + 별도 solvation free energy 보정)을 쓰지 않고,
-  **implicit solvation 안에서 직접** Q, Q-1, Q+1의 geometry optimization + SPE를 수행해
-  에너지 차이로 RP/OP(및 vertical/adiabatic EA/IP)를 얻는다.
-  - 장점: solvation model을 한 번만 선택하면 되고, Born-Haber처럼 진공 최적화 구조와
-    solvation 보정을 따로 맞출 필요가 없다.
-  - 대가: solvation model(SMD 커스텀 EC 파라미터 또는 IEF-PCM) 선택이 RP/OP 절대값에
-    직접 영향을 준다. 상대값(RP-OP 차이, 같은 클러스터의 EA-IP 비교)에서는 cavity
-    term처럼 geometry에만 의존하는 항이 어느 정도 상쇄되지만, Q/Q±1 사이에 geometry가
-    바뀌므로 완전히 상쇄되지는 않는다.
-- Input: MLIP snapshot에서 뽑은 cluster (조성별 charge는 Li+/PF6- 개수차로 결정) →
-  (1) geometry optimization: PySCF, wB97X-D3(BJ)/def2-SVPD → (2) SPE: PySCF,
-  wB97X-D3(BJ)/def2-TZVPD. Reduced/oxidized cluster는 Q 상태로 최적화된 구조에서
-  전하만 바꿔 동일한 절차(geometry opt + SPE)를 반복한다(stage5).
-- xc/basis/solvent model은 모두 CLI 옵션으로 override 가능하다
-  (`--solvent-model {smd,pcm}`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order`,
-  각 stage의 `OPT_SETTINGS`/`FRONTIER_SETTINGS`).
+Repository 경계도 고정한다. 이 `PySCF` tree는 direct implicit-solvent 전용이다. Gas optimization/frequency와 Born–Haber thermodynamic cycle은 sibling [PySCF_Born_Haber](../../PySCF_Born_Haber/README.md)에서만 개발하며, direct stage artifact를 cycle component로 암묵 재사용하지 않는다. 현재 sibling은 strict config/DAG/식 scaffold까지이고 PySCF backend는 아직 hard-block 상태다.
 
-### IEF-PCM 단일화에 대해 (계산비용/수렴 개선 목적)
+아래에서 “electronic-only”, `corrections=false`, `not_computed`라고 적은 기존 설명은 명시적으로 legacy/schema-v1에만 적용된다. Schema-v2 계약과 실행법은 [Schema-v2 direct-solvent pipeline](#schema-v2-direct-solvent-pipeline)을 따른다.
 
-Born-Haber을 쓰지 않는 직접 용액상 방식에서 solvation model을 SMD(커스텀 EC
-파라미터) 대신 **IEF-PCM만** 쓰는 것 자체는 방법론적으로 문제가 되지 않는다 —
-어차피 지금도 RP/OP는 같은 solvation model로 계산된 Q/Q±1 에너지 차이이므로,
-SMD의 비정전기 항(cavitation/dispersion/structural)이 정확히 어떤 값이든 모델을
-하나로 고정하면 내부 일관성은 유지된다. 다만 아래는 유의해야 한다.
+## 문서 지도
 
-1. **절대값이 달라진다.** SMD는 정전기 항 외에 cavitation/dispersion/structural
-   같은 비정전기 항을 포함하지만 IEF-PCM은 정전기 항만 계산한다. 같은 지오메트리에서도
-   RP/OP 절대값이 SMD 대비 이동하므로, 기존 SMD 결과와 IEF-PCM 결과를 직접 비교하려면
-   반드시 같은 solvent model로 다시 계산해야 한다(섞어서 비교 불가).
-2. **수렴 문제의 실제 원인은 solvent model보다 diffuse basis(def2-SVPD/def2-TZVPD)
-   + 전하를 띤 상태(Q-1/Q+1, 특히 PF6- 등 음이온)의 조합일 가능성이 크다.** diffuse
-   함수는 cavity 경계 밖으로 전자가 새는 문제를 SMD든 IEF-PCM이든 동일하게 겪는다.
-   solvent model을 IEF-PCM으로 통일하면 SMD의 추가 cavity discretization/dispersion
-   평가가 빠져 **계산비용은 줄지만, 위 diffuse-basis 관련 수렴 문제까지 해결해주진
-   않는다.** 수렴 문제가 계속되면 `--pcm-lebedev-order` 상향, 또는 basis를
-   def2-SVPD/TZVPD보다 diffuse가 적은 조합으로 바꾸는 것을 함께 검토해야 한다.
-3. **현재 알려진 이슈:** `redox_common.OPT_SETTINGS`/`stage2_frontier_screen_q.FRONTIER_SETTINGS`
-   딕셔너리에는 `"solvent": "IEF-PCM"`이라는 정적 문자열이 들어 있지만, 실제 실행되는
-   solvent model은 각 stage 스크립트의 `--solvent-model` 인자(기본값 `smd`)로 결정된다.
-   즉 `--solvent-model`을 지정하지 않고 실행한 기존 결과 JSON은 실제로는 SMD(EC)로
-   계산됐음에도 `method.solvent` 필드에는 `"IEF-PCM"`이라는 문자열이 남아 있을 수 있다
-   (`solvent_model` 필드 자체는 정확함). IEF-PCM으로 전환하기 전에 과거 결과를 볼 때는
-   `method.solvent` 대신 top-level `solvent_model` 필드를 신뢰해야 한다.
+- [protocol.md](protocol.md): 관측량·phase 정의, 채택 method, thermodynamic-cycle 식
+- [decision-log.md](decision-log.md): 선택·제외 이유와 이번 검토 변경 내역
+- [validation.md](validation.md): gate, 허용 범위, 사용 금지 조건
+- [test-set.md](test-set.md): 31개 cluster/pair case, 수치, 구조 가용성
+- [plan.md](plan.md): direct/Born–Haber repository 경계, 첨부 코드 감사와 데이터셋 활성화 순서
+- [PySCF_Born_Haber/plan.md](../../PySCF_Born_Haber/plan.md): gas/frequency/thermodynamic-cycle의 authoritative 구현 계획
+- [validation_data/benchmark_cases.csv](validation_data/benchmark_cases.csv): 구조·기준값·계산조건·출처를 case/observable/solvent별 한 행으로 정규화한 41행 audit table
+- `README.md`: 전체 scheme, 코드 구조, 실행법, 모든 CLI option
 
-## 산출물의 이론적 한계 (중요 — TODO)
+## 방법-용매-테스트셋 호환성
 
-**현재 stage1-5는 frequency 계산, ZPE(zero-point energy), 열·엔트로피 보정을 전혀
-수행하지 않는다.** 따라서 stage5(adiabatic)가 내는 `adiabatic_ea_eV`/`adiabatic_ip_eV`
-및 stage2-4의 vertical 값은 엄밀히 말하면 **PCM 하에서의 adiabatic/vertical electronic
-attachment(또는 detachment) energy**이며, **Gibbs 자유에너지(ΔG)가 아니다.**
-RP/OP로 보고할 때는 이 차이를 반드시 명시해야 한다.
+| 실행 lane | 문헌 case | 판정 |
+|---|---:|---|
+| wB97X-D3BJ/TZVPD + SMD, ε=33.6, EC descriptors | 11 문헌 target(10 usable + LiEC3PF6 charge-ambiguous 1) | exact Cartesian 부재. full cycle 구현 전에는 trend/protocol target이며 strict numerical gate 아님 |
+| wB97X-D3BJ/SVPD→TZVPD + SMD | 같은 11 | 허용 production profile이나 geometry level이 달라 paper-exact가 아닌 transfer test |
+| wB97X-D3BJ/TZVPD + C-PCM, ε=33.6 | 6 | 조건 일치 subset이 10건 미만; sensitivity lane |
+| B3LYP/6-311++G(d,p) + PCM, ε=89.78 | 14 | functional/basis/ε 일치. 논문이 PCM variant/cavity를 생략하여 부분 일치 |
+| B3LYP/6-311++G(d,p) + SMD | 0 | 맞는 cluster 문헌셋을 확보하지 못했으므로 paper validation에 사용하지 않음 |
 
-- [ ] **TODO:** frequency 계산을 추가해 ZPE + 열(thermal) + 엔트로피 보정을 넣고,
-      electronic attachment/detachment energy를 실제 Gibbs 자유에너지 기반
-      RP/OP로 전환한다. (frequency 계산은 계산비용이 커서 별도 stage로 분리하는 것을
-      고려 중이며, 이번 개선 범위에는 포함되지 않는다.)
+`SMD`와 `PCM`을 사용자가 선택하는 것은 가능하지만, 선택한 lane의 문헌값만 비교해야 한다. PCM 값을 SMD 결과에, 또는 SMD 값을 PCM 결과에 대입하지 않는다.
 
-## Redox 방향 안전 기본값 (charge-extremizing 방지)
+## 전체 계산 scheme
 
-총전하 Q가 이미 한쪽으로 치우친 클러스터를 같은 방향으로 더 미는 것 —
-**음이온(Q<0)을 추가 환원**하거나 **양이온(Q>0)을 추가 산화** — 은
-(a) 추가 전자가 들어갈 저에너지 오비탈이 없거나 결합 전자를 뽑아내는 조건이라
-SCF/geometry 수렴이 취약하고, (b) PF6⁻ + e⁻ → PF5 + F⁻ 같은 실제 분해 반응과
-겹쳐서 최적화가 "수렴 성공"하면서도 결합이 끊어진 구조로 안착할 수 있다.
+```mermaid
+flowchart TD
+    I["cluster/pair case + structure + Q/2S"] --> P["preflight + hashes"]
+    P --> ED["PySCF direct-solvent"]
+    ED --> S1["equilibrium SMD/PCM opt"]
+    S1 --> S2["frontier + fixed-R/relaxed electronic ΔSCF"]
+    P --> TC["sibling PySCF_Born_Haber"]
+    TC --> GO["state/conformer gas opt"]
+    GO --> GF["gas Hessian + RRHO/qRRHO"]
+    GO --> GS["gas high-level SP"]
+    GO --> SS["same-geometry SMD/PCM SP"]
+    GF --> EN["state conformer ensemble"]
+    GS --> EN
+    SS --> EN
+    EN --> REF["standard state + reference calibration"]
+    REF --> V["298 K redox potential"]
+```
 
-그래서 기본 동작은 **안전한 방향만** 수행한다:
-
-- Q > 0 → reduction만, Q < 0 → oxidation만, Q == 0 → 양방향 모두 (중성→이온은 정상).
-- charge-extremizing 방향은 stage3/4/5 모두에서 기본적으로 막혀 있고, 실행하려면
-  명시적으로 `--allow-extreme-charge`를 줘야 한다(스크립트 직접 실행 시에는 해당
-  방향이 `RuntimeError`로 거부됨).
-- `run_redox_pipeline.py`의 `--adiabatic-mode`는 기본값이 `safe`로,
-  클러스터별로 위 규칙에 맞는 방향만 자동 선택한다. `safe`는
-  `--allow-extreme-charge`가 있어도 extremizing 방향을 절대 실행하지 않는다.
-  `reduction`/`oxidation`/`both`는 방향을 강제하되 extremizing은 여전히
-  `--allow-extreme-charge`를 요구한다.
-
-## Geometry 무결성(intact) 체크
-
-stage1(Q 최적화)과 stage5(Q±1 relaxation)는 최적화 전/후 공유 결합 연결성을
-covalent radii 기반으로 비교해 결과 JSON에 `integrity` 블록을 남긴다:
-
-- `intact`: 초기 구조에 있던 공유결합이 끊기지 않았고(cleavage 없음) 새 결합도
-  생기지 않았으면 `true`.
-- `bonds_broken`/`bonds_formed`: 변화한 결합의 원자쌍·원소·전후 거리.
-- Li/Na/K 같은 알칼리 양이온은 이온 배위(coordination)라 매 relaxation마다
-  이동하므로 공유결합 판정에서 **제외**한다(P-F 절단, carbonate ring-opening 같은
-  공유 골격 파괴에만 반응).
-
-이건 분해 화학을 모델링하는 게 아니라, redox 에너지를 신뢰하기 전에 사람이
-프래그먼트가 깨진 결과를 걸러낼 수 있게 하는 **신호**다. `intact:false`여도 계산은
-실패로 처리하지 않고 값은 그대로 기록되며, 카탈로그(`catalog.jsonl`)에도
-`intact` 필드로 함께 남는다.
-
-## Pipeline 개요
-
-| Stage | 스크립트 | 내용 |
+| legacy/schema-v1 stage | 기본 profile | 산출물 |
 |---|---|---|
-| 1 | `stage1_optimize_reference_q.py` | Q geometry optimization |
-| 2 | `stage2_frontier_screen_q.py` | Q의 HOMO/LUMO(frontier orbital) + SPE(reused by 3/4/5) |
-| 3 | `stage3_vertical_reduction_qm1.py` | Q geometry에서 Q-1 SPE만 (vertical EA) |
-| 4 | `stage4_vertical_oxidation_qp1.py` | Q geometry에서 Q+1 SPE만 (vertical IP) |
-| 5 | `stage5_adiabatic_relaxation.py` | Q-1 또는 Q+1을 relax 후 SPE (adiabatic EA/IP) + spin-density cube |
+| 1 | wB97X-D3BJ/def2-SVPD, grid 3, SCF `1e-5`, SMD ε=18.5 | Q optimized geometry |
+| 2 | wB97X-D3BJ/def2-TZVPD, grid 3, SCF `1e-7`, 같은 solvent | E(Q), HOMO/LUMO |
+| 3 | stage-2 equilibrium-continuum Hamiltonian, Q−1 at R(Q) | `EA=E(Q)-E(Q-1)`; true solution vertical이 아님 |
+| 4 | stage-2 equilibrium-continuum Hamiltonian, Q+1 at R(Q) | `IP=E(Q+1)-E(Q)`; true solution vertical이 아님 |
+| 5 | low 또는 high geometry + stage-2 final Hamiltonian | adiabatic electronic EA/IP; 이 행은 v2 stage 5가 아님 |
 
-`run_redox_pipeline.py`가 각 stage의 성공/실패, geometry hash, method signature를
-검사해 필요한 클러스터만 다시 계산하는 resume-aware driver다.
+기본 ε=18.5는 선택한 문헌셋의 ε=33.6 또는 89.78과 다르다. paper run에는 반드시 override한다.
 
-## 계산조건(xc/basis)을 바꿀 때 — 코드베이스를 복제하지 말 것
+## Legacy/schema-v1 electronic-diagnostic 검증 실행 플랜
 
-`PySCF_B3LYP_6-311Gdp/`는 이 프로젝트 전체를 복제해 `redox_common.OPT_SETTINGS`/
-`stage2_frontier_screen_q.FRONTIER_SETTINGS`의 `xc`/`basis` 상수 4줄만 바꾼
-것이었다. 이제 stage1/2/5(opt_level=low일 때만)와 `run_redox_pipeline.py`가
-`--xc`/`--basis` CLI 옵션을 지원하므로, 별도 트리를 만들 필요 없이 예를 들어
+현재 저장소에는 reference XYZ와 runnable metadata fixture가 아직 없다. 따라서 manifest/unit PASS만으로 “PySCF 계산이 맞다”고 주장하지 않고 다음 세 층을 순서대로 통과시킨다. direct-solution frequency는 schema-v2 stage 5에 구현되어 있지만, gas-cycle/conformer/reference-electrode 구현 순서는 [plan.md](plan.md)를 따른다.
 
+1. **정적 계약:** manifest/CSV 일치, Q/2S, CLI, energy 부호와 resume/signature unit test
+2. **실계산:** legacy/schema-v1 작은 domain pair/cluster의 stage 1→2→3→5, 반복성 및 CPU/GPU fixed-geometry parity
+3. **문헌 회귀:** 구조 provenance가 확보된 set에서 method-matched trend/수치 비교; thermal/reference 구현 전에는 절대 전위 비교 금지
+
+### 1. 입력 구조 준비
+
+pilot은 `LiEC1`, `LiEC3PF6`, `Li2EC4` 세 조성을 쓴다. 단분자 대신 가장 작은 domain pair인 LiEC1이 SCF/geometry smoke 역할을 한다.
+
+```text
+validation_runs/wb97x_smd_pilot/
+├── input.csv
+└── inputs/
+    ├── xyz/
+    │   ├── smd_liec1_e1_seed01.xyz
+    │   ├── smd_liec3pf6_e1_seed01.xyz
+    │   └── smd_li2ec4_e1_seed01.xyz
+    └── metadata/
+        ├── smd_liec1_e1_seed01.json
+        ├── smd_liec3pf6_e1_seed01.json
+        └── smd_li2ec4_e1_seed01.json
 ```
-python run_redox_pipeline.py --input-csv ... --xc B3LYP --basis "6-311++G(d,p)" \
-    --solvent-eps 18.5 ...
+
+- exact paper Cartesian은 현재 공개되지 않았으므로 `paper_exact_geometry=false`로 둔다.
+- 조성마다 최소 3개 ligand orientation/coordination seed를 만들고 source record와 XYZ SHA-256을 저장한다.
+- XYZ 단위는 Å, fragment atom index는 0-based이며 모든 원자를 중복 없이 포함한다.
+- LiEC3PF6 metadata는 반드시 `reference_charge=0`, `reference_spin=0`, `reduction={charge:-1, spin:1}`로 쓴다. manifest는 driver input이 아니므로 metadata에도 직접 적어야 한다.
+- 구조 status와 권장 local filename은 `benchmark_cases.csv`에서 확인한다. 이 audit CSV는 driver의 `--input-csv`가 아니다.
+
+driver용 `input.csv`는 다음 별도 형식이다. 경로는 이 CSV가 있는 디렉터리를 기준으로 해석된다.
+
+```csv
+metadata_file,cluster_file
+inputs/metadata/smd_liec1_e1_seed01.json,inputs/xyz/smd_liec1_e1_seed01.xyz
+inputs/metadata/smd_liec3pf6_e1_seed01.json,inputs/xyz/smd_liec3pf6_e1_seed01.xyz
+inputs/metadata/smd_li2ec4_e1_seed01.json,inputs/xyz/smd_li2ec4_e1_seed01.xyz
 ```
 
-로 동일 코드베이스에서 다른 xc/basis 조건을 실행할 수 있다. stage3/4는 별도
-xc/basis 옵션이 없다 — stage2가 저장한 method를 그대로 재사용하는 구조이므로
-자동으로 stage2에서 지정한 조건을 따른다. stage2의 "final energy" 설정은
-`level: "final"` 태그로 구분되며(이전 버전은 `basis`가 literal하게
-`def2-tzvpd`인지로 확인했음), stage3/4/5는 이 태그가 없는(과거) 결과는
-`level="final"`로 간주해 하위호환을 유지한다.
+구체적인 metadata 예시는 [test-set.md](test-set.md)의 “초기 구조 준비”를 따른다.
 
-**`PySCF_B3LYP_6-311Gdp/` 자체는 삭제하지 않았다.** 과거 실행 결과가 그 안에
-남아 있을 수 있어 삭제는 사용자가 직접 판단해서 진행해야 한다. 새 계산부터는
-위 방식으로 단일 코드베이스를 쓰는 것을 권장한다.
+### 2. 환경 및 dry-run gate
 
-## 계산 카탈로그 (calc_id)
+`wb97x-d3bj`는 설치 환경에서 D3BJ dispersion shortcut이 실제로 활성화되는지 먼저 확인한다.
 
-stage1-5는 각 실행마다 `<project_root>/pipeline/catalog.jsonl`에 한 줄씩
-`{calc_id, tag, stage, status, output_json_path, ...*_signature, ...*_sha256,
-wall_time_sec, recorded_at}`를 append한다. `calc_id`는 `tag` + `stage` +
-해당 결과에 들어있는 모든 `*_signature`/`*_sha256` 필드로 만든 sha256
-해시라서, xc/basis/solvent 조건이나 `--output-dir` 트리가 달라도 "정확히 이
-계산"을 하나의 ID로 조회할 수 있다. 기존 `results_stage*/{json,xyz,logs}`
-디렉토리 구조나 `run_redox_pipeline.py`의 resume 로직은 그대로이며, 카탈로그는
-조회 편의를 위해 추가된 것일 뿐이다.
+```bash
+python -c "import pyscf, gpu4pyscf, geometric, pyscf.dispersion, numpy; print(pyscf.__version__, gpu4pyscf.__version__, numpy.__version__)"
+python -c "from pyscf import gto,dft; m=gto.M(atom='H 0 0 0; H 0 0 0.74',basis='sto-3g'); mf=dft.RKS(m,xc='wb97x-d3bj'); print(mf.xc,mf.nlc,mf.disp)"
+pytest -m unit
+python scripts/validations/validate_benchmark_manifest.py --method-profile wb97x_tzvpd_paper --solvent-model smd
+python scripts/run_redox_pipeline.py --input-csv validation_runs/wb97x_smd_pilot/input.csv --project-root validation_runs/wb97x_smd_pilot --stages 1 --device gpu --xc wb97x-d3bj --basis def2-tzvpd --solvent-model smd --solvent-eps 33.6 --dry-run
+```
 
-## 알려진 이슈 / 진행한 개선 (2026-08-13, `plan.md` 참조)
+현재 `smoke/integration/gpu` pytest marker에는 실제 계산 test가 아직 없다. 따라서 `pytest -m smoke`가 계산 정확도의 증거라고 보고해서는 안 되며, pilot을 고정 fixture로 만든 뒤 다음 세 테스트를 추가해야 한다.
 
-- Geometry optimization이 max iteration(기존 100 → 200)에 도달했는데도 성공으로
-  처리되던 문제를 수정함(`run_geometry_optimization`이 명시적으로 수렴 여부를
-  검사하고, 수렴 실패 시 해당 stage 결과를 `status: "failed"`로 기록).
-- `carbonyl_li_representative_dedup.py`의 대표 구조 중복제거 결과 CSV에
-  `merged_metadata_files`/`merged_cluster_files` 컬럼을 추가해 어떤 파일이 어느
-  대표 구조로 합쳐졌는지 추적 가능하게 함.
-- 중심 fragment가 anion(PF6 등) 같은 다원자 fragment일 때
-  `carbonyl_li_representative_dedup.py`의 `find_center_position`이 항상 실패해
-  모든 row가 "NO_CARBONYL"로 뭉개지던 버그를 수정(단원자 좌표 대신 center of
-  geometry 사용).
-- 계산조건(xc/basis/solvent)이 늘어날수록 코드베이스/결과 디렉토리 관리가
-  어려워지는 문제 — `--xc`/`--basis` 오버라이드와 계산 카탈로그(위 두 절)로 대응.
+- fixed-geometry CPU SCF/ΔSCF smoke
+- LiEC1 또는 LiEC3PF6 stage 1→2→3→5 integration
+- 같은 fixed geometry의 CPU/GPU energy parity (`목표 1e-7 Ha`, 최대 `1e-6 Ha`)
+
+### 3. pilot 계산
+
+reduction 검증에는 불필요한 oxidation stage 4를 돌리지 않고 `1,2,3,5`만 실행한다.
+
+```bash
+python scripts/run_redox_pipeline.py \
+  --input-csv validation_runs/wb97x_smd_pilot/input.csv \
+  --project-root validation_runs/wb97x_smd_pilot \
+  --stages 1,2,3,5 \
+  --device gpu \
+  --xc wb97x-d3bj \
+  --basis def2-tzvpd \
+  --solvent-model smd \
+  --solvent-eps 33.6 \
+  --vertical-reduction-fraction 1.0 \
+  --adiabatic-mode reduction \
+  --adiabatic-source vertical \
+  --adiabatic-fraction 1.0 \
+  --adiabatic-opt-level high \
+  --stop-on-error
+
+python scripts/validations/validate_redox_outputs.py \
+  --project-root validation_runs/wb97x_smd_pilot \
+  --all --require-stages 1,2,3,5r \
+  --output-prefix validation/pilot_report
+```
+
+첫 검사는 `--strict-warnings` 없이 수행해 warning 원인을 분류한다. 각 result JSON에서 optimization/SCF convergence, Q/2S, `integrity.intact`, `fragment_warnings`, spin contamination, stage 2/3/5 method signature와 SMD descriptor를 확인한다. 현재 output validator가 integrity/fragment warning을 자동 hard gate하지 않으므로 이 두 항목은 수동 판정이 필요하다.
+
+같은 명령을 한 번 더 실행해 `skipped_current`가 되는지 확인한다. 독립 반복/CPU 실행은 `--force`로 기존 증거를 덮어쓰지 말고 별도 project root에 둔다. pilot 통과 후 동일 조건으로 primary 11개 조성×최소 3 seeds를 실행하며, LiEC3PF6의 0.33 V는 charge ambiguity가 해소될 때까지 absolute error에서 제외한다.
+
+### 4. gas-phase 및 redox-potential 판단
+
+- 현재 direct-SMD/PCM electronic EA, geometry, LUMO 및 bookkeeping 검증에는 gas 계산이 필요하지 않다.
+- 목표가 298 K **redox potential**이면 gas Q/Q−1 conformer optimization·frequency, gas high-level energy, 같은 gas geometry의 SMD/PCM single point, standard state, state ensemble 및 reference-electrode calibration이 모두 필요하다. Born–Haber-style cycle은 thermal correction을 없애는 방법이 아니라 solution Hessian을 gas Hessian과 solvation SP로 대체하는 방법이다.
+- 현재 CLI는 `smd|pcm`만 지원한다. `ε=1`을 gas 대용으로 사용하지 않는다.
+- 따라서 현 pilot은 electronic diagnostic으로만 실행하고, 별도 artifact DAG에 전체 thermodynamic-cycle stage를 구현한 뒤 `gas` option을 추가한다. gas option 하나만 추가한 결과를 paper potential이라고 부르지 않는다.
+
+## Method별 실행 명령
+
+### wB97X-D3BJ/SMD nominal paper electronic-method run
+
+nominal paper electronic profile의 geometry basis도 TZVPD이므로 `--basis def2-tzvpd`로 stage 1/2/5-low를 모두 override한다. source의 geometry phase가 문서 내부에서 모호하고 Cartesian이 없으므로 full paper-exact run이라고 부르지 않는다.
+
+```bash
+python scripts/validations/validate_benchmark_manifest.py \
+  --method-profile wb97x_tzvpd_paper --solvent-model smd
+
+python scripts/run_redox_pipeline.py \
+  --metadata-dir inputs/metadata \
+  --project-root validation_runs/wb97x_tzvpd_smd_full \
+  --stages 1,2,3,5 \
+  --device gpu \
+  --xc wb97x-d3bj \
+  --basis def2-tzvpd \
+  --solvent-model smd \
+  --solvent-eps 33.6 \
+  --vertical-reduction-fraction 1.0 \
+  --adiabatic-mode reduction \
+  --adiabatic-source vertical \
+  --adiabatic-fraction 1.0 \
+  --adiabatic-opt-level high \
+  --stop-on-error
+```
+
+이 명령은 electronic/SMD method를 맞추지만 논문의 gas-geometry thermodynamic cycle, harmonic thermal term, FeCp+/0 calibration을 아직 재현하지 않는다.
+
+### wB97X-D3BJ/C-PCM subset
+
+```bash
+python scripts/validations/validate_benchmark_manifest.py \
+  --method-profile wb97x_tzvpd_paper --solvent-model pcm
+
+python scripts/run_redox_pipeline.py \
+  --metadata-dir inputs/metadata \
+  --project-root validation_runs/wb97x_tzvpd_cpcm \
+  --stages 1,2,3,5 \
+  --xc wb97x-d3bj \
+  --basis def2-tzvpd \
+  --solvent-model pcm \
+  --pcm-method C-PCM \
+  --pcm-eps 33.6 \
+  --pcm-lebedev-order 29 \
+  --vertical-reduction-fraction 1.0 \
+  --adiabatic-mode reduction \
+  --adiabatic-source vertical \
+  --adiabatic-fraction 1.0 \
+  --adiabatic-opt-level high \
+  --stop-on-error
+```
+
+manifest validator가 최소 10건 조건에서 실패하는 것이 정상이다. 동일 조건의 공개 문헌 case가 현재 6건뿐이기 때문이다.
+
+### B3LYP/PCM cluster regression
+
+```bash
+python scripts/validations/validate_benchmark_manifest.py \
+  --method-profile b3lyp_6311ppgdp --solvent-model pcm
+
+python scripts/run_redox_pipeline.py \
+  --metadata-dir inputs/metadata \
+  --project-root validation_runs/b3lyp_pcm_14 \
+  --stages 1,2 \
+  --xc b3lyp \
+  --basis "6-311++G(d,p)" \
+  --solvent-model pcm \
+  --pcm-method IEF-PCM \
+  --pcm-eps 89.78 \
+  --pcm-lebedev-order 29 \
+  --stop-on-error
+```
+
+논문은 “PCM”만 적고 variant/cavity를 공개하지 않았으므로 `IEF-PCM`은 합리적인 실행값이지 exact Gaussian reproduction의 증거가 아니다. 비교 대상도 Table 1의 KS LUMO와 구조 motif이며 EA/전위가 아니다.
+
+## solvent 일관성 확인
+
+각 stage 계산 로그에는 다음 block이 자동 기록된다.
+
+```text
+=== REDOX_EFFECTIVE_METHOD_BEGIN ===
+{
+  "event": "REDOX_EFFECTIVE_METHOD",
+  "method_signature": "...",
+  "device": "gpu",
+  "method": {
+    "xc": "wb97x-d3bj",
+    "basis": "def2-tzvpd",
+    "solvent_model": "smd",
+    "solvent_eps": 33.6,
+    "smd_descriptors": [1.415, 1.415, 0.0, 0.735, 20.2, 33.6, 0.0, 0.0]
+  },
+  "solvent_runtime": {"class": "...", "eps": 33.6, "vdw_scale": "..."},
+  "software_versions": {
+    "pyscf": {"distribution": "pyscf", "version": "..."},
+    "gpu4pyscf": {"distribution": "gpu4pyscf-cuda12x", "version": "..."}
+  }
+}
+=== REDOX_EFFECTIVE_METHOD_END ===
+```
+
+- stage별 scientific log: `results_stage*/.../logs/*.log`
+- driver가 실제 실행한 전체 command: `pipeline/logs/*/*.log` 첫 줄
+- machine-readable method와 동일 signature: 각 result JSON의 `method*`/`method_signature*`
+- execution provenance: 각 result JSON과 log block의 `software_versions`, `device`
+- 전체 resolved option: `pipeline/pipeline_summary.json`
+
+stage 3/4/5는 stage 2와 resolved signature가 다르면 energy subtraction 전에 실패한다. signature에는 XC, basis, grid, SCF threshold, SMD 전체 descriptor 또는 PCM method/ε/Lebedev가 포함된다. software version은 `--python` subprocess와 driver interpreter가 다를 수 있으므로 Hamiltonian signature에는 넣지 않고 각 result JSON과 scientific log에 distribution 이름과 함께 별도 기록한다. driver는 시작할 때 실제 `--python`을 probe하며, 기본 `--stages all` resume에서는 version 또는 CPU/GPU backend가 달라진 구 stage를 자동 무효화하고 upstream부터 다시 계산한다. downstream-only 부분 실행에서는 upstream과 version/backend가 다르면 hard failure다. runtime block은 backend가 실제 노출하는 cavity scale, probe radius, discretization, solver tolerance도 기록한다. 다만 논문이 cavity/radii를 공개하지 않았다면 로그가 완전해도 논문과의 exact match를 증명할 수는 없다.
+
+기존 method-schema v3 이하 JSON은 재사용하지 않고 다시 계산한다.
+
+### 현재 계산 정보가 저장되는 위치
+
+| 정보 | 현재 위치 | 판정 |
+|---|---|---|
+| 원 입력 구조·Q/2S·fragment | 사용자 metadata JSON과 XYZ | metadata가 실제 실행 state를 결정하며 benchmark manifest는 driver input이 아님 |
+| 실행 명령 | `pipeline/logs/*/*.log` 첫 줄, `pipeline/pipeline_summary.json` | CLI override를 포함한 실제 subprocess command 확인 |
+| resolved XC/basis/grid/solvent | 각 stage result JSON의 `method*`, `method_signature*`; scientific log의 `REDOX_EFFECTIVE_METHOD` block | energy subtraction 전 cross-stage exact compare |
+| charge/spin/backend/version | result JSON의 `state`, `device`, `software_versions`; 같은 log block | upstream과 불일치하면 재계산 또는 hard failure |
+| geometry provenance | input/optimized geometry SHA-256, stage result의 upstream path | stage 1–4는 아직 fixed tag path; v2 stage-5 state artifact는 identity-addressed path 사용 |
+| SCF/optimization/energy | stage result JSON과 stage scientific log | electronic-only correction flags를 함께 확인 |
+| frequency/qRRHO | v2 state JSON의 `thermal_protocol`, `thermal_signature`, signed frequencies, RRHO/qRRHO와 checksum-linked NPZ | schema-v2 stage 5에서 계산; legacy/schema-v1은 `not_computed` |
+| conformer/reference | conformer는 `false`; v2 reference는 profile path/SHA/signature와 전위식 | conformer 미적용, reference profile 필수 |
+
+현재 method log는 요청된 `xc="wb97x-d3bj"`와 runtime `mf.xc/mf.nlc/mf.disp`를 구분해 기록한다. Stage 5는 GPU4PySCF Hessian class/version과 성분별 provenance를 기록한다. Backend 내부 SMD CDS와 D3/D3BJ 성분만 허용되며 D4, project/full numerical Hessian 및 fallback은 실행 전에 차단한다.
+
+thermodynamic-cycle 구현 뒤에는 gas/solution energy, Hessian, thermochemistry, ensemble 및 calibration을 하나의 mutable JSON에 합치지 않는다. 각 계산은 immutable artifact로 저장하고 `cycle_result.json`이 artifact ID와 coefficient/sign/unit을 참조한다.
+
+## 코드 구조
+
+```text
+gpu4pyscf_redox_project/
+├── scripts/
+│   ├── redox_common.py
+│   ├── redox_thermo.py
+│   ├── run_redox_pipeline.py
+│   ├── stage1_optimize_reference_q.py
+│   ├── stage2_frontier_screen_q.py
+│   ├── stage3_vertical_reduction_qm1.py
+│   ├── stage4_vertical_oxidation_qp1.py
+│   ├── stage5_adiabatic_relaxation.py
+│   ├── make_spin_density_cube.py
+│   └── validations/
+│       ├── validate_redox_outputs.py
+│       ├── validate_benchmark_manifest.py
+│       ├── compare_ec_bending.py
+│       └── ec_plane_angle_comparison.py
+├── validation_data/
+│   ├── benchmark_manifest.json
+│   └── benchmark_cases.csv
+├── tests/unit/
+├── plan.md
+├── protocol.md
+├── decision-log.md
+├── validation.md
+└── test-set.md
+```
+
+`scripts/validations/run_redox_pipeline.py`와 `scripts/validations/stage5_adiabatic_relaxation.py`는 stale copy이므로 실행하지 않는다. root의 `calc_homo_lumo_v3.py`도 open-shell에 RKS를 쓰는 legacy 경로여서 검증 계산에 사용하지 않는다.
+
+현재 구조는 stage 1–5의 선형 electronic workflow에는 적절하다. atomic JSON write, geometry/method hash, resolved solvent signature, software/backend provenance와 resume hard gate를 이미 갖는다. 이 부분은 신규 구현에서 재사용한다.
+
+현재 `results_stage*`는 tag 기반 고정 경로여서 같은 tag 재실행이 이전 결과를 바꿀 수 있고, catalog ID도 conformer/task/upstream artifact를 충분히 표현하지 못한다. gas/frequency를 단순 stage 6–8로 덧붙이지 않고 `artifacts/<task_type>/<task_id>/<attempt_id>/`의 immutable DAG로 먼저 이관한다. 기존 stage 경로는 최신 artifact를 가리키는 compatibility pointer로만 남긴다. 상세 schema와 migration 순서는 [plan.md](plan.md)의 Phase 1을 따른다.
+
+## 입력 metadata 계약
+
+| 의미 | 허용 key/형식 |
+|---|---|
+| XYZ | `xyz_path`, `file`, 또는 `xyz` |
+| reference charge Q | `reference_charge`, `cluster_charge`, 또는 `charge` |
+| reference spin `2S` | `reference_spin`, `spin`, 또는 `neutral_spin` |
+| reduction | `reduction.charge`, `reduction.spin`; 기본 Q−1/parity spin |
+| oxidation | `oxidation.charge`, `oxidation.spin`; 기본 Q+1/parity spin |
+| 식별자 | `tag` |
+| fragments | `fragments[].fragment_id/name/atom_indices`; `atom_ids`, `indices`, `atoms`, `start_atom/end_atom`도 허용 |
+
+자동 spin은 전자수 parity로 0 또는 1만 정한다. ground-state 탐색이 아니므로 검증 metadata에는 각 charge state의 `2S`를 명시한다.
+
+root `03.run_dft_pyscf.sh`는 `STAGES`, `ADIABATIC_MODE`, `ADIABATIC_OPT_LEVEL`, `XC`, `BASIS`, `SOLVENT_MODEL`, `SOLVENT_EPS`, `PCM_METHOD`, `PCM_EPS`, `PCM_LEBEDEV_ORDER` 환경변수를 받는다. 기본은 all stages, wB97X composite, SMD ε=33.6이다. `BASIS=def2-tzvpd`를 줘야 wB97X paper geometry level이 된다.
+
+## Main driver의 모든 argument
+
+| argument | 기본값 | 의미 |
+|---|---:|---|
+| `--input-csv` | 없음 | `metadata_file,cluster_file` CSV; 지정 시 metadata scan 대신 사용 |
+| `--metadata-dir` | `<project-root>/inputs/metadata` | metadata directory |
+| `--metadata-glob` | `**/*.json` | metadata recursive glob |
+| `--project-root` | CSV directory 또는 코드 project | inputs/results/pipeline root |
+| `--stages` | `all` | `all` 또는 `1,2,3` |
+| `--device` | `gpu` | `gpu`/`cpu`; 한 energy-difference chain에서 혼용 금지 |
+| `--python` | 현재 interpreter | stage subprocess interpreter; 시작 시 version provenance를 probe해 resume 판정에 사용 |
+| `--solvent-eps` | 없음 | SMD ε; PCM에서는 `--pcm-eps` 우선 |
+| `--frontier-window` | `3` | HOMO/LUMO 양쪽 저장 orbital 수 |
+| `--xc` | stage 상수 | stage 1/2 및 stage5-low XC override |
+| `--basis` | stage 상수 | stage 1/2 및 stage5-low basis override |
+| `--solvent-model` | `smd` | `smd`/`pcm`; 모든 stage에 전달 |
+| `--pcm-method` | `IEF-PCM` | PCM variant |
+| `--pcm-eps` | `20.0` | PCM dielectric |
+| `--pcm-lebedev-order` | `29` | PCM cavity Lebedev order |
+| `--no-trajectory` | false | stage 1/5 trajectory 저장 중지 |
+| `--vertical-reduction-fraction` | `1.0` | stage 3 LUMO-ranked fraction |
+| `--vertical-reduction-top-n` | 없음 | stage 3 최대 수; fraction보다 우선 |
+| `--lumo-max` | 없음 | reduction LUMO cutoff, eV |
+| `--vertical-oxidation-fraction` | `1.0` | stage 4 HOMO-ranked fraction |
+| `--vertical-oxidation-top-n` | 없음 | stage 4 최대 수; fraction보다 우선 |
+| `--homo-min` | 없음 | oxidation HOMO cutoff, eV |
+| `--adiabatic-mode` | `safe` | `safe`/`reduction`/`oxidation`/`both`/`none` |
+| `--adiabatic-fraction` | `0.05` | mode별 stage 5 fraction |
+| `--adiabatic-top-n` | 없음 | mode별 stage 5 최대 수 |
+| `--adiabatic-ea-min` | 없음 | vertical-source reduction cutoff |
+| `--adiabatic-ip-max` | 없음 | vertical-source oxidation cutoff |
+| `--adiabatic-opt-level` | `low` | `low` 또는 stage-2 `high` geometry |
+| `--adiabatic-source` | `frontier` | `frontier` 또는 `vertical` ranking |
+| `--force` | false | current output도 재계산 |
+| `--allow-extreme-charge` | false | anion 추가 환원/cation 추가 산화 허용 |
+| `--dry-run` | false | command만 생성 |
+| `--stop-on-error` | false | 첫 subprocess error에서 중지 |
+| `--max-jobs-per-stage` | 없음 | skip/filter 후 stage별 상한; ≤0은 무제한 |
+
+## Direct stage와 검증 도구의 모든 argument
+
+| script | positional | 모든 option |
+|---|---|---|
+| `stage1_optimize_reference_q.py` | `metadata_json` | `--output-dir`, `--device`, `--solvent-eps`, `--maxsteps`, `--xc`, `--basis`, `--solvent-model`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order`, `--no-trajectory` |
+| `stage2_frontier_screen_q.py` | `opt_json` | `--output-dir`, `--device`, `--solvent-eps`, `--window`, `--xc`, `--basis`, `--solvent-model`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order` |
+| `stage3_vertical_reduction_qm1.py` | `frontier_json` | `--output-dir`, `--device`, `--charge`, `--spin`, `--solvent-model`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order`, `--allow-extreme-charge` |
+| `stage4_vertical_oxidation_qp1.py` | `frontier_json` | `--output-dir`, `--device`, `--charge`, `--spin`, `--solvent-model`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order`, `--allow-extreme-charge` |
+| `stage5_adiabatic_relaxation.py` | `frontier_json` | `--output-dir`, `--mode`, `--device`, `--opt-level`, `--charge`, `--spin`, `--maxsteps`, `--xc`, `--basis`, `--initial-geometry`, `--solvent-model`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order`, `--no-trajectory`, `--allow-extreme-charge` |
+| `make_spin_density_cube.py` | `stage5_json` | `--device`, `--output-cube`, `--resolution-bohr`, `--margin-bohr`, `--energy-tolerance-hartree` |
+| `validate_redox_outputs.py` | 없음 | `--project-root`, 반복 `--tag`, `--all`, `--require-stages`, `--energy-tolerance-hartree`, `--energy-tolerance-ev`, `--spin-tolerance`, `--gradient-warn`, `--large-relaxation-ev`, `--output-prefix`, `--strict-warnings` |
+| `validate_benchmark_manifest.py` | 없음 | `--manifest`, `--minimum-cases`, `--method-profile`, `--solvent-model` |
+| `compare_ec_bending.py` | `reference_xyz target_xyz` | `--output-prefix` |
+| `ec_plane_angle_comparison.py` | `reference_xyz target_xyz` | `--output-prefix` |
+
+## Root legacy/수집 script argument
+
+아래는 CLI 누락 방지용 목록이다. legacy DFT 결과를 main validation에 사용하지 않는다.
+
+| script | arguments |
+|---|---|
+| `preprocess_fragment_v3.py` | positional `xyz` |
+| `preprocess_cluster_radius_batch.py` | `--source-dir`, `--output-dir`, `--limit` |
+| `run_index_cluster_fragments.py` | `--input-dir`, `--output-dir`, `--pattern`, `--plot-frames`, `--plot-metric`, `--dpi`, `--over-threshold-percent` |
+| `index_cluster_fragments.py` | positional `input_dir`; `--output-dir`, `--pattern`, `--recursive`, `--fragment-order`, `--frames-per-bin`, `--plot-metric`, `--top-n`, `--dpi` |
+| `carbonyl_li_representative_dedup.py` | `--input-csv`, `--output-csv`, `--center-name`, `--carbonyl-bond-cutoff` |
+| `run_parallel_16.py` | `--source-dir`, `--output-dir`, `--limit`, `--workers`, `--device`, `--solvent-eps` |
+| `calc_homo_lumo_v3.py` | positional `xyz`; `--charge`, `--spin`, `--ea-charge`, `--ea-spin`, `--ip-charge`, `--ip-spin`, `--solvent-eps`, `--dft-preset`, `--no-adiabatic`, `--device`, `--output-dir`, `--tag` |
+| `li_ec4_homolumo.py` | optional positional `xyz`; `--frame`, `--cluster-dir`, `--device`, `--threads` |
+| `collect_frontier_and_plot.py` | `--results-root`, `--csv-name`, `--datasets`, `--combined-csv`, `--plot`, `--include-gap`, `--dpi` |
+| `collect_vertical_and_plot.py` | `--results-root`, `--csv-name`, `--datasets`, `--mode`, `--combined-csv`, `--plot`, `--dpi` |
+| `collect_adiabatic_and_plot.py` | `--results-root`, `--csv-name`, `--datasets`, `--mode`, `--combined-csv`, `--plot`, `--dpi` |
+
+## Schema-v2 direct-solvent pipeline
+
+`scripts/run_redox_pipeline_v2.py` is the canonical entry point for the new
+stage numbering. The legacy driver and legacy stage-3/4/5 scripts are retained
+only for reproducibility and are not called by the v2 driver.
+
+| stage | canonical script | output |
+|---|---|---|
+| 1 | `stage1_optimize_reference_q.py` | `results_v2/stage1` |
+| 2 | `stage2_frontier_screen_q.py` | `results_v2/stage2` |
+| 3 | `stage3_fixed_geometry_redox.py --direction reduction|oxidation` | `results_v2/stage3/<direction>` |
+| 4 | `stage4_adiabatic_relaxation.py --direction reduction|oxidation` | `results_v2/stage4/<direction>` |
+| 5 | `stage5_direct_solution_thermochemistry.py` | identity-addressed `results_v2/stage5/states/<tag>/<state>/<artifact-id>` and terminal `results_v2/stage5/<direction>` |
+
+The v2 driver requires `--thermal-model rrho|qrrho|both` and a strict
+`--reference-profile-json`. The profile supplies the sourced absolute
+reference-electrode potential and the explicit project qRRHO convention; no
+numerical calibration or manual rotor inertia is inferred. qRRHO is applied as
+post-processing to PySCF harmonic frequencies, with each state's isotropic
+rotor inertia calculated as `trace(principal moments)/3`.
+
+PySCF itself supplies the analytic Hessian, projected harmonic frequencies and
+raw ideal-gas RRHO terms, but not qRRHO. The project postprocessor implements
+the Grimme entropy interpolation. The PySCF-native validation workflow in
+[Precision Chemistry 2026](https://doi.org/10.1021/prechem.5c00258) uses raw
+PySCF RRHO and therefore validates that branch, not qRRHO. The multi-Li ORCA 6
+paper does not report its qRRHO flags; its qRRHO profile is explicitly labelled
+`paper_inferred_not_explicit` from ORCA defaults rather than `paper_exact`.
+
+Project-level or full numerical Hessians, displaced-geometry fallbacks, and
+CPU/semi-analytical Hessians are forbidden. Stage 5 calls the GPU4PySCF
+`mf.Hessian().kernel` API and accepts gas, IEF-PCM, or SMD under capability
+policy `bench_mf_hessian_internal_component_fd_v2`. The backend may internally
+finite-difference only the named SMD CDS and active D3/D3BJ dispersion
+components. Their component names, backend displacement (SMD CDS `1e-4` bohr;
+D3 `1e-5` bohr), tensor evidence and assembly residual are recorded. D4 is
+outside the audited allowlist and fails closed. Any
+unknown component or fallback is a hard failure; the total Hessian must not be
+described as “fully analytic” when an allowed component was differenced.
+
+The recommended composite production lane remains
+`B3LYP/6-311++G(d,p)` geometry/thermal plus
+`wB97X-D3BJ/def2-TZVPD` final electronic energy. An all-wB97X-D3BJ thermal
+pilot is contract-valid when its D3 component evidence passes, but it is a
+separate, more expensive sensitivity lane rather than silently equivalent to
+the composite protocol.
+
+Here, “bench-compatible” is deliberately limited to the SCF construction,
+explicit grids, density fitting, solvent attachment order, Hessian API,
+`auxbasis_response=2`, and PySCF RRHO conditions copied from `bench_code`.
+Stages 1/4 still use geomeTRIC rather than the bench code's Sella optimizer, so
+optimized structures are not claimed to be optimizer-identical bench replays.
+
+`run_redox_pipeline_v2.py`의 전체 option은 다음과 같다. Stage 5가 포함될 때
+`--thermal-model`, `--reference-profile-json` 및 해당 backend/model의 필수 option을
+명시해야 하며, 현재 동일 thermal Hamiltonian 계약 때문에
+`--adiabatic-opt-level low`만 허용된다.
+
+| 분류 | option |
+|---|---|
+| 입력/경로 | `--input-csv`, `--metadata-dir`, `--metadata-glob`, `--project-root`, `--stages`, `--python` |
+| 전자구조/용매 | `--device`, `--frontier-window`, `--opt-xc`, `--opt-basis`, `--final-xc`, `--final-basis`, `--solvent-model`, `--solvent-eps`, `--pcm-method`, `--pcm-eps`, `--pcm-lebedev-order` |
+| 방향/최적화 | `--direction-mode`, `--stage3-direction-mode`, `--stage4-direction-mode`, `--stage5-direction-mode`, `--adiabatic-opt-level`, `--no-trajectory`, `--allow-extreme-charge`, `--allow-fragmented-target` |
+| thermal/Hessian | `--thermal-model`, `--thermal-phase gas|pcm|smd`, `--reference-profile-json`, `--temperature-k`, `--pressure-pa`, `--max-center-gradient-au`, `--max-hessian-antisymmetry` |
+| qRRHO | profile의 `thermal_qrrho`; CLI 수동 inertia/parameter option 없음 |
+| 실행 제어 | `--force`, `--dry-run`, `--stop-on-error` |
+
+```bash
+python scripts/run_redox_pipeline_v2.py \
+  --input-csv validation_runs/composite_pcm_pilot/input.csv \
+  --project-root validation_runs/composite_pcm_pilot \
+  --stages all --direction-mode safe \
+  --device gpu --solvent-model pcm --thermal-phase pcm \
+  --opt-xc b3lyp --opt-basis '6-311++g(d,p)' \
+  --final-xc wb97x-d3bj --final-basis def2-tzvpd \
+  --pcm-method IEF-PCM --pcm-eps <sourced-epsilon> \
+  --pcm-lebedev-order <validated-order> \
+  --thermal-model both \
+  --reference-profile-json profiles/<sourced-reference>.json
+```
+
+The shipped PCM and SMD `INVALID_TEMPLATE` profiles are intentionally
+non-runnable. Copy the model-matched template and replace the absolute
+potential, electrode label, citation/locator, solvent/electrolyte identity,
+model-specific parameters, Lebedev order and cavity definition with sourced values. Merely
+filling the number while leaving an `INVALID_TEMPLATE` placeholder is rejected.
+The profile temperature/pressure and exact PCM fields must match the resolved
+stage-5 thermal method. Each state JSON also records `solvent_runtime`
+(`method`, `eps`, `lebedev_order`, radii-table/default and available cavity
+scalars); the profile's sourced cavity description must be audited against that
+record because the current CLI does not expose custom radii tables. Stage 5 reports
+both `reaction_delta_g_eV_by_model` and
+`electrode_potential_V_by_model`; for `thermal_model=both` it does not
+silently select a scalar primary model.
+
+`cavity_definition` is mandatory sourced provenance, not a runtime
+machine-equality gate: GPU4PySCF does not expose a canonical string that can be
+compared with the profile text. PCM/SMD numerical fields are machine-gated;
+the cavity/radii claim must be manually audited against `solvent_runtime`.
+
+`--thermal-phase` must equal the upstream `--solvent-model`; mixed gas/solution
+assembly is rejected. PCM and SMD terminal artifacts report profile-calibrated
+electrode potentials only when profile applicability exactly matches that
+solution model. A gas terminal still requires the profile to bind temperature,
+pressure and RRHO/qRRHO provenance, but reports only gas reaction ΔG:
+`electrode_potential_V*` and `reference_electrode_calibration` are `null`.
+This direct-repository gas diagnostic is not a Born–Haber cycle and must not be
+scored as reproduction of a paper gas-frequency-plus-solvation workflow.
+
+```bash
+python scripts/validations/validate_redox_outputs_v2.py \
+  --results-root validation_runs/composite_pcm_pilot/results_v2 \
+  --tag <tag> --direction reduction
+```
+
+각 state JSON은 frequency NPZ의 SHA-256을 저장하고 terminal stage-5 JSON은 두
+state JSON의 SHA-256을 저장한다. checksum 또는 artifact identity가 다르면 resume와
+validator는 해당 결과를 current/valid로 인정하지 않는다. `test_v2.sh`는 같은 v2
+driver를 호출하는 fail-closed wrapper이며 method/solvent/direction/thermal/Hessian
+환경변수를 모두 명시하지 않으면 실행 전에 중단한다.
+
+## 검증 실행
+
+```bash
+python scripts/validations/validate_benchmark_manifest.py
+pytest -m unit
+python scripts/validations/validate_redox_outputs_v2.py \
+  --results-root validation_runs/wb97x_pcm_pilot/results_v2 \
+  --tag <tag> --direction reduction
+```
+
+실제 pilot XYZ/metadata와 계산 결과가 있어야 마지막 명령이 의미가 있다. V2 validator의 PASS는 checksum, analytic-Hessian/backend provenance, thermal/profile 조건, Gibbs 식과 기준전극 부호식의 내부 일관성을 뜻한다. 논문 정확도나 conformer completeness를 대신 증명하지는 않는다. 상세 gate는 [validation.md](validation.md)를 따른다.

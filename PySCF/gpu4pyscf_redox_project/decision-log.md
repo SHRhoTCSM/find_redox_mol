@@ -1,0 +1,221 @@
+# Decision log
+
+## 2026-08-17 — bench-compatible phase/Hessian 정책으로 후속 변경
+
+**결정:** schema-v2 thermal phase를 `gas|pcm|smd`로 확장하고 upstream
+phase와 exact match시킨다. Project-level/full numerical Hessian, 사용자
+displaced geometry와 fallback은 계속 금지한다. 다만 GPU4PySCF
+`mf.Hessian().kernel`이 내부에서 계산하는 SMD CDS와 D3/D3BJ dispersion
+성분 수치미분은 policy
+`bench_mf_hessian_internal_component_fd_v2`에서만 허용하고, component,
+displacement(SMD `1e-4` bohr, D3 `1e-5` bohr), tensor checksum 및 assembly
+residual을 artifact에 기록한다. D4는 감사 allowlist 밖이므로 fail-closed한다.
+이 항목은 바로 아래의 `strict no-FD PCM Hessian` 결정을 전체 supersede하며,
+그 과거 항목은 현재 구현·검증 정책의 근거로 사용하지 않는다.
+
+**이유:** 감사한 `bench_code`와 GPU4PySCF 구현은 전체 Hessian을 프로젝트가
+수치미분하는 것과 backend가 특정 물리 성분만 내부 수치미분하는 것을 구분한다.
+후자를 숨기거나 전체를 “fully analytic”이라 부르는 대신 성분별 provenance로
+고정하는 것이 bench parity와 사용자의 full finite-difference Hessian 금지를
+동시에 만족한다.
+
+**결과:** reference profile은 모든 phase에서 필수다. PCM/SMD에서는 정확한
+model applicability와 기준전극 calibration에 사용한다. Gas에서는 T/P와
+RRHO/qRRHO provenance에만 사용하며 electrode potential/calibration은 `null`이다.
+Gas direct artifact는 Born–Haber 논문 재현 결과가 아니다. Raw PySCF RRHO는
+`pyscf.hessian.thermo.thermo` bench-parity 값이고 qRRHO는 별도 project
+postprocessor 결과로 저장하며 같은 benchmark score로 섞지 않는다.
+`bench-compatible`은 SCF/grid/DF/solvent attachment/Hessian/RRHO 계약만 뜻한다.
+Geometry optimizer는 기존 geomeTRIC을 유지하므로 Sella를 사용하는 첨부 코드와
+optimizer-identical 구조 재현을 주장하지 않는다.
+
+## 2026-08-17 — strict no-FD PCM Hessian과 필수 reference profile 채택 (폐기된 과거 결정)
+
+> 이 항목은 위 최신 결정으로 전체 대체되었다. 아래 rationale은 당시 판단의
+> 기록일 뿐이며 current policy나 backend capability의 근거로 사용하지 않는다.
+
+**결정:** canonical v2 stage 5에서 finite-difference/semi-analytical Hessian
+option과 수동 qRRHO parameter CLI를 제거했다. thermal Hessian은 인식된
+GPU4PySCF >=1.3.1 analytical PCM `WithSolventHess`만 허용하고 SMD/CPU PCM은
+차단한다. PySCF의 D3/D4 dispersion Hessian도 dispersion gradient의 finite
+difference를 사용하므로 active dispersion thermal job은 차단한다. 기준전극 JSON은 필수이며, profile에 출처가 있는 진공 기준 절대전위와
+ORCA-6 qRRHO 설정을 함께 둔다.
+
+**이유(당시 판단):** PySCF의 SMD Hessian은 CDS 수치미분을 포함하며 당시에는
+CPU PCM 경로를 semi-analytical이라고 포괄적으로 판단했다. 후자는 현대 backend
+전체에 일반화할 근거가 아니며, 현재 GPU-only 선택은 감사한 `bench_code` parity
+때문이다. 당시에는 사용자가 FD를 허용하지 않았으므로 이름이 `Hessian()`인
+것만으로 통과시키면 안 된다. 또한 고정 `1e-44 kg m2` inertia는 ORCA parity가
+아니므로 각 state의 `trace(I)/3`을 사용한다. PySCF 공식 dispersion Hessian
+source 역시 D3/D4에 finite-difference gradient를 사용한다.
+
+**결과:** reference 숫자 default는 없다. INVALID_TEMPLATE의 null 값뿐 아니라
+남은 placeholder 문자열도 loader가 거부한다. multi-Li ChemRxiv v2가 qRRHO를
+직접 명시하지 않았으므로 profile/source artifact에
+`paper_inferred_not_explicit`를 기록한다. direct Hessian 결과는 gas-frequency
+Born–Haber Table 5 재현 점수에 사용하지 않는다.
+
+Reference profile은 온도/압력뿐 아니라 solvent/electrolyte identity,
+PCM method/epsilon/Lebedev, cavity description 및 1 M standard state를 필수로
+갖는다. 실행 시 method/epsilon/Lebedev는 machine gate로 대조하고, backend
+cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가능하게 한다.
+
+## 2026-08-17 — schema-v2 direct-solution thermochemistry artifact 계약 채택
+
+**결정:** canonical v2 stage 5에 direct implicit-solution Hessian, raw RRHO와 qRRHO를 연결한다. qRRHO의 `nu_ref`와 numerical mode-exclusion cutoff는 서로 다른 profile/signature field로 둔다. State 산출물은 charge/spin, geometry, method/thermal signature, backend와 software version으로 만든 artifact ID 경로에 저장하고 NPZ→state JSON→terminal JSON checksum chain을 검증한다.
+
+**이유:** fixed tag state path는 reduction/oxidation 또는 `nu_ref` sensitivity 실행이 shared reference를 덮어써서 과거 terminal JSON의 provenance를 바꿀 수 있었다. 또한 cutoff가 signature에 없으면 같은 Hessian에서 다른 저주파 convention을 구별할 수 없다.
+
+**결과(후속 변경됨):** 이 당시에는 reaction ΔG만 보고했으나, 위의 최신 결정으로
+필수 reference profile calibration이 추가되었다. Conformer ensemble은 여전히 없다.
+
+## 2026-08-17 — “논문 재현 = raw RRHO” 단정을 철회하고 ORCA-default qRRHO 추론으로 교정
+
+**결정:** 주 검증 논문 v2의 thermochemistry는 `paper_explicit=harmonic frequencies at gas-optimized geometries`와 `implementation=not reported`로 기록한다. source input/output이 공개되기 전 regression 기본은 ORCA 6.0 defaults에 근거한 `paper_inferred_orca6_default_qrrho`로 두며, `QuasiRRHO=true`, scale `1.0`, `nu_ref=100 cm^-1`, numerical cutoff `1 cm^-1`, `T=298.15 K`, `p=1 atm`을 사용한다. raw RRHO는 같은 Hessian의 audit 결과로 함께 저장한다.
+
+**이유:** “harmonic frequency calculation”은 Hessian 생성법이지 저주파 entropy 처리법을 확정하지 않는다. 논문은 qRRHO/scale/cutoff를 보고하지 않았지만 ORCA 6.0은 qRRHO가 기본이다. 따라서 raw RRHO를 paper-exact로 부르는 것도, ORCA 기본값을 논문 명시값으로 부르는 것도 근거가 부족하다. [논문 v2](https://doi.org/10.26434/chemrxiv-2025-ndqzk-v2), [ORCA 6.0 manual](https://www.faccts.de/docs/orca/6.0/manual/contents/detailed/frequencies.html), [Grimme 2012](https://doi.org/10.1002/chem.201200497).
+
+**결과:** `50/100/150 cm^-1 cutoff sensitivity`라는 문구를 `nu_ref sensitivity`로 교정한다. mode-exclusion cutoff는 별도 필드이며 기본 `1 cm^-1`다. 향후 원 input/output에서 override가 확인되면 paper regression lane만 갱신하고 production qRRHO 설정은 별도 검증한다.
+
+## 2026-08-16 — 298 K redox potential의 주 경로를 thermodynamic cycle로 결정
+
+**결정:** 실제 redox potential 산출에는 gas state/conformer optimization·frequency, 같은 gas geometry의 gas/SMD 또는 gas/PCM single point, RRHO/qRRHO, standard-state bookkeeping, conformer ensemble 및 reference-electrode calibration을 모두 수행한다. canonical protocol 이름은 `thermodynamic_cycle`, 설명명은 Born–Haber-style cycle로 한다.
+
+**이유:** 목표가 전위이면 thermal correction과 기준전극을 생략할 수 없다. gas cycle은 이를 없애는 대신 solution Hessian을 gas Hessian+solvation SP로 분해하여 비용과 cavity-response 수치 불안정을 줄일 수 있고, 현재 주 문헌의 방법 정의와도 더 가깝다.
+
+**결과:** legacy/schema-v1 stage 1–5는 `electronic_diagnostic`으로 유지한다. schema-v2 stage 5는 direct-solution reaction ΔG sensitivity lane이지만 기준전극 보정 전에는 298 K electrode potential이 아니다. gas ionic cluster가 해리되는 case는 direct-solution sensitivity lane으로 별도 보고한다.
+
+## 2026-08-16 — solution vertical과 equilibrium fixed-geometry ΔSCF를 분리
+
+**결정:** 현재 stage 3/4를 `equilibrium-solvent fixed-geometry ΔSCF`로 명명한다. physical solution vertical IP/EA는 initial-state의 slow solvent polarization을 고정하는 별도 `nonequilibrium_pcm` task가 구현된 뒤에만 그 이름을 사용한다.
+
+**이유:** 핵좌표만 고정하고 두 charge의 continuum를 각각 완전 평형화하는 것은 sudden electron transfer의 solvent response와 다르다. gas vertical, frozen/non-equilibrium PCM vertical, equilibrium-solvent fixed-geometry 값을 한 점수로 합치지 않는다.
+
+## 2026-08-16 — gas/frequency 전에 immutable artifact DAG로 이관
+
+**결정:** gas/frequency/Born–Haber 계산을 기존 tag 기반 경로의 stage 6–8로 바로 추가하지 않는다. 먼저 state/conformer/task/upstream artifact를 identity에 포함하는 immutable artifact 저장소와 schema를 만든다.
+
+**이유:** 현재 fixed tag path는 재실행 시 덮어쓰이고 catalog ID가 conformer, task parameter와 upstream artifact를 충분히 표현하지 못한다. gas/solution pair, Hessian, qRRHO, ensemble, calibration이 섞이면 stale restart를 탐지하기 더 어려워진다.
+
+## 2026-08-16 — 첨부 `bench_code/redox` 구현은 식만 참고하고 직접 병합하지 않음
+
+**결정:** 첨부 코드의 `E_high,gas + δGthermal,gas + ΔGsolv` 조립식은 참고하되 현재 구현을 그대로 production에 사용하지 않는다.
+
+**이유:** opt/SP phase를 강제하지 않아 double solvation이 가능하고, M06-2X/6-31G*/SMD가 하드코딩되어 목표 method와 다르며, nonconvergence/imaginary mode/conformer ensemble/standard state/reference/restart provenance에 hard gate가 없다. MLIP SP의 반환형·단위 경로도 일관되지 않는다. 수정 항목은 [plan.md](plan.md)에 고정했다.
+
+## 2026-08-16 — 문헌 target count와 executable benchmark count를 분리
+
+**결정:** multi-Li 11건은 `literature potential targets`, B3LYP 14건은 `partial orbital/motif regression`, ECLiPF6 paired data는 source checksum·spin audit 후 `executable gas fixed-R ΔSCF benchmark`로 분류한다.
+
+**이유:** 현재 CSV 41행은 exact source Cartesian을 포함하지 않는다. 문헌값 개수만으로 “10개 실행 가능한 benchmark”라고 주장하지 않는다. 공개 exact 좌표와 같은-method paired gas energy가 있는 ECLiPF6를 우선 활성화한다.
+
+## 2026-08-16 — LiEC3PF6 실행 전하를 0 → −1로 복원
+
+**결정:** `smd_liec3pf6_e1`의 실행 상태를 `Q=0, 2S=0 → Q=−1, 2S=1`로 고정한다. manifest, test-set, CSV와 unit regression을 같은 값으로 맞춘다.
+
+**이유:** 기존 전처리 코드는 fragment 형식전하 `Li+=+1`, `PF6−=−1`을 합산하고 reduction을 `Q−1`로 만든다. main pipeline도 metadata의 Q를 읽고 기본 reduction을 Q−1로 만들므로 production 계산 코드는 원래부터 0 → −1이었다. 이전의 +1 → 0 변경은 실행 코드가 아니라 문헌 manifest/문서에만 있었고, 중성 Li(EC)3PF6의 전자수·spin parity에도 맞지 않았다.
+
+**문헌 불확실성:** ChemRxiv Table 5의 generic caption은 unreduced charge를 Li 수만큼의 n+라고 쓰지만 PF6−가 포함된 이 조성과 모순되고 source input도 공개되지 않았다. 따라서 문헌값 0.33 V는 보존하되 absolute error/MAE에서는 제외하고, 원 입력이 공개될 때 다시 판정한다.
+
+## 2026-08-16 — gas-phase를 direct-solvent lane과 분리
+
+**결정:** 현재 SMD/PCM electronic ΔSCF 검증에는 gas 계산을 섞지 않는다. gas는 별도 `(a) ECLiPF6 같은 gas paired fixed-geometry benchmark`와 `(b) redox-potential thermodynamic cycle` 두 경우에 실행한다. 후자는 명시적 gas Hamiltonian, gas geometry/frequency, solution single-point solvation, thermal 및 기준전극 보정을 함께 구현한다.
+
+**이유:** 현재 CLI는 `smd|pcm`만 지원하며 `ε=1` continuum는 gas와 같지 않다. gas fixed-R 데이터는 gas code path 검증에 직접 필요하지만, gas option 하나만 추가해도 frequency와 reference-electrode 단계가 없으면 Table 5 전위를 재현할 수 없다. 따라서 gas benchmark, direct-solvent electronic 진단과 절대전위 검증을 분리한다.
+
+## 2026-08-15 — 검증 범위를 cluster/pair로 축소
+
+**결정:** 단분자를 필수 benchmark에서 제외하고, 모든 manifest case를 `pair` 또는 `cluster`로 제한했다.
+
+**이유:** 목표 코드는 Li–electrolyte cluster의 charge-state, solvent, 구조 완화, fragment integrity를 다룬다. GW100/G21 같은 단분자셋은 부호와 기본 ΔSCF 구현 점검에는 유용하지만 cluster의 배위수, 다중 Li+, ligand dissociation, conformer 문제를 검증하지 못한다. 주 SMD set이 이미 11건(`10 cluster + 1 pair`)이므로 최소 개수를 채우기 위해 단분자를 넣을 필요도 없다.
+
+**예외:** H₂O/EC 같은 단분자는 설치·SCF·basis smoke test로는 유지할 수 있으나 release acceptance score에는 포함하지 않는다.
+
+## 2026-08-15 — 허용 method를 두 계열로 제한
+
+**결정:** active manifest에는 `wB97X-D3BJ/{def2-SVPD,def2-TZVPD}`와 `B3LYP/6-311++G(d,p)`만 남겼다.
+
+**제외:** GW100/CCSD(T), G21IP/EA, ROP313, LIBE(ωB97X-V/def2-TZVPPD), M06-2X pair, B3PW91 redox, B3LYP/cc-pVDZ pair, 기타 functional/basis set은 현재 목적과 다른 method라서 제거했다. LIBE 구조 추출 script와 전용 unit test도 active project에서 삭제했다.
+
+**이유:** 다른 method의 숫자를 현재 PySCF 결과에 맞추는 것은 코드 재현성 검증과 model accuracy 검증을 혼동한다. 향후 별도 benchmark project가 필요할 때만 복원한다.
+
+## 2026-08-15 — wB97X-D3BJ/SMD 11건을 주 domain set으로 채택
+
+**결정:** ChemRxiv preprint [Evidence for significant multi-Li+ clustering](https://doi.org/10.26434/chemrxiv-2025-ndqzk-v2)의 Table 5 11건을 주 test set으로 채택했다.
+
+**이유:** 논문이 ωB97X-D3BJ/def2-TZVPD/SMD, ε=33.6, EC SMD descriptors를 명시하고 LiEC1부터 Li3EC10까지 실제 cluster-size 효과를 포함한다. 사용자의 wB97X method 범위 안에서 10개 이상의 cluster/pair case를 제공하는 가장 직접적인 문헌이다.
+
+**제한:** preprint v2는 exact Cartesian coordinates가 출판 시 공개될 것이라고 적고 있어 현재 좌표가 없다. 또한 Table 5 전위는 harmonic thermal term과 FeCp+/0/Li 보정을 포함한다. 따라서 지금은 `planned full-potential benchmark`이며 현 stage-5 electronic EA와 절대 비교하지 않는다.
+
+## 2026-08-15 — wB97X C-PCM을 독립 최소셋으로 인정하지 않음
+
+**결정:** 같은 preprint Table 4의 C-PCM 6건은 sensitivity/cross-method subset으로 유지하되 “최소 10건 통과”로 표시하지 않는다.
+
+**이유:** C-PCM, ε=33.6과 wB97X-D3BJ/def2-TZVPD가 맞지만 공개 case가 6건뿐이다. 수를 채우기 위해 다른 method, gas-phase data, 임의 구조를 섞는 것보다 부족함을 명시하는 편이 재현 가능하다.
+
+## 2026-08-15 — B3LYP/PCM 14건을 부분 일치 set으로 채택
+
+**결정:** [Xiang et al., ACS AMI 2015](https://doi.org/10.1021/acsami.5b05552)의 Li(EC/PC) cluster 14건을 B3LYP lane으로 채택했다.
+
+**이유:** geometry/frequency가 B3LYP/6-311++G(d,p), PCM EC ε=89.78로 계산되었고 SI Figures S3–S4에 pair와 mixed cluster motif가 있다. 현재 stage 1/2의 geometry와 LUMO code path를 직접 점검할 수 있다.
+
+**제한:** 논문은 PCM variant/cavity를 명시하지 않고 Cartesian 좌표 대신 그림을 제공한다. Table 1 값도 KS LUMO이지 EA/전위가 아니다. 따라서 `partial cross-code regression`이며 exact absolute-energy benchmark가 아니다.
+
+## 2026-08-15 — B3LYP/SMD lane은 비워 둠
+
+**결정:** B3LYP/6-311++G(d,p)/SMD cluster set을 억지로 만들지 않는다.
+
+**이유:** 조건이 맞고 값/구조가 공개된 10건 이상의 cluster literature set을 확인하지 못했다. 사용자는 B3LYP/SMD production 계산은 할 수 있지만 이를 현재 paper validation으로 통과시킬 수 없다.
+
+## 2026-08-15 — solvent model을 user-selectable하되 lane을 고정
+
+**결정:** `--solvent-model smd|pcm` 선택은 유지한다. manifest validator가 method profile과 solvent model 조합별 case 수와 match level을 보여준다.
+
+**이유:** SMD와 PCM은 단순히 ε만 다른 같은 model이 아니다. SMD descriptor/CDS와 PCM equation/cavity 차이가 있어 서로의 문헌값을 교차 비교할 수 없다.
+
+## 2026-08-15 — method provenance를 계산 로그에 추가
+
+**결정:** 모든 `make_mf()` 호출 직후 scientific log에 `REDOX_EFFECTIVE_METHOD` JSON block을 쓴다. driver log 첫 줄에는 실제 subprocess command를 기록한다.
+
+**block 포함 항목:**
+
+- resolved XC/basis/grid/SCF threshold
+- `smd_descriptors` 전체 또는 PCM method/ε/Lebedev
+- runtime solvent class와 backend가 노출한 cavity/solver scalar
+- charge, `2S`, RKS/UKS class, CPU/GPU
+- PySCF/GPU4PySCF/NumPy version
+- cross-stage `method_signature`
+
+**이유:** 이전에는 결과 JSON을 열지 않으면 custom SMD 설정을 로그에서 확인하기 어려웠고, stage 2 PCM energy와 downstream SMD energy가 섞일 위험이 있었다.
+
+root `03.run_dft_pyscf.sh`도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 새 condition은 기본 `STAGES=all`로 stage 1부터 만들며 `XC`, `BASIS`, `SOLVENT_MODEL`, `SOLVENT_EPS`, `PCM_METHOD`, `PCM_EPS`, `PCM_LEBEDEV_ORDER`를 명시할 수 있다.
+
+## 2026-08-15 — cross-stage solvent mismatch를 hard failure로 변경
+
+**결정:** stage 3/4/5와 spin-density cube는 upstream stored method/signature와 runtime request가 정확히 일치해야 실행한다. resume signature에는 solvent details를 포함한다. software version과 execution backend(CPU/GPU)는 signature에서 분리해 각 result JSON/계산 로그에 남기고, 에너지 재사용 전에 exact compare한다. driver는 실제 `--python`을 probe해 normal resume의 current 판정에도 version/backend를 포함한다. 불일치 또는 구 결과의 provenance 누락은 재계산 대상이거나 downstream-only 실행의 hard failure다.
+
+**이유:** 다른 Hamiltonian의 energy subtraction은 의미가 없다. method schema가 4로 올라갔으므로 구 signature의 결과는 새 run과 혼용하지 않는다.
+
+## 2026-08-15 — thermal/potential 보정은 “문서화”와 “구현”을 분리 (schema-v1 역사 기록)
+
+**당시 결정:** frequency, RRHO/qRRHO, conformer ensemble, 기준전극 보정은 필수 future stage로 명시하지만 schema-v1 계산 결과에 적용되었다고 표시하지 않는다.
+
+**당시 존재한 것:** `redox_thermo.py`의 1 atm→1 M 수식, 이미 주어진 conformer free energy의 log-sum-exp, imaginary-frequency triage unit helper.
+
+**후속 상태:** schema-v2에는 PCM Hessian/frequency, RRHO/qRRHO evaluator와 필수 absolute-reference profile calibration이 구현되었다. Conformer generator/deduplicator와 state ensemble은 여전히 없고, FeCp 계산 cycle도 구현되지 않았다.
+
+**이유:** helper 함수가 존재하는 것과 실제 pipeline 산출물에 correction이 반영되는 것은 다르다. 이 문단의 electronic-only 판정은 schema-v1 JSON에만 적용된다.
+
+## 2026-08-17 — schema-v2 stage isolation and direct-solution thermal lane
+
+**Decision:** stage 3 accepts an explicit reduction/oxidation direction, the
+former adiabatic stage becomes stage 4, and state-specific direct-solution
+thermochemistry becomes stage 5. All new artifacts live below `results_v2`;
+legacy scripts and outputs are not reinterpreted as v2 resume candidates.
+
+**Reason:** old stage numbers encoded direction rather than calculation type,
+and reusing the old stage-4 path for adiabatic artifacts could silently resume
+an oxidation fixed-geometry JSON. The versioned root removes that ambiguity.
+Requiring `--thermal-model` and a checksum-linked `--reference-profile-json`
+prevents silent thermal/calibration choices. Numerical Hessian selection is not
+an option in the canonical v2 lane.

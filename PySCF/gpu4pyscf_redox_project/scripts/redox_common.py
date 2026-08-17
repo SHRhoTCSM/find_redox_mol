@@ -7,6 +7,7 @@ State naming uses reference charge state Q, reduction Q-1, and oxidation Q+1.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import os
 import tempfile
@@ -19,6 +20,7 @@ import numpy as np
 from pyscf import dft, gto
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V2 = 2
 HARTREE2EV = 27.211386245988
 
 # EC SMD descriptors: [n, n25, alpha, beta, gamma, epsilon, phi, psi]
@@ -30,6 +32,35 @@ PCM_DEFAULT_METHOD = "IEF-PCM"
 PCM_DEFAULT_EPS = 20.0
 PCM_DEFAULT_LEBEDEV_ORDER = 29
 
+# Thermal/derivative execution defaults copied from the locally supplied
+# ``bench_code/redox/utils/pyscf_utils.py``.  The source digest makes this
+# otherwise external policy auditable in every resolved method signature.
+BENCH_THERMAL_SOURCE = {
+    "path_label": "bench_code/redox/utils/pyscf_utils.py",
+    "sha256": "6dbce3113ae15843b2dcadf9ab74eaad382576b5c3b12aaddbfb4b648ee497f8",
+}
+BENCH_DFT_ATOM_GRID = (99, 590)
+BENCH_NLC_ATOM_GRID = (50, 194)
+BENCH_SCF_CONV_TOL = 1.0e-8
+BENCH_DIRECT_SCF_TOL = 1.0e-8
+BENCH_SCF_MAX_CYCLE = 50
+BENCH_DF_AUXBASIS = "def2-universal-jkfit"
+
+
+def electronic_only_correction_status(quantity: str) -> Dict[str, Any]:
+    """Machine-readable warning that a reported redox value is not a Gibbs potential."""
+    return {
+        "reported_quantity": str(quantity),
+        "electronic_energy_only": True,
+        "frequency_hessian_computed": False,
+        "rrho_applied": False,
+        "qrrho_applied": False,
+        "conformer_search_performed": False,
+        "conformer_ensemble_applied": False,
+        "standard_state_correction_applied": False,
+        "reference_electrode_correction_applied": False,
+    }
+
 # "level" tags what tier of the pipeline a settings dict belongs to. Stages 3/4/5
 # use this (not the literal xc/basis strings) to check that the "final energy"
 # settings handed to them by stage 2 are actually the large-basis final level,
@@ -39,8 +70,14 @@ OPT_SETTINGS: Dict[str, Any] = {
     "xc": "wb97x-d3bj",
     "basis": "def2-svpd",
     "grid_level": 3,
-    "conv_tol": 1e-5,
-    "max_cycle": 100,
+    "atom_grid": list(BENCH_DFT_ATOM_GRID),
+    "nlc_atom_grid": list(BENCH_NLC_ATOM_GRID),
+    "conv_tol": BENCH_SCF_CONV_TOL,
+    "direct_scf_tol": BENCH_DIRECT_SCF_TOL,
+    "max_cycle": BENCH_SCF_MAX_CYCLE,
+    "density_fitting": True,
+    "auxbasis": BENCH_DF_AUXBASIS,
+    "bench_thermal_source": dict(BENCH_THERMAL_SOURCE),
     "max_geometry_steps": 200,
     "solvent": "IEF-PCM",
     "solvent_eps": 18.5,
@@ -60,13 +97,20 @@ def atomic_write_json(path: os.PathLike[str] | str, data: Mapping[str, Any]) -> 
     """Write JSON atomically so an interrupted job does not leave a valid-looking file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=target.parent, delete=False, suffix=".tmp"
-    ) as handle:
-        json.dump(data, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-        temp_name = handle.name
-    os.replace(temp_name, target)
+    temp_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=target.parent, delete=False, suffix=".tmp"
+        ) as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False, allow_nan=False)
+            handle.write("\n")
+            temp_name = handle.name
+        os.replace(temp_name, target)
+    finally:
+        if temp_name is not None:
+            temporary = Path(temp_name)
+            if temporary.exists():
+                temporary.unlink()
 
 
 def read_xyz(path: os.PathLike[str] | str) -> Tuple[List[str], np.ndarray]:
@@ -208,6 +252,337 @@ def geometry_sha256(elems: Sequence[str], xyz: np.ndarray) -> str:
 def settings_signature(settings: Mapping[str, Any]) -> str:
     encoded = json.dumps(dict(settings), sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def resolved_method_settings(
+    settings: Mapping[str, Any],
+    *,
+    solvent_model: str = "smd",
+    solvent_eps: Optional[float] = None,
+    pcm_method: Optional[str] = None,
+    pcm_eps: Optional[float] = None,
+    pcm_lebedev_order: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Return the complete, JSON-serializable method actually used by ``make_mf``.
+
+    A redox energy is meaningful only when both charge states use the same
+    Hamiltonian.  Earlier stage files recorded only part of the solvent setup,
+    which allowed a PCM reference energy to be subtracted from an SMD target
+    energy.  This resolver is therefore the single source of truth for both
+    provenance hashes and resume checks.  In particular, the custom SMD
+    descriptor vector is part of the signature so changing it invalidates old
+    cached results.
+    """
+    model = str(solvent_model).lower()
+    if model not in {"gas", "smd", "pcm"}:
+        raise ValueError(
+            f"solvent_model must be 'gas', 'smd', or 'pcm', got {solvent_model}"
+        )
+
+    method = dict(settings)
+    for key in (
+        "smd_solvent_name",
+        "smd_placeholder_name",
+        "smd_descriptors",
+        "smd_lebedev_order",
+        "pcm_method",
+        "pcm_eps",
+        "pcm_lebedev_order",
+        "phase",
+        "software_versions",
+    ):
+        method.pop(key, None)
+
+    method["method_schema_version"] = 5
+    method["solvent_model"] = model
+    method["phase"] = "gas" if model == "gas" else "implicit_solution"
+    method.setdefault("atom_grid", list(BENCH_DFT_ATOM_GRID))
+    method.setdefault("nlc_atom_grid", list(BENCH_NLC_ATOM_GRID))
+    method.setdefault("conv_tol", BENCH_SCF_CONV_TOL)
+    method.setdefault("direct_scf_tol", BENCH_DIRECT_SCF_TOL)
+    method.setdefault("max_cycle", BENCH_SCF_MAX_CYCLE)
+    method.setdefault("density_fitting", True)
+    method.setdefault("auxbasis", BENCH_DF_AUXBASIS)
+    method.setdefault("bench_thermal_source", dict(BENCH_THERMAL_SOURCE))
+    if model == "gas":
+        method.pop("solvent", None)
+        method.pop("solvent_eps", None)
+        method["solvent"] = None
+    elif model == "smd":
+        eps = float(
+            solvent_eps
+            if solvent_eps is not None
+            else settings.get("solvent_eps", EC_SMD_DESCRIPTORS[5])
+        )
+        descriptors = list(EC_SMD_DESCRIPTORS)
+        descriptors[5] = eps
+        method.update(
+            {
+                "solvent": "SMD(custom EC-like descriptors)",
+                "solvent_eps": eps,
+                "smd_solvent_name": "ethylene carbonate",
+                "smd_placeholder_name": EC_SMD_PLACEHOLDER_NAME,
+                "smd_descriptors": descriptors,
+                "smd_lebedev_order": int(
+                    settings.get("smd_lebedev_order", PCM_DEFAULT_LEBEDEV_ORDER)
+                ),
+            }
+        )
+    else:  # PCM
+        eps = float(
+            pcm_eps
+            if pcm_eps is not None
+            else (
+                solvent_eps
+                if solvent_eps is not None
+                else settings.get("pcm_eps", PCM_DEFAULT_EPS)
+            )
+        )
+        method_name = str(pcm_method or settings.get("pcm_method") or PCM_DEFAULT_METHOD)
+        lebedev_order = int(
+            pcm_lebedev_order
+            if pcm_lebedev_order is not None
+            else settings.get("pcm_lebedev_order", PCM_DEFAULT_LEBEDEV_ORDER)
+        )
+        method.update(
+            {
+                "solvent": f"PCM({method_name})",
+                "solvent_eps": eps,
+                "pcm_method": method_name,
+                "pcm_eps": eps,
+                "pcm_lebedev_order": lebedev_order,
+            }
+        )
+    return method
+
+
+def write_effective_method_log(
+    mol: gto.Mole,
+    method: Mapping[str, Any],
+    *,
+    device: str,
+    scf_class: str,
+    solvent_runtime: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Write a machine-readable record of the Hamiltonian to the PySCF log.
+
+    PySCF's normal banner does not reliably expose custom SMD descriptors or
+    every PCM discretization option.  The delimited JSON block makes the log,
+    result JSON, and pipeline summary independently comparable by the same
+    ``method_signature``.
+    """
+    payload: Dict[str, Any] = {
+        "event": "REDOX_EFFECTIVE_METHOD",
+        "method_signature": settings_signature(method),
+        "method": dict(method),
+        "device": str(device),
+        "charge": int(mol.charge),
+        "spin_2S": int(mol.spin),
+        "scf_class": str(scf_class),
+        # Runtime provenance is deliberately not part of method_signature.
+        # The pipeline driver and a --python subprocess may be different
+        # interpreters; hashing versions here would make an otherwise valid
+        # child result permanently fail the parent's resume check.  Versions
+        # remain explicit in every calculation log for audit/comparison.
+        "software_versions": software_versions(),
+    }
+    if solvent_runtime is not None:
+        payload["solvent_runtime"] = dict(solvent_runtime)
+    stream = getattr(mol, "stdout", None)
+    if stream is not None and hasattr(stream, "write"):
+        stream.write("\n=== REDOX_EFFECTIVE_METHOD_BEGIN ===\n")
+        stream.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True))
+        stream.write("\n=== REDOX_EFFECTIVE_METHOD_END ===\n")
+        if hasattr(stream, "flush"):
+            stream.flush()
+    return payload
+
+
+def _distribution_version(import_name: str) -> Dict[str, Optional[str]]:
+    """Return the distribution name and version that provide an import package.
+
+    GPU4PySCF binary wheels are commonly installed as ``gpu4pyscf-cuda11x``,
+    ``gpu4pyscf-cuda12x``, or ``gpu4pyscf-cuda13x`` rather than as a
+    distribution literally named ``gpu4pyscf``.  Querying only
+    ``metadata.version('gpu4pyscf')`` therefore loses provenance on normal
+    installations.  The package-to-distribution map plus explicit wheel-name
+    fallbacks covers both source and binary installs.
+    """
+    candidates = sorted(importlib.metadata.packages_distributions().get(import_name, []))
+    if import_name == "gpu4pyscf":
+        candidates.extend(
+            [
+                "gpu4pyscf",
+                "gpu4pyscf-cuda13x",
+                "gpu4pyscf-cuda12x",
+                "gpu4pyscf-cuda11x",
+            ]
+        )
+    else:
+        candidates.append(import_name)
+
+    seen: set[str] = set()
+    for distribution in candidates:
+        normalized = str(distribution)
+        if normalized.lower() in seen:
+            continue
+        seen.add(normalized.lower())
+        try:
+            return {
+                "distribution": normalized,
+                "version": importlib.metadata.version(normalized),
+            }
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return {"distribution": None, "version": None}
+
+
+def software_versions() -> Dict[str, Dict[str, Optional[str]]]:
+    """Collect runtime distributions/versions for logs and result provenance."""
+    return {
+        package: _distribution_version(package)
+        for package in (
+            "pyscf",
+            "gpu4pyscf",
+            "numpy",
+            "cupy",
+            "geometric",
+            "pyscf_dispersion",
+            "dftd3",
+            "dftd4",
+        )
+    }
+
+
+def require_software_versions_match(
+    stored_versions: Any, *, source: str
+) -> Dict[str, Dict[str, Optional[str]]]:
+    """Require a reused upstream energy to come from this exact runtime.
+
+    Versions are intentionally separate from the Hamiltonian signature because
+    a pipeline driver may launch stages through a different ``--python``.  They
+    are nevertheless a hard energy-reuse contract: after an environment
+    upgrade, a newly computed target state must never be subtracted from an old
+    reference-state energy.
+    """
+    current = software_versions()
+    if not isinstance(stored_versions, Mapping):
+        raise RuntimeError(
+            f"{source} has no software_versions provenance; rerun the upstream stage."
+        )
+    if dict(stored_versions) != current:
+        raise RuntimeError(
+            f"Software versions differ from {source}; rerun upstream and downstream "
+            f"stages in one environment. stored={dict(stored_versions)!r}, current={current!r}"
+        )
+    return current
+
+
+def require_execution_backend_match(
+    stored_device: Any, current_device: str, *, source: str
+) -> str:
+    """Require reused energies to use the same CPU/GPU implementation path."""
+    stored = str(stored_device).lower()
+    current = str(current_device).lower()
+    if stored not in {"cpu", "gpu"}:
+        raise RuntimeError(
+            f"{source} has no valid device provenance; rerun the upstream stage."
+        )
+    if current not in {"cpu", "gpu"}:
+        raise ValueError(f"current_device must be cpu or gpu, got {current_device!r}")
+    if stored != current:
+        raise RuntimeError(
+            f"Execution backend differs from {source}: stored={stored}, current={current}. "
+            "Rerun all energy-difference stages on one backend."
+        )
+    return current
+
+
+def solvent_runtime_snapshot(mf: Any) -> Dict[str, Any]:
+    """Capture the solvent object's effective scalar settings after attachment.
+
+    The resolved method dictionary is the cross-stage contract.  This runtime
+    snapshot is an additional audit record for backend defaults (cavity scale,
+    probe radius, discretization, and solver tolerances) that are not all
+    printed by the normal PySCF banner.  Large internal arrays such as cavity
+    grids and radii tables are intentionally represented by type rather than
+    copied into every log.
+    """
+    solvent = getattr(mf, "with_solvent", None)
+    if solvent is None:
+        return {"attached": False}
+
+    snapshot: Dict[str, Any] = {
+        "attached": True,
+        "class": f"{type(solvent).__module__}.{type(solvent).__name__}",
+    }
+    scalar_fields = (
+        "method",
+        "eps",
+        "lebedev_order",
+        "vdw_scale",
+        "r_probe",
+        "sasa_ng",
+        "surface_discretization_method",
+        "equilibrium_solvation",
+        "frozen",
+        "max_cycle",
+        "conv_tol",
+        "solvent",
+    )
+    for name in scalar_fields:
+        if not hasattr(solvent, name):
+            continue
+        value = getattr(solvent, name)
+        if isinstance(value, (str, bool, int, float)) or value is None:
+            snapshot[name] = value
+        elif isinstance(value, np.generic):
+            snapshot[name] = value.item()
+        else:
+            snapshot[name] = {"type": type(value).__name__}
+
+    descriptors = getattr(solvent, "solvent_descriptors", None)
+    if descriptors is not None:
+        try:
+            snapshot["solvent_descriptors"] = [float(value) for value in descriptors]
+        except (TypeError, ValueError):
+            snapshot["solvent_descriptors"] = {"type": type(descriptors).__name__}
+    radii_table = getattr(solvent, "radii_table", None)
+    snapshot["radii_table"] = (
+        "backend_default" if radii_table is None else {"type": type(radii_table).__name__}
+    )
+    return snapshot
+
+
+def require_runtime_method_match(
+    stored_method: Mapping[str, Any],
+    stored_signature: str,
+    *,
+    solvent_model: str,
+    solvent_eps: Optional[float] = None,
+    pcm_method: Optional[str] = None,
+    pcm_eps: Optional[float] = None,
+    pcm_lebedev_order: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Resolve downstream CLI solvent options and require an exact upstream match."""
+    if settings_signature(stored_method) != str(stored_signature):
+        raise RuntimeError("Stored upstream method signature is internally inconsistent.")
+    runtime_method = resolved_method_settings(
+        stored_method,
+        solvent_model=solvent_model,
+        solvent_eps=solvent_eps,
+        pcm_method=pcm_method,
+        pcm_eps=pcm_eps,
+        pcm_lebedev_order=pcm_lebedev_order,
+    )
+    runtime_signature = settings_signature(runtime_method)
+    if runtime_signature != str(stored_signature):
+        raise RuntimeError(
+            "Downstream solvent/method options do not match the stored stage-2 "
+            "reference energy. Re-run stage 2 with the requested method or pass "
+            "exactly the same --solvent-model/PCM options."
+        )
+    return runtime_method
 
 
 def resolve_path(path_value: str, metadata_path: os.PathLike[str] | str) -> str:
@@ -550,26 +925,36 @@ def make_mf(
 ):
     """Build an RKS/UKS object with the configured solvent model.
 
-    ``solvent_model`` selects between the custom EC SMD definition (default,
-    used in every stage historically) and IEF-PCM (``"pcm"``). PCM 옵션은
+    ``solvent_model`` selects gas (no continuum attachment), the custom EC SMD
+    definition, or IEF-PCM (``"pcm"``). PCM 옵션은
     ``pcm_method`` / ``pcm_eps`` / ``pcm_lebedev_order`` 로 조정할 수 있으며,
     지정하지 않으면 ``PCM_DEFAULT_*`` 상수를 사용한다.
     """
     if device not in {"gpu", "cpu"}:
         raise ValueError(f"device must be 'gpu' or 'cpu', got {device}")
-    if solvent_model not in {"smd", "pcm"}:
-        raise ValueError(f"solvent_model must be 'smd' or 'pcm', got {solvent_model}")
+    if solvent_model not in {"gas", "smd", "pcm"}:
+        raise ValueError(
+            f"solvent_model must be 'gas', 'smd', or 'pcm', got {solvent_model}"
+        )
 
+    # Match the supplied bench_code construction order: create the PySCF KS
+    # object, set explicit grids, enable density fitting, move it to GPU, then
+    # attach the requested continuum model.  Falling back silently to CPU would
+    # invalidate backend provenance, so GPU import/conversion errors propagate.
+    mf = dft.RKS(mol, xc=str(settings["xc"])) if mol.spin == 0 else dft.UKS(
+        mol, xc=str(settings["xc"])
+    )
+    atom_grid = settings.get("atom_grid", BENCH_DFT_ATOM_GRID)
+    nlc_atom_grid = settings.get("nlc_atom_grid", BENCH_NLC_ATOM_GRID)
+    mf.grids.atom_grid = tuple(int(value) for value in atom_grid)
+    if hasattr(mf, "nlcgrids"):
+        mf.nlcgrids.atom_grid = tuple(int(value) for value in nlc_atom_grid)
+    if bool(settings.get("density_fitting", True)):
+        mf = mf.density_fit(
+            auxbasis=str(settings.get("auxbasis", BENCH_DF_AUXBASIS))
+        )
     if device == "gpu":
-        from gpu4pyscf import dft as gdft
-
-        mf = gdft.RKS(mol, xc=str(settings["xc"])) if mol.spin == 0 else gdft.UKS(
-            mol, xc=str(settings["xc"])
-        )
-    else:
-        mf = dft.RKS(mol, xc=str(settings["xc"])) if mol.spin == 0 else dft.UKS(
-            mol, xc=str(settings["xc"])
-        )
+        mf = mf.to_gpu()
 
     if solvent_model == "smd":
         descriptors = list(EC_SMD_DESCRIPTORS)
@@ -585,25 +970,58 @@ def make_mf(
         mf.with_solvent.solvent = "ethylene carbonate"
         mf.with_solvent.solvent_descriptors = descriptors
         mf.with_solvent.eps = eps
-    else:
+        mf.with_solvent.lebedev_order = int(
+            settings.get("smd_lebedev_order", PCM_DEFAULT_LEBEDEV_ORDER)
+        )
+    elif solvent_model == "pcm":
         # IEF-PCM: mf.PCM()으로 SCF 객체에 solvent 보정을 부착한 뒤,
         # with_solvent 속성(method/eps/lebedev_order)을 직접 설정한다.
         eps = float(
             pcm_eps
             if pcm_eps is not None
-            else (solvent_eps if solvent_eps is not None else PCM_DEFAULT_EPS)
+            else (
+                solvent_eps
+                if solvent_eps is not None
+                else settings.get("pcm_eps", PCM_DEFAULT_EPS)
+            )
         )
         mf = mf.PCM()
-        mf.with_solvent.method = str(pcm_method or PCM_DEFAULT_METHOD)
+        mf.with_solvent.method = str(
+            pcm_method or settings.get("pcm_method") or PCM_DEFAULT_METHOD
+        )
         mf.with_solvent.eps = eps
         mf.with_solvent.lebedev_order = int(
-            pcm_lebedev_order if pcm_lebedev_order is not None else PCM_DEFAULT_LEBEDEV_ORDER
+            pcm_lebedev_order
+            if pcm_lebedev_order is not None
+            else settings.get("pcm_lebedev_order", PCM_DEFAULT_LEBEDEV_ORDER)
         )
 
-    mf.grids.level = int(settings["grid_level"])
+    # Keep ``grid_level`` in provenance for compatibility, while the explicit
+    # bench atom grids above are the effective integration-grid contract.
+    if "grid_level" in settings:
+        mf.grids.level = int(settings["grid_level"])
+        mf.grids.atom_grid = tuple(int(value) for value in atom_grid)
     mf.conv_tol = float(settings["conv_tol"])
-    mf.max_cycle = int(settings.get("max_cycle", 100))
+    mf.direct_scf_tol = float(
+        settings.get("direct_scf_tol", BENCH_DIRECT_SCF_TOL)
+    )
+    mf.max_cycle = int(settings.get("max_cycle", BENCH_SCF_MAX_CYCLE))
     mf.direct_scf = True
+    effective_method = resolved_method_settings(
+        settings,
+        solvent_model=solvent_model,
+        solvent_eps=solvent_eps,
+        pcm_method=pcm_method,
+        pcm_eps=pcm_eps,
+        pcm_lebedev_order=pcm_lebedev_order,
+    )
+    write_effective_method_log(
+        mol,
+        effective_method,
+        device=device,
+        scf_class=type(mf).__name__,
+        solvent_runtime=solvent_runtime_snapshot(mf),
+    )
     return mf
 
 
@@ -718,6 +1136,8 @@ def run_scf_with_retry(mf) -> Tuple[float, Dict[str, Any]]:
         "energy_hartree": energy,
         "level_shift": float(getattr(mf, "level_shift", 0.0) or 0.0),
         "damp": float(getattr(mf, "damp", 0.0) or 0.0),
+        "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
+        "diis_space": int(getattr(mf, "diis_space", 0) or 0),
     })
     if mf.converged:
         return energy, {"converged": True, "attempts": attempts}
@@ -734,9 +1154,34 @@ def run_scf_with_retry(mf) -> Tuple[float, Dict[str, Any]]:
         "energy_hartree": energy,
         "level_shift": 0.2,
         "damp": 0.2,
+        "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
+        "diis_space": int(getattr(mf, "diis_space", 0) or 0),
     })
     if not mf.converged:
         raise RuntimeError("SCF did not converge after the stabilized retry.")
+
+    # Level shifting is only a convergence aid.  Leaving it active corrupts
+    # the virtual orbital eigenvalues subsequently consumed by the frontier
+    # screen.  Re-diagonalize and converge once more with the physical,
+    # unshifted Fock operator before exposing energies or orbitals downstream.
+    dm_clean = mf.make_rdm1()
+    mf.level_shift = 0.0
+    mf.damp = 0.0
+    energy = float(mf.kernel(dm0=dm_clean))
+    attempts.append({
+        "attempt": 3,
+        "purpose": "unshifted_cleanup_after_stabilized_retry",
+        "converged": bool(mf.converged),
+        "energy_hartree": energy,
+        "level_shift": 0.0,
+        "damp": 0.0,
+        "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
+        "diis_space": int(getattr(mf, "diis_space", 0) or 0),
+    })
+    if not mf.converged:
+        raise RuntimeError(
+            "SCF stabilization converged, but the required unshifted cleanup SCF failed."
+        )
     return energy, {"converged": True, "attempts": attempts}
 
 
@@ -800,9 +1245,35 @@ def append_catalog_entry(
         for key, value in result.items()
         if key.endswith("_signature") or key.endswith("_sha256")
     }
+    identity_fields = {
+        key: result.get(key)
+        for key in (
+            "schema_version",
+            "tag",
+            "stage",
+            "direction",
+            "state_label",
+            "artifact_id",
+            "phase",
+            "device",
+            "state",
+            "reference_state",
+            "target_state",
+            "thermal_model",
+            "hessian_mode",
+            "temperature_K",
+            "pressure_Pa",
+            "frequency_scale_factor",
+            "qrrho_reference_frequency_cm1",
+            "qrrho_alpha",
+            "qrrho_rotor_inertia_kg_m2",
+            "qrrho_numerical_cutoff_cm1",
+        )
+        if result.get(key) is not None
+    }
     calc_id = hashlib.sha256(
         json.dumps(
-            {"tag": result.get("tag"), "stage": result.get("stage"), **signature_fields},
+            {**identity_fields, **signature_fields},
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
@@ -813,6 +1284,9 @@ def append_catalog_entry(
         "tag": result.get("tag"),
         "stage": result.get("stage"),
         "status": result.get("status"),
+        "direction": result.get("direction"),
+        "state_label": result.get("state_label"),
+        "artifact_id": result.get("artifact_id"),
         "output_json_path": str(Path(json_path).resolve()),
         "wall_time_sec": result.get("wall_time_sec"),
         "recorded_at": time.time(),
@@ -822,7 +1296,9 @@ def append_catalog_entry(
     if isinstance(integrity, Mapping):
         entry["intact"] = integrity.get("intact")
     with open(catalog_path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
+        handle.write(
+            json.dumps(entry, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+        )
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -833,6 +1309,18 @@ def default_stage_output_dir(stage: int) -> Path:
     if stage not in {1, 2, 3, 4, 5}:
         raise ValueError(f"stage must be 1-5, got {stage}")
     return PROJECT_ROOT / f"results_stage{stage}"
+
+
+def default_v2_stage_output_dir(stage: int) -> Path:
+    """Return the schema-v2 result root without reusing legacy stage paths.
+
+    Stage numbers 3--5 changed meaning in schema v2.  Keeping their artifacts
+    below ``results_v2`` prevents a legacy stage-4 oxidation JSON from being
+    mistaken for a schema-v2 stage-4 adiabatic result during resume.
+    """
+    if stage not in {1, 2, 3, 4, 5}:
+        raise ValueError(f"stage must be 1-5, got {stage}")
+    return PROJECT_ROOT / "results_v2" / f"stage{stage}"
 
 
 def prepare_result_layout(

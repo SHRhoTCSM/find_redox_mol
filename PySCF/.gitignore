@@ -1,0 +1,12 @@
+# The repository-level .gitignore ignores non-source files by default.
+# Keep the validation manifest and its normalized audit CSV versioned.
+!gpu4pyscf_redox_project/validation_data/
+!gpu4pyscf_redox_project/validation_data/benchmark_manifest.json
+!gpu4pyscf_redox_project/validation_data/benchmark_cases.csv
+
+# Keep schema-v2 machine-readable contracts and the deliberately invalid
+# reference-profile template under version control.
+!gpu4pyscf_redox_project/schemas/
+!gpu4pyscf_redox_project/schemas/*.json
+!gpu4pyscf_redox_project/profiles/
+!gpu4pyscf_redox_project/profiles/*.json

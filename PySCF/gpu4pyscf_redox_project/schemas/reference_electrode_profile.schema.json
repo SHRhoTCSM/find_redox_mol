@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "reference_electrode_profile.schema.json",
+  "title": "Thermal provenance and solution reference-electrode profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "profile_id",
+    "calibration_mode",
+    "electron_count",
+    "reference_electrode",
+    "applicability",
+    "thermal_qrrho",
+    "provenance"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "redox-reference-electrode-profile-v1"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "calibration_mode": {
+      "const": "absolute_reference_electrode_potential"
+    },
+    "electron_count": {
+      "const": 1
+    },
+    "reference_electrode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "absolute_potential_V", "potential_zero"],
+      "properties": {
+        "label": {"type": "string", "minLength": 1},
+        "absolute_potential_V": {"type": "number"},
+        "potential_zero": {"const": "electron_at_rest_in_vacuum"}
+      }
+    },
+    "applicability": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {"solvent_models": {"const": ["pcm"]}},
+          "required": [
+            "pcm_method",
+            "pcm_eps",
+            "pcm_lebedev_order",
+            "cavity_definition"
+          ],
+          "not": {
+            "anyOf": [
+              {"required": ["smd_solvent_name"]},
+              {"required": ["smd_descriptors"]},
+              {"required": ["smd_lebedev_order"]}
+            ]
+          }
+        },
+        {
+          "properties": {"solvent_models": {"const": ["smd"]}},
+          "required": [
+            "smd_solvent_name",
+            "smd_descriptors",
+            "smd_lebedev_order",
+            "cavity_definition"
+          ],
+          "not": {
+            "anyOf": [
+              {"required": ["pcm_method"]},
+              {"required": ["pcm_eps"]},
+              {"required": ["pcm_lebedev_order"]}
+            ]
+          }
+        }
+      ],
+      "required": [
+        "phase",
+        "temperature_K",
+        "pressure_Pa",
+        "solvent_models",
+        "solvent_identity",
+        "electrolyte_context",
+        "standard_state"
+      ],
+      "properties": {
+        "phase": {"const": "implicit_solution"},
+        "temperature_K": {"type": "number", "exclusiveMinimum": 0},
+        "pressure_Pa": {"type": "number", "exclusiveMinimum": 0},
+        "solvent_models": {
+          "type": "array",
+          "oneOf": [
+            {"const": ["pcm"]},
+            {"const": ["smd"]}
+          ]
+        },
+        "solvent_identity": {"type": "string", "minLength": 1},
+        "electrolyte_context": {"type": "string", "minLength": 1},
+        "pcm_method": {"type": "string", "minLength": 1},
+        "pcm_eps": {"type": "number", "exclusiveMinimum": 0},
+        "pcm_lebedev_order": {"type": "integer", "minimum": 1},
+        "smd_solvent_name": {"type": "string", "minLength": 1},
+        "smd_descriptors": {
+          "type": "array",
+          "minItems": 8,
+          "maxItems": 8,
+          "items": {"type": "number"}
+        },
+        "smd_lebedev_order": {"type": "integer", "minimum": 1},
+        "cavity_definition": {"type": "string", "minLength": 1},
+        "standard_state": {"const": "1_mol_L"}
+      }
+    },
+    "thermal_qrrho": {
+      "type": "object",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "source_status": {
+                "enum": ["paper_inferred_not_explicit", "project_qrrho"]
+              }
+            },
+            "required": ["source_status"]
+          },
+          "then": {
+            "properties": {
+              "reference_frequency_cm1": {"const": 100.0}
+            }
+          }
+        }
+      ],
+      "required": [
+        "variant",
+        "reference_frequency_cm1",
+        "alpha",
+        "numerical_frequency_cutoff_cm1",
+        "frequency_scale_factor",
+        "rotor_inertia",
+        "source_status",
+        "source_citation",
+        "source_locator"
+      ],
+      "properties": {
+        "variant": {"const": "orca6_grimme_entropy_interpolation"},
+        "reference_frequency_cm1": {"enum": [50.0, 100.0, 150.0]},
+        "alpha": {"const": 4.0},
+        "numerical_frequency_cutoff_cm1": {"const": 1.0},
+        "frequency_scale_factor": {"const": 1.0},
+        "rotor_inertia": {
+          "const": "state_isotropic_trace_principal_moments_over_3"
+        },
+        "source_status": {
+          "enum": [
+            "paper_inferred_not_explicit",
+            "project_qrrho",
+            "project_sensitivity"
+          ]
+        },
+        "source_citation": {"type": "string", "minLength": 1},
+        "source_locator": {"type": "string", "minLength": 1}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["citation", "locator", "value_origin"],
+      "properties": {
+        "citation": {"type": "string", "minLength": 1},
+        "locator": {"type": "string", "minLength": 1},
+        "value_origin": {"type": "string", "minLength": 1},
+        "notes": {"type": "string", "minLength": 1}
+      }
+    }
+  }
+}

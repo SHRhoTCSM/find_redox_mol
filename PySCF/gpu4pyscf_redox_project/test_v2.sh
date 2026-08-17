@@ -1,57 +1,72 @@
-#!/bin/bash
-python scripts/run_redox_pipeline.py \
-  --project-root . \
-  --device gpu \
-  --stages 5 \
-  --adiabatic-opt-level "low" \
-  --adiabatic-mode reduction \
-  --adiabatic-fraction 1.0 \ 
-  --initial-geometry raw_input \
+#!/usr/bin/env bash
+set -euo pipefail
 
-  #  --max-jobs-per-stage 1 \ # 실험용으로 1개만 실행
+# Canonical schema-v2 direct-solvent one-batch runner.
+# No scientific option is silently selected here. Example:
+#
+#   OPT_XC=b3lyp OPT_BASIS='6-311++g(d,p)' \
+#   FINAL_XC=wb97x-d3bj FINAL_BASIS=def2-tzvpd \
+#   SOLVENT_MODEL=pcm THERMAL_PHASE=pcm \
+#   PCM_METHOD=IEF-PCM PCM_EPS=18.5 PCM_LEBEDEV_ORDER=29 \
+#   DIRECTION_MODE=reduction \
+#   THERMAL_MODEL=both \
+#   ./test_v2.sh <input.csv> <project-root> <reference-profile.json>
 
+INPUT_CSV="${1:?Pass an input CSV with metadata_file and cluster_file columns}"
+PROJECT_ROOT="${2:?Pass the explicit output project root}"
+REFERENCE_PROFILE_JSON="${3:?Pass a sourced reference-electrode/qRRHO profile JSON}"
+PYTHON_BIN="${PYTHON_BIN:-python}"
 
-  #--adiabatic-fraction  default: 0.05
+: "${OPT_XC:?Set OPT_XC explicitly}"
+: "${OPT_BASIS:?Set OPT_BASIS explicitly}"
+: "${FINAL_XC:?Set FINAL_XC explicitly}"
+: "${FINAL_BASIS:?Set FINAL_BASIS explicitly}"
+: "${SOLVENT_MODEL:?Set SOLVENT_MODEL=gas, smd, or pcm explicitly}"
+: "${THERMAL_PHASE:?Set THERMAL_PHASE=gas, smd, or pcm explicitly}"
+: "${DIRECTION_MODE:?Set DIRECTION_MODE=reduction, oxidation, both, safe, or none}"
+: "${THERMAL_MODEL:?Set THERMAL_MODEL=rrho, qrrho, or both explicitly}"
 
+if [[ "${THERMAL_PHASE}" != "${SOLVENT_MODEL}" ]]; then
+  echo "THERMAL_PHASE must exactly match SOLVENT_MODEL; mixed-phase assembly is forbidden" >&2
+  exit 2
+fi
 
+cmd=(
+  "${PYTHON_BIN}" scripts/run_redox_pipeline_v2.py
+  --input-csv "${INPUT_CSV}"
+  --project-root "${PROJECT_ROOT}"
+  --stages all
+  --direction-mode "${DIRECTION_MODE}"
+  --opt-xc "${OPT_XC}"
+  --opt-basis "${OPT_BASIS}"
+  --final-xc "${FINAL_XC}"
+  --final-basis "${FINAL_BASIS}"
+  --solvent-model "${SOLVENT_MODEL}"
+  --thermal-phase "${THERMAL_PHASE}"
+  --thermal-model "${THERMAL_MODEL}"
+  --reference-profile-json "${REFERENCE_PROFILE_JSON}"
+  --adiabatic-opt-level low
+)
 
-: <<'END_COMMENT'
-python scripts/make_spin_density_cube.py \
-  results_stage5/reduction/json/SSIP_009000_0000.adiabatic_reduction.json \
-  --device gpu \
-  --resolution-bohr 0.25 \
-  --margin-bohr 5.0
+case "${SOLVENT_MODEL}" in
+  gas)
+    ;;
+  smd)
+    ;;
+  pcm)
+    : "${PCM_METHOD:?Set PCM_METHOD explicitly}"
+    : "${PCM_EPS:?Set PCM_EPS explicitly}"
+    : "${PCM_LEBEDEV_ORDER:?Set PCM_LEBEDEV_ORDER explicitly}"
+    cmd+=(
+      --pcm-method "${PCM_METHOD}"
+      --pcm-eps "${PCM_EPS}"
+      --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}"
+    )
+    ;;
+  *)
+    echo "SOLVENT_MODEL must be gas, smd, or pcm" >&2
+    exit 2
+    ;;
+esac
 
-이 스크립트는 다음 순서로 동작합니다.
-
-Stage 5 JSON 읽기
-→ relaxed XYZ hash 확인
-→ 저장된 final method signature 확인
-→ 동일 설정으로 최종 SPE 재계산
-→ 기존 Stage 5 에너지와 1e-6 Hartree 이내인지 확인
-→ spin density cube 생성
-
-출력 위치:
-
-results_stage5/reduction/cube/
-SSIP_009000_0000.adiabatic_reduction_spin_density.cube
-
-추가 검증 정보는:
-
-SSIP_009000_0000.adiabatic_reduction_spin_density.cube.json
-
-에 저장됩니다.
-
-여기에는 다음 값이 포함됩니다.
-
-재계산 에너지와 기존 에너지 차이
-SCF 수렴 여부
-<S²>
-Nalpha
-Nbeta
-Tr[(Dalpha - Dbeta)S]
-cube 수치 적분값
-positive/negative spin 적분
-grid 크기
-cube 파일 크기  
-END_COMMENT
+"${cmd[@]}"

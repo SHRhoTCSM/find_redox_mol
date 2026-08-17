@@ -12,8 +12,9 @@ Stage 1: every input metadata JSON without a current successful opt_q output.
 Stage 2: every successful stage-1 output without a matching frontier_q output.
 Stage 3: successful frontier outputs selected by lowest LUMO; default = all.
 Stage 4: successful frontier outputs selected by highest HOMO; default = all.
-Stage 5: successful vertical results selected by largest EA (reduction) or
-         smallest IP (oxidation); default = top 5%, reduction only.
+Stage 5: by default, current frontier outputs are ranked per safe redox
+         direction (lowest LUMO for reduction, highest HOMO for oxidation),
+         and the top 5% of each eligible direction is relaxed.
 
 All fractions, top-N limits, and energy cutoffs are configurable from the CLI.
 """
@@ -37,9 +38,12 @@ from redox_common import (
     PROJECT_ROOT,
     atomic_write_json,
     file_sha256,
+    geometry_sha256,
     is_extremizing_direction,
     load_json,
     normalize_metadata,
+    read_xyz,
+    resolved_method_settings,
     settings_signature,
 )
 from stage2_frontier_screen_q import FRONTIER_SETTINGS
@@ -89,6 +93,43 @@ def build_subprocess_env(
     env["OPENBLAS_NUM_THREADS"] = "6"
 
     return env
+
+
+def probe_child_software_versions(python_executable: str) -> Dict[str, Any]:
+    """Read provenance from the exact interpreter used for stage subprocesses."""
+    marker = "REDOX_SOFTWARE_VERSIONS="
+    code = (
+        "import json; "
+        "from redox_common import software_versions; "
+        f"print({marker!r} + json.dumps(software_versions(), sort_keys=True))"
+    )
+    try:
+        completed = subprocess.run(
+            [python_executable, "-c", code],
+            cwd=str(SCRIPT_DIR),
+            env=build_subprocess_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"Cannot probe stage interpreter {python_executable!r}: {exc}"
+        ) from exc
+    for line in reversed(completed.stdout.splitlines()):
+        if line.startswith(marker):
+            payload = json.loads(line[len(marker) :])
+            if valid_software_provenance(payload):
+                return dict(payload)
+            break
+    raise RuntimeError(
+        f"Stage interpreter provenance probe failed (exit={completed.returncode}): "
+        f"{completed.stdout[-2000:]}"
+    )
+
+
 @dataclass(frozen=True)
 class ClusterJob:
     tag: str
@@ -224,19 +265,46 @@ def stage_paths(project_root: Path, tag: str) -> Dict[str, Path]:
     }
 
 
-def valid_stage1(job: ClusterJob, path: Path, expected_method_signature: str) -> bool:
+def valid_software_provenance(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    required = {"pyscf", "gpu4pyscf", "numpy"}
+    if not required.issubset(value):
+        return False
+    return all(
+        isinstance(value.get(package), Mapping)
+        and {"distribution", "version"}.issubset(value[package])
+        for package in required
+    )
+
+
+def valid_stage1(
+    job: ClusterJob,
+    path: Path,
+    expected_method_signature: str,
+    expected_software_versions: Mapping[str, Any],
+    expected_device: str,
+) -> bool:
     result = safe_load(path)
     if not is_success(result):
         return False
     try:
         input_xyz_path = Path(str(result["input_xyz_path"])).resolve()
+        optimized_xyz_path = Path(str(result["optimized_xyz_path"]))
+        elements, coordinates = read_xyz(optimized_xyz_path)
         return (
             Path(str(result["input_metadata_json"])).resolve() == job.metadata_json
             and result.get("input_metadata_sha256") == file_sha256(job.metadata_json)
             and input_xyz_path.is_file()
             and result.get("input_xyz_sha256") == file_sha256(input_xyz_path)
-            and Path(str(result["optimized_xyz_path"])).is_file()
+            and optimized_xyz_path.is_file()
+            and geometry_sha256(elements, coordinates) == result.get("geometry_sha256")
             and result.get("method_signature") == expected_method_signature
+            and settings_signature(result.get("method", {})) == expected_method_signature
+            and valid_software_provenance(result.get("software_versions"))
+            and result.get("software_versions") == expected_software_versions
+            and result.get("device") == expected_device
+            and result.get("geometry_optimization", {}).get("converged") is True
         )
     except Exception:
         return False
@@ -247,46 +315,129 @@ def valid_stage2(
     path: Path,
     expected_method_signature: str,
     expected_window: int,
+    expected_software_versions: Mapping[str, Any],
+    expected_device: str,
 ) -> bool:
     result = safe_load(path)
     if not is_success(result):
         return False
     try:
+        optimized_xyz_path = Path(str(result["optimized_xyz_path"]))
+        elements, coordinates = read_xyz(optimized_xyz_path)
         return (
             result.get("geometry_sha256") == opt_result.get("geometry_sha256")
-            and Path(str(result["optimized_xyz_path"])).is_file()
+            and optimized_xyz_path.is_file()
+            and geometry_sha256(elements, coordinates) == result.get("geometry_sha256")
+            and result.get("reference_state") == opt_result.get("reference_state")
+            and result.get("states") == opt_result.get("states")
+            and Path(str(result.get("input_opt_json", ""))).resolve()
+            == Path(str(opt_result.get("output_json_path", ""))).resolve()
             and "reference_energy_hartree" in result
             and result.get("reference_energy_method_signature") == expected_method_signature
+            and settings_signature(result.get("reference_energy_method", {}))
+            == expected_method_signature
+            and valid_software_provenance(result.get("software_versions"))
+            and result.get("software_versions") == opt_result.get("software_versions")
+            and result.get("software_versions") == expected_software_versions
+            and result.get("device") == opt_result.get("device")
+            and result.get("device") == expected_device
             and int(result.get("frontier", {}).get("window", -1)) == int(expected_window)
         )
     except Exception:
         return False
 
 
-def valid_vertical(frontier_result: Mapping[str, Any], path: Path, energy_key: str) -> bool:
+def valid_vertical(
+    frontier_result: Mapping[str, Any],
+    path: Path,
+    energy_key: str,
+    expected_software_versions: Mapping[str, Any],
+    expected_device: str,
+) -> bool:
     result = safe_load(path)
     if not is_success(result):
         return False
-    return bool(
-        result.get("geometry_sha256") == frontier_result.get("geometry_sha256")
-        and result.get("method_signature") == frontier_result.get("reference_energy_method_signature")
-        and result.get("reference_energy_reused_from_stage2") is True
-        and energy_key in result
-    )
+    try:
+        elements, coordinates = read_xyz(str(result["optimized_xyz_path"]))
+        expected_signature = frontier_result.get("reference_energy_method_signature")
+        state_key = (
+            "reduction_q_minus_1" if energy_key == "vertical_ea_eV"
+            else "oxidation_q_plus_1"
+        )
+        return bool(
+            result.get("geometry_sha256") == frontier_result.get("geometry_sha256")
+            and geometry_sha256(elements, coordinates) == result.get("geometry_sha256")
+            and result.get("reference_state") == frontier_result.get("reference_state")
+            and result.get("target_state") == frontier_result.get("states", {}).get(state_key)
+            and result.get("reference_energy_hartree")
+            == frontier_result.get("reference_energy_hartree")
+            and result.get("method_signature") == expected_signature
+            and settings_signature(result.get("method", {})) == expected_signature
+            and result.get("solvent_model")
+            == frontier_result.get("reference_energy_method", {}).get("solvent_model")
+            and valid_software_provenance(result.get("software_versions"))
+            and result.get("software_versions") == frontier_result.get("software_versions")
+            and result.get("software_versions") == expected_software_versions
+            and result.get("device") == frontier_result.get("device")
+            and result.get("device") == expected_device
+            and result.get("reference_energy_reused_from_stage2") is True
+            and energy_key in result
+        )
+    except Exception:
+        return False
 
 
-def valid_adiabatic(frontier_result: Mapping[str, Any], path: Path, energy_key: str) -> bool:
+def valid_adiabatic(
+    frontier_result: Mapping[str, Any],
+    path: Path,
+    energy_key: str,
+    expected_optimization_signature: str,
+    expected_mode: str,
+    expected_software_versions: Mapping[str, Any],
+    expected_device: str,
+) -> bool:
     result = safe_load(path)
     if not is_success(result):
         return False
-    return bool(
-        result.get("reference_geometry_sha256") == frontier_result.get("geometry_sha256")
-        and result.get("final_energy_method_signature")
-        == frontier_result.get("reference_energy_method_signature")
-        and result.get("reference_energy_reused_from_stage2") is True
-        and Path(str(result.get("relaxed_xyz_path", ""))).is_file()
-        and energy_key in result
-    )
+    try:
+        relaxed_path = Path(str(result["relaxed_xyz_path"]))
+        elements, coordinates = read_xyz(relaxed_path)
+        expected_final_signature = frontier_result.get("reference_energy_method_signature")
+        state_key = (
+            "reduction_q_minus_1" if expected_mode == "reduction"
+            else "oxidation_q_plus_1"
+        )
+        return bool(
+            result.get("mode") == expected_mode
+            and result.get("initial_geometry_source") == "stage1_optimized"
+            and result.get("reference_geometry_sha256") == frontier_result.get("geometry_sha256")
+            and result.get("reference_state") == frontier_result.get("reference_state")
+            and result.get("target_state") == frontier_result.get("states", {}).get(state_key)
+            and result.get("reference_energy_hartree")
+            == frontier_result.get("reference_energy_hartree")
+            and result.get("final_energy_method_signature") == expected_final_signature
+            and settings_signature(result.get("final_energy_method", {}))
+            == expected_final_signature
+            and result.get("geometry_optimization_method_signature")
+            == expected_optimization_signature
+            and settings_signature(result.get("geometry_optimization_method", {}))
+            == expected_optimization_signature
+            and result.get("solvent_model")
+            == frontier_result.get("reference_energy_method", {}).get("solvent_model")
+            and valid_software_provenance(result.get("software_versions"))
+            and result.get("software_versions") == frontier_result.get("software_versions")
+            and result.get("software_versions") == expected_software_versions
+            and result.get("device") == frontier_result.get("device")
+            and result.get("device") == expected_device
+            and result.get("reference_energy_reused_from_stage2") is True
+            and relaxed_path.is_file()
+            and geometry_sha256(elements, coordinates)
+            == result.get("relaxed_geometry_sha256")
+            and result.get("geometry_optimization", {}).get("converged") is True
+            and energy_key in result
+        )
+    except Exception:
+        return False
 
 
 def parse_stages(value: str) -> List[int]:
@@ -520,6 +671,8 @@ def run_command(
         return 0
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "w", encoding="utf-8") as handle:
+        handle.write(f"$ {printable}\n")
+        handle.flush()
         process = subprocess.run(
             list(command),
             stdout=handle,
@@ -588,12 +741,15 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         jobs = discover_jobs(metadata_dir, args.metadata_glob)
     stages = parse_stages(args.stages)
     python_executable = str(Path(args.python).resolve()) if os.path.sep in args.python else args.python
+    expected_software_versions = probe_child_software_versions(python_executable)
     total_jobs = len(jobs)
     print(f"Loaded {total_jobs} cluster job(s).")
     if args.input_csv:
         print(f"  input csv   : {input_csv}")
     print(f"  metadata dir: {metadata_dir}")
     print(f"  project root: {project_root}")
+    print(f"  stage python : {python_executable}")
+    print(f"  software     : {json.dumps(expected_software_versions, sort_keys=True)}")
 
     expected_opt_settings = dict(OPT_SETTINGS)
     expected_frontier_settings = dict(FRONTIER_SETTINGS)
@@ -606,8 +762,30 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     if args.basis is not None:
         expected_opt_settings["basis"] = str(args.basis)
         expected_frontier_settings["basis"] = str(args.basis)
+    expected_opt_settings = resolved_method_settings(
+        expected_opt_settings,
+        solvent_model=args.solvent_model,
+        solvent_eps=args.solvent_eps,
+        pcm_method=args.pcm_method,
+        pcm_eps=args.pcm_eps,
+        pcm_lebedev_order=args.pcm_lebedev_order,
+    )
+    expected_frontier_settings = resolved_method_settings(
+        expected_frontier_settings,
+        solvent_model=args.solvent_model,
+        solvent_eps=args.solvent_eps,
+        pcm_method=args.pcm_method,
+        pcm_eps=args.pcm_eps,
+        pcm_lebedev_order=args.pcm_lebedev_order,
+    )
     expected_opt_signature = settings_signature(expected_opt_settings)
     expected_frontier_signature = settings_signature(expected_frontier_settings)
+    if args.adiabatic_opt_level == "low":
+        expected_adiabatic_opt_settings = dict(expected_opt_settings)
+    else:
+        expected_adiabatic_opt_settings = dict(expected_frontier_settings)
+        expected_adiabatic_opt_settings["max_geometry_steps"] = 200
+    expected_adiabatic_opt_signature = settings_signature(expected_adiabatic_opt_settings)
 
     summary: Dict[str, Any] = {
         "status": "running",
@@ -616,8 +794,16 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         "metadata_glob": args.metadata_glob,
         "project_root": str(project_root),
         "device": args.device,
+        "stage_python": python_executable,
+        "software_versions": expected_software_versions,
         "stages": stages,
         "cluster_count": len(jobs),
+        "effective_methods": {
+            "geometry": expected_opt_settings,
+            "final_energy": expected_frontier_settings,
+            "adiabatic_geometry": expected_adiabatic_opt_settings,
+        },
+        "resolved_options": vars(args),
         "selection": {
             "vertical_reduction_fraction": args.vertical_reduction_fraction,
             "vertical_reduction_top_n": args.vertical_reduction_top_n,
@@ -647,7 +833,13 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         skipped = 0
         for job in jobs:
             paths = stage_paths(project_root, job.tag)
-            if not args.force and valid_stage1(job, paths["opt_json"], expected_opt_signature):
+            if not args.force and valid_stage1(
+                job,
+                paths["opt_json"],
+                expected_opt_signature,
+                expected_software_versions,
+                args.device,
+            ):
                 skipped += 1
             else:
                 selected.append(job)
@@ -689,10 +881,19 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         selected = []
         skipped = 0
         blocked = 0
+        invalid_successful_stage1: List[str] = []
         for job in jobs:
             paths = stage_paths(project_root, job.tag)
             opt_result = safe_load(paths["opt_json"])
-            if not is_success(opt_result):
+            if not is_success(opt_result) or not valid_stage1(
+                job,
+                paths["opt_json"],
+                expected_opt_signature,
+                expected_software_versions,
+                args.device,
+            ):
+                if is_success(opt_result):
+                    invalid_successful_stage1.append(job.tag)
                 blocked += 1
                 continue
             if not args.force and valid_stage2(
@@ -700,10 +901,24 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 paths["frontier_json"],
                 expected_frontier_signature,
                 args.frontier_window,
+                expected_software_versions,
+                args.device,
             ):
                 skipped += 1
             else:
                 selected.append(job)
+        if invalid_successful_stage1 and 1 not in stages and not args.dry_run:
+            summary["status"] = "failed"
+            summary["blocked_invalid_upstream"] = [
+                {"tag": tag, "required_stage": 1, "requested_stage": 2}
+                for tag in invalid_successful_stage1
+            ]
+            atomic_write_json(summary_path, summary)
+            raise RuntimeError(
+                "Stage 2 cannot reuse successful but non-current stage-1 results "
+                f"for {len(invalid_successful_stage1)} job(s). Include --stages 1,2 "
+                "with the requested method/software/device."
+            )
         selected = list(cap_records(selected, args.max_jobs_per_stage))
         total_selected = len(selected)
         completed = 0
@@ -739,9 +954,58 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         }
         atomic_write_json(summary_path, summary)
 
+    # Every downstream calculation must belong to the current input -> stage 1
+    # -> stage 2 chain.  This prevents a failed/new stage 1 run from silently
+    # feeding an older successful stage 2 JSON into stages 3-5.
+    current_jobs: List[ClusterJob] = []
+    invalid_successful_upstream: List[Dict[str, Any]] = []
+    for job in jobs:
+        paths = stage_paths(project_root, job.tag)
+        opt_result = safe_load(paths["opt_json"])
+        if not valid_stage1(
+            job,
+            paths["opt_json"],
+            expected_opt_signature,
+            expected_software_versions,
+            args.device,
+        ):
+            if is_success(opt_result):
+                invalid_successful_upstream.append(
+                    {"tag": job.tag, "invalid_stage": 1}
+                )
+            continue
+        if opt_result is None:
+            continue
+        frontier_result = safe_load(paths["frontier_json"])
+        if valid_stage2(
+            opt_result,
+            paths["frontier_json"],
+            expected_frontier_signature,
+            args.frontier_window,
+            expected_software_versions,
+            args.device,
+        ):
+            current_jobs.append(job)
+        elif is_success(frontier_result):
+            invalid_successful_upstream.append(
+                {"tag": job.tag, "invalid_stage": 2}
+            )
+    requested_downstream = sorted(set(stages).intersection({3, 4, 5}))
+    if requested_downstream and invalid_successful_upstream and not args.dry_run:
+        summary["status"] = "failed"
+        summary["blocked_invalid_upstream"] = invalid_successful_upstream
+        atomic_write_json(summary_path, summary)
+        raise RuntimeError(
+            "Downstream stages cannot reuse successful but non-current upstream "
+            f"results for {len(invalid_successful_upstream)} job(s). Include stages "
+            "1 and 2 with the requested method/software/device."
+        )
+    summary["current_frontier_count"] = len(current_jobs)
+    atomic_write_json(summary_path, summary)
+
     if 3 in stages:
         ranked = select_vertical_reduction(
-            jobs,
+            current_jobs,
             project_root,
             fraction=args.vertical_reduction_fraction,
             top_n=args.vertical_reduction_top_n,
@@ -756,7 +1020,11 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             if frontier is None:
                 continue
             if not args.force and valid_vertical(
-                frontier, paths["vertical_reduction_json"], "vertical_ea_eV"
+                frontier,
+                paths["vertical_reduction_json"],
+                "vertical_ea_eV",
+                expected_software_versions,
+                args.device,
             ):
                 skipped += 1
             else:
@@ -796,7 +1064,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     if 4 in stages:
         ranked = select_vertical_oxidation(
-            jobs,
+            current_jobs,
             project_root,
             fraction=args.vertical_oxidation_fraction,
             top_n=args.vertical_oxidation_top_n,
@@ -811,7 +1079,11 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             if frontier is None:
                 continue
             if not args.force and valid_vertical(
-                frontier, paths["vertical_oxidation_json"], "vertical_ip_eV"
+                frontier,
+                paths["vertical_oxidation_json"],
+                "vertical_ip_eV",
+                expected_software_versions,
+                args.device,
             ):
                 skipped += 1
             else:
@@ -861,7 +1133,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         for mode in modes:
             if args.adiabatic_source == "frontier":
                 ranked = select_adiabatic_from_frontier(
-                    jobs, project_root, mode,
+                    current_jobs, project_root, mode,
                     args.adiabatic_fraction, args.adiabatic_top_n,
                     args.lumo_max, args.homo_min,
                     allow_extreme_charge=args.allow_extreme_charge,
@@ -876,7 +1148,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
             elif mode == "reduction":
                 ranked = select_adiabatic_reduction(
-                    jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ea_min,
+                    current_jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ea_min,
                     allow_extreme_charge=args.allow_extreme_charge,
                     force_safe=force_safe,
                 )
@@ -885,7 +1157,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 ranking_name = "largest_vertical_EA_first"
             else:
                 ranked = select_adiabatic_oxidation(
-                    jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ip_max,
+                    current_jobs, project_root, args.adiabatic_fraction, args.adiabatic_top_n, args.adiabatic_ip_max,
                     allow_extreme_charge=args.allow_extreme_charge,
                     force_safe=force_safe,
                 )
@@ -900,7 +1172,15 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 frontier = safe_load(paths["frontier_json"])
                 if frontier is None:
                     continue
-                if not args.force and valid_adiabatic(frontier, paths[output_key], energy_key):
+                if not args.force and valid_adiabatic(
+                    frontier,
+                    paths[output_key],
+                    energy_key,
+                    expected_adiabatic_opt_signature,
+                    mode,
+                    expected_software_versions,
+                    args.device,
+                ):
                     skipped += 1
                 else:
                     selected.append((job, score))
@@ -956,7 +1236,7 @@ def execute_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Resume-aware six-script driver for large GPU4PySCF cluster screening."
+        description="Resume-aware five-stage driver for large GPU4PySCF cluster screening."
     )
     parser.add_argument(
         "--input-csv",

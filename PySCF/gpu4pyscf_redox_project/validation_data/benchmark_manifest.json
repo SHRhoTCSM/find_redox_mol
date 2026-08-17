@@ -1,0 +1,218 @@
+{
+  "schema_version": 2,
+  "title": "Cluster-focused PySCF electrolyte validation manifest",
+  "scope": {
+    "allowed_xc": ["wb97x-d3bj", "b3lyp"],
+    "allowed_basis": ["def2-svpd", "def2-tzvpd", "6-311++G(d,p)"],
+    "allowed_system_kind": ["pair", "cluster"],
+    "minimum_primary_cases": 10,
+    "monomer_benchmark_required": false
+  },
+  "rules": {
+    "do_not_pool_observables": true,
+    "do_not_pool_solvent_models": true,
+    "paper_potential_is_not_current_stage_output": true,
+    "literature_case_count_is_not_executable_exact_input_count": true,
+    "notes": "A matching functional and basis are necessary but not sufficient: geometry protocol, PCM/SMD parameters, thermal convention, and electrode reference must also match."
+  },
+  "method_profiles": {
+    "wb97x_tzvpd_paper": {
+      "xc": "wb97x-d3bj",
+      "geometry_basis": "def2-tzvpd",
+      "energy_basis": "def2-tzvpd",
+      "status": "nominal paper electronic-structure profile; exact geometry/cycle reproduction is deferred"
+    },
+    "wb97x_svpd_tzvpd_production": {
+      "xc": "wb97x-d3bj",
+      "geometry_basis": "def2-svpd",
+      "energy_basis": "def2-tzvpd",
+      "status": "allowed production composite; not an exact reproduction of the TZVPD-geometry paper"
+    },
+    "b3lyp_6311ppgdp": {
+      "xc": "b3lyp",
+      "geometry_basis": "6-311++G(d,p)",
+      "energy_basis": "6-311++G(d,p)",
+      "status": "paper method profile"
+    }
+  },
+  "solvent_profiles": {
+    "smd_ec_like_eps33.6": {
+      "model": "smd",
+      "eps": 33.6,
+      "descriptors": [1.415, 1.415, 0.0, 0.735, 20.2, 33.6, 0.0, 0.0],
+      "paper_description": "SMD with epsilon 33.6 and remaining descriptors from pure EC"
+    },
+    "cpcm_eps33.6": {
+      "model": "pcm",
+      "pcm_method": "C-PCM",
+      "eps": 33.6,
+      "paper_description": "C-PCM with epsilon 33.6; cross-code cavity details must be audited"
+    },
+    "pcm_ec_eps89.78_unspecified_variant": {
+      "model": "pcm",
+      "pcm_method": null,
+      "eps": 89.78,
+      "paper_description": "Gaussian 09 PCM with EC bulk solvent; the article does not identify the PCM variant or cavity details"
+    }
+  },
+  "compatibility_matrix": [
+    {
+      "method_profile": "wb97x_tzvpd_paper",
+      "solvent_model": "smd",
+      "set_id": "MULTI_LI_EC_SMD_11",
+      "case_count": 11,
+      "validation_level": "paper_method_match_deferred",
+      "match": "electronic method and SMD descriptors match; full potential deferred"
+    },
+    {
+      "method_profile": "wb97x_svpd_tzvpd_production",
+      "solvent_model": "smd",
+      "set_id": "MULTI_LI_EC_SMD_11",
+      "case_count": 11,
+      "validation_level": "transfer",
+      "match": "transfer/sensitivity only because the geometry basis differs"
+    },
+    {
+      "method_profile": "wb97x_tzvpd_paper",
+      "solvent_model": "pcm",
+      "set_id": "MULTI_LI_EC_PCM_SMD_6",
+      "case_count": 6,
+      "validation_level": "paper_method_subset",
+      "match": "C-PCM paper subset; fewer than the required ten cases"
+    },
+    {
+      "method_profile": "b3lyp_6311ppgdp",
+      "solvent_model": "pcm",
+      "set_id": "B3LYP_LI_EC_PC_PCM_14",
+      "case_count": 14,
+      "validation_level": "partial_paper_match",
+      "match": "partial: functional/basis/epsilon match, PCM variant and cavity unspecified"
+    },
+    {
+      "method_profile": "b3lyp_6311ppgdp",
+      "solvent_model": "smd",
+      "set_id": null,
+      "case_count": 0,
+      "validation_level": "no_match",
+      "match": "no matching cluster paper set retained"
+    }
+  ],
+  "references": {
+    "precision_redox_benchmark": {
+      "title": "Benchmarking Foundation Potentials against Quantum Chemistry Methods for Predicting Molecular Redox Potentials",
+      "doi": "10.1021/prechem.5c00258",
+      "url": "https://doi.org/10.1021/prechem.5c00258",
+      "code_url": "https://github.com/AM3GroupHub/redox_benchmark",
+      "citation_verified_from_local_pdf": "benchmark prechem.5c00258.pdf",
+      "citation_source_pdf_sha256": "827e551d3895aad50092e440c10ae2ed000f59840e836ba486b953b6c4a7246a",
+      "protocol_use_note": "PySCF 2.10/GPU4PySCF 1.4.3 Born-Haber workflow reference: gas wB97X-D3BJ/def2-SVPD optimization and harmonic RRHO, def2-TZVPD gas single point, and separate M06-2X/6-31G(d)/SMD solvation correction. The paper/code use raw PySCF RRHO, not qRRHO, and are not a direct-PCM benchmark."
+    },
+    "multi_li_ec": {
+      "title": "Evidence for significant multi-Li+ clustering in common lithium-ion battery electrolytes",
+      "doi": "10.26434/chemrxiv-2025-ndqzk-v2",
+      "url": "https://chemrxiv.org/engage/chemrxiv/article-details/68cc2ff39008f1a46778b133",
+      "pdf_url": "https://chemrxiv.org/engage/api-gateway/chemrxiv/assets/orp/resource/item/68cc2ff39008f1a46778b133/original/evidence-for-significant-multi-li-clustering-in-common-lithium-ion-battery-electrolytes.pdf",
+      "peer_reviewed": false,
+      "coordinate_status": "The v2 preprint says cluster geometries will be released upon publication; exact Cartesian reference geometries are not bundled here."
+    },
+    "wb97x_seed_clusters": {
+      "title": "High-Dimensional Neural Network Potential for Liquid Electrolyte Simulations",
+      "doi": "10.1021/acs.jpcb.2c03746",
+      "url": "https://doi.org/10.1021/acs.jpcb.2c03746",
+      "data_url": "https://drive.google.com/drive/folders/130_G3GfL9-VQ7afSIk4PCkcTqpg81em_?usp=sharing",
+      "coordinate_status": "Downloadable wB97X-D3BJ/def2-TZVPD gas-phase cluster configurations; usable as seeds, not as SMD/PCM redox reference geometries."
+    },
+    "b3lyp_li_ec_pc": {
+      "title": "The Role of Cesium Cation in Controlling Interphasial Chemistry on Graphite Anode in Propylene Carbonate-Rich Electrolytes",
+      "doi": "10.1021/acsami.5b05552",
+      "url": "https://doi.org/10.1021/acsami.5b05552",
+      "open_pdf_url": "https://www.pnnl.gov/sites/default/files/media/file/at/publications/456_252018112618.pdf",
+      "si_url": "https://pstorage-acs-6854636.s3.amazonaws.com/3762268/am5b05552_si_001.pdf",
+      "coordinate_status": "SI Figures S3-S4 show optimized structures but do not provide Cartesian coordinates."
+    },
+    "eclipf6_paired_gas_candidate": {
+      "title": "An Accurate Charge-Aware Machine-Learning Interatomic Potential for the Reduction of Li-Ion Battery Electrolytes in Solution",
+      "url": "https://github.com/leifjacobson/MLFF_test_data/tree/main/ECLiPF6",
+      "paper_url": "https://doi.org/10.1021/acs.jctc.5c01735",
+      "doi": "10.1021/acs.jctc.5c01735",
+      "publication": "J. Chem. Theory Comput. 2026, 22 (5), 2515-2528",
+      "citation_verified_from_local_pdf": "ct5c01735.pdf",
+      "citation_source_pdf_sha256": "34f1af990e463debd0246d12574a9cc9d8482b6ca5c3fdc3c26402e6dc423a7b",
+      "coordinate_status": "Exact Cartesian coordinates and gas wb97x-d3bj/def2-tzvpd energies are public. Multiplicity is not present in the generic JSON and must be audited before activation.",
+      "activation_status": "candidate_only_until_commit_checksum_pairing_and_spin_audit",
+      "protocol_use_note": "Citation/title update only. The paper's wB97X-3c MLIP-training workflow is not adopted by the direct-solvent or Born-Haber protocols."
+    }
+  },
+  "sets": [
+    {
+      "set_id": "MULTI_LI_EC_SMD_11",
+      "observable": "one-electron reduction potential vs Li/Li+",
+      "role": "primary cluster-domain target",
+      "method_profile": "wb97x_tzvpd_paper",
+      "solvent_profile": "smd_ec_like_eps33.6",
+      "paper_protocol": "ORCA 6.0; methods thermodynamic-cycle section reports gas-phase optimized geometries and harmonic thermal terms plus an SMD solvation-energy difference, while the main text describes SMD-optimized structures; FeCp+/0 calibration and method correction. The paper does not report T/P or qRRHO flags; 298.15 K and 1 atm are ORCA-default inferences only. Treat the geometry and thermochemistry implementation as ambiguous until source inputs/outputs are released.",
+      "current_pipeline_compatibility": "The electronic method and SMD descriptors can be matched. Absolute Table-5 potentials cannot be reproduced until gas/frequency/thermal/ensemble/reference-electrode stages and exact source inputs exist.",
+      "structure_source": "multi_li_ec reference; exact Cartesian coordinates were announced for later release",
+      "primary": true,
+      "cases": [
+        {"case_id": "smd_liec1_e1", "label": "LiEC1 first reduction", "system_kind": "pair", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.65},
+        {"case_id": "smd_liec2_e1", "label": "LiEC2 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.63},
+        {"case_id": "smd_liec3_e1", "label": "LiEC3 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.37},
+        {"case_id": "smd_liec4_e1", "label": "LiEC4 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.25},
+        {"case_id": "smd_liec3pf6_e1", "label": "LiEC3PF6 first reduction", "system_kind": "cluster", "direction": "reduction", "formula": "Li(EC)3PF6", "reference_charge": 0, "reference_spin_2S": 0, "target_charge": -1, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.33, "charge_assignment_status": "project_composition_convention_source_input_unavailable", "charge_note": "The executable metadata follows the composition-based total charge Li+ + PF6- = 0, hence 0 singlet -> -1 doublet. This conflicts with the generic Table-5 caption that calls every unreduced n-Li species n+; the source input is unavailable, so exclude this row from absolute paper-error statistics until resolved."},
+        {"case_id": "smd_li2ec4_e1", "label": "Li2EC4 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 2, "reference_spin_2S": 0, "target_charge": 1, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.72, "paper_E2_V_vs_Li": 0.95},
+        {"case_id": "smd_li2ec5_e1", "label": "Li2EC5 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 2, "reference_spin_2S": 0, "target_charge": 1, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.68, "paper_E2_V_vs_Li": 2.14},
+        {"case_id": "smd_li2ec6_e1", "label": "Li2EC6 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 2, "reference_spin_2S": 0, "target_charge": 1, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.77, "paper_E2_V_vs_Li": 2.97},
+        {"case_id": "smd_li2ec7_e1", "label": "Li2EC7 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 2, "reference_spin_2S": 0, "target_charge": 1, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.71},
+        {"case_id": "smd_li3ec9_e1", "label": "Li3EC9 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 3, "reference_spin_2S": 0, "target_charge": 2, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.89, "paper_E2_V_vs_Li": 1.17},
+        {"case_id": "smd_li3ec10_e1", "label": "Li3EC10 first reduction", "system_kind": "cluster", "direction": "reduction", "reference_charge": 3, "reference_spin_2S": 0, "target_charge": 2, "target_spin_2S": 1, "paper_E1_V_vs_Li": 0.81}
+      ]
+    },
+    {
+      "set_id": "MULTI_LI_EC_PCM_SMD_6",
+      "observable": "one-electron reduction potential without ZPE/entropy",
+      "role": "same-method PCM-vs-SMD and cross-method trend check",
+      "method_profile": "wb97x_tzvpd_paper",
+      "solvent_profiles": ["cpcm_eps33.6", "smd_ec_like_eps33.6"],
+      "paper_protocol": "Table 4; C-PCM or SMD epsilon 33.6; common FeCp+/0/Li reference; ZPE and entropy omitted",
+      "current_pipeline_compatibility": "The selected electronic/solvent model can be matched, but the paper uses a gas-geometry thermodynamic cycle and an electrode offset. Compare relative shifts only until those steps are implemented.",
+      "structure_source": "multi_li_ec reference; exact Cartesian coordinates were announced for later release",
+      "primary": false,
+      "cases": [
+        {"case_id": "pcm_smd_liec1", "label": "LiEC1 method comparison", "system_kind": "pair", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_wb97x_cpcm_V": 0.58, "paper_wb97x_smd_V": 0.55},
+        {"case_id": "pcm_smd_liec2", "label": "LiEC2 method comparison", "system_kind": "cluster", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_wb97x_cpcm_V": 0.43, "paper_wb97x_smd_V": 0.51},
+        {"case_id": "pcm_smd_liec3", "label": "LiEC3 method comparison", "system_kind": "cluster", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_wb97x_cpcm_V": 0.12, "paper_wb97x_smd_V": 0.30},
+        {"case_id": "pcm_smd_liec4", "label": "LiEC4 method comparison", "system_kind": "cluster", "direction": "reduction", "reference_charge": 1, "reference_spin_2S": 0, "target_charge": 0, "target_spin_2S": 1, "paper_wb97x_cpcm_V": 0.04, "paper_wb97x_smd_V": 0.26},
+        {"case_id": "pcm_smd_li2ec4", "label": "Li2EC4 method comparison", "system_kind": "cluster", "direction": "reduction", "reference_charge": 2, "reference_spin_2S": 0, "target_charge": 1, "target_spin_2S": 1, "paper_wb97x_cpcm_V": 0.56, "paper_wb97x_smd_V": 0.63},
+        {"case_id": "pcm_smd_li2ec5", "label": "Li2EC5 method comparison", "system_kind": "cluster", "direction": "reduction", "reference_charge": 2, "reference_spin_2S": 0, "target_charge": 1, "target_spin_2S": 1, "paper_wb97x_cpcm_V": 0.52, "paper_wb97x_smd_V": 0.65}
+      ]
+    },
+    {
+      "set_id": "B3LYP_LI_EC_PC_PCM_14",
+      "observable": "PCM Kohn-Sham LUMO energy and optimized solvate motif",
+      "role": "optional B3LYP cluster code regression, not an EA or redox-potential benchmark",
+      "method_profile": "b3lyp_6311ppgdp",
+      "solvent_profile": "pcm_ec_eps89.78_unspecified_variant",
+      "paper_protocol": "Gaussian 09 B3LYP/6-311++G(d,p), PCM EC epsilon 89.78 geometry optimization and frequency at 298.15 K",
+      "current_pipeline_compatibility": "Stage 1/2 can reproduce the nominal functional, basis, and epsilon. Exact cross-code equality is not claimable because PCM variant/cavity details and Cartesian coordinates are absent.",
+      "structure_source": "b3lyp_li_ec_pc SI Figures S3-S4; reconstruct seeds and preserve hashes",
+      "primary": false,
+      "cases": [
+        {"case_id": "b3lyp_pcm_liec1", "label": "Li(EC)1", "system_kind": "pair", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -5.12},
+        {"case_id": "b3lyp_pcm_liec2", "label": "Li(EC)2", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -3.45},
+        {"case_id": "b3lyp_pcm_liec3", "label": "Li(EC)3", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.77},
+        {"case_id": "b3lyp_pcm_liec4", "label": "Li(EC)4", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.11},
+        {"case_id": "b3lyp_pcm_lipc1", "label": "Li(PC)1", "system_kind": "pair", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -5.06},
+        {"case_id": "b3lyp_pcm_lipc2", "label": "Li(PC)2", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -3.23},
+        {"case_id": "b3lyp_pcm_lipc3", "label": "Li(PC)3", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.50},
+        {"case_id": "b3lyp_pcm_lipc4", "label": "Li(PC)4", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -1.95},
+        {"case_id": "b3lyp_pcm_liec1pc1", "label": "Li(EC)1(PC)1", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -3.34},
+        {"case_id": "b3lyp_pcm_liec1pc2", "label": "Li(EC)1(PC)2", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.54},
+        {"case_id": "b3lyp_pcm_liec1pc3", "label": "Li(EC)1(PC)3", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -1.98},
+        {"case_id": "b3lyp_pcm_liec2pc1", "label": "Li(EC)2(PC)1", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.58},
+        {"case_id": "b3lyp_pcm_liec2pc2", "label": "Li(EC)2(PC)2", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.02},
+        {"case_id": "b3lyp_pcm_liec3pc1", "label": "Li(EC)3(PC)1", "system_kind": "cluster", "charge": 1, "spin_2S": 0, "paper_lumo_eV": -2.05}
+      ]
+    }
+  ]
+}

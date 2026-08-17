@@ -26,6 +26,9 @@ from redox_common import (
     load_json,
     make_mf,
     read_xyz,
+    require_execution_backend_match,
+    require_software_versions_match,
+    resolved_method_settings,
     run_scf_with_retry,
     settings_signature,
     spin_square_summary,
@@ -75,6 +78,10 @@ def generate_from_stage5(
         raise RuntimeError(f"Stage-5 result is not successful: {stage5_json}")
     if result.get("stage") != "stage5_adiabatic_relaxation":
         raise ValueError(f"Not a stage-5 adiabatic result: {stage5_json}")
+    runtime_versions = require_software_versions_match(
+        result.get("software_versions"), source="stage 5 result"
+    )
+    require_execution_backend_match(result.get("device"), device, source="stage 5 result")
 
     tag = str(result["tag"])
     mode = str(result["mode"])
@@ -86,6 +93,15 @@ def generate_from_stage5(
 
     settings = dict(result["final_energy_method"])
     stored_signature = str(result["final_energy_method_signature"])
+    solvent_model = str(settings.get("solvent_model", "smd"))
+    settings = resolved_method_settings(
+        settings,
+        solvent_model=solvent_model,
+        solvent_eps=float(settings.get("solvent_eps", 18.5)),
+        pcm_method=settings.get("pcm_method"),
+        pcm_eps=settings.get("pcm_eps"),
+        pcm_lebedev_order=settings.get("pcm_lebedev_order"),
+    )
     actual_signature = settings_signature(settings)
     if actual_signature != stored_signature:
         raise RuntimeError("Stored final-energy method signature is internally inconsistent.")
@@ -117,7 +133,11 @@ def generate_from_stage5(
         mol,
         settings=settings,
         device=device,
-        solvent_eps=float(settings.get("solvent_eps", 18.5)),
+        solvent_eps=float(settings["solvent_eps"]),
+        solvent_model=solvent_model,
+        pcm_method=settings.get("pcm_method"),
+        pcm_eps=settings.get("pcm_eps"),
+        pcm_lebedev_order=settings.get("pcm_lebedev_order"),
     )
     energy, scf_summary = run_scf_with_retry(mf)
     stored_energy = float(result["target_relaxed_energy_hartree"])
@@ -149,6 +169,7 @@ def generate_from_stage5(
         "target_state": target_state,
         "method": settings,
         "method_signature": stored_signature,
+        "software_versions": runtime_versions,
         "stored_energy_hartree": stored_energy,
         "recomputed_energy_hartree": float(energy),
         "energy_difference_hartree": energy_difference,
@@ -178,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    build_subprocess_env(CUDA_COMPAT_DEFAULT)
+    os.environ.update(build_subprocess_env(CUDA_COMPAT_DEFAULT))
     args = build_parser().parse_args()
     summary = generate_from_stage5(
         args.stage5_json,

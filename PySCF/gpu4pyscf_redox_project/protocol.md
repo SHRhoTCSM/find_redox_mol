@@ -1,0 +1,325 @@
+# 계산 프로토콜
+
+## 1. 범위
+
+대상은 Li–carbonate pair와 2개 이상 fragment를 가진 cluster다. 검증 방법은 아래 두 계열로 제한한다.
+
+- production composite: wB97X-D3BJ/def2-SVPD geometry → def2-TZVPD final SPE
+- alternative: B3LYP/6-311++G(d,p) geometry/SPE
+
+nominal paper electronic-structure regression에서는 geometry basis도 def2-TZVPD로 계산한다. 다만 source Cartesian과 geometry-phase 정의가 불완전하므로 이를 exact full-protocol reproduction이라고 부르지 않는다. 단분자 결과는 필요하면 SCF/basis 설치 smoke test로 돌릴 수 있지만 cluster protocol 승인에 필수는 아니다.
+
+## 2. 물리량과 phase 정의
+
+reference charge를 Q, 그 상태의 최적화 구조를 `R_Q`라고 한다. energy 차감 항은 동일 XC, dispersion, basis, grid와 수치 설정을 사용한다. 같은 phase 안의 ΔSCF는 solvent model/parameters도 같아야 하며, gas↔continuum solvation pair는 **같은 geometry/electronic signature**에서 phase만 달라야 한다.
+
+\[
+EA_v = [E_Q(R_Q)-E_{Q-1}(R_Q)]\,27.211386\;\mathrm{eV}
+\]
+
+\[
+IP_v = [E_{Q+1}(R_Q)-E_Q(R_Q)]\,27.211386\;\mathrm{eV}
+\]
+
+\[
+EA_a = [E_Q(R_Q)-E_{Q-1}(R_{Q-1})]\,27.211386
+\]
+
+\[
+IP_a = [E_{Q+1}(R_{Q+1})-E_Q(R_Q)]\,27.211386
+\]
+
+코드가 `ΔE_red=E_{Q-1}-E_Q`를 저장한다면 `ΔE_red=-EA_v`다. 이 부호를 result schema와 unit test에서 명시한다.
+
+HOMO/LUMO는 `(phase, geometry, charge, 2S, alpha/beta)`가 고정된 Kohn–Sham orbital eigenvalue다. open-shell에서는 α/β frontier, SOMO와 orbital identity를 따로 기록한다. HOMO/LUMO는 ΔSCF IP/EA 또는 redox potential이 아니다.
+
+vertical 값은 다음 세 종류를 섞지 않는다.
+
+| 이름 | 고정되는 것 | solvent response | 용도 |
+|---|---|---|---|
+| `vertical_gas` | `R_Q` | 없음 | gas paired dataset/photoelectron 정의 |
+| `vertical_nonequilibrium_pcm` | `R_Q`와 initial-state slow polarization | fast electronic polarization만 반응 | physical sudden solution IP/EA |
+| `fixed_geometry_equilibrium_solvation` | `R_Q`만 | 각 charge에서 continuum 완전 평형 | 현 stage 3/4 screening 값 |
+
+[PySCF 공식 solvent 문서](https://pyscf.org/user/solvent.html)는 vertical 과정에서 slow solvent 처리와 frozen density/potential 사용을 별도로 설명한다. 현재 stage 3/4는 두 charge에 equilibrium PCM/SMD를 각각 붙이므로 `vertical_nonequilibrium_pcm`이 아니다. 해당 기능을 구현·검증하기 전에는 결과 이름을 바꾸지 않는다.
+
+legacy/schema-v1 stage 5는 thermal term이 없는 adiabatic **electronic** EA/IP다. Canonical schema-v2 stage 5는 아래 별도 절의 direct implicit-solution RRHO/qRRHO lane이며, 두 결과를 같은 observable로 합치지 않는다. `adiabatic electronic`, `+ZPE 0 K`, `Gibbs 298 K`를 별도 observable로 보고한다.
+
+## 3. 채택 method profile
+
+### 3.1 wB97X production composite
+
+| 항목 | geometry | final SPE |
+|---|---|---|
+| XC | wB97X-D3BJ | wB97X-D3BJ |
+| basis | def2-SVPD | def2-TZVPD |
+| grid | PySCF level 3 | PySCF level 3 |
+| SCF tolerance | 현재 `1e-5` | 현재 `1e-7` |
+| solvent | 선택한 SMD 또는 PCM을 양 상태에서 동일하게 사용 | 동일 |
+
+이 composite는 대규모 cluster production용이다. `MULTI_LI_EC_SMD_11`의 nominal electronic method를 맞추려면 geometry basis도 `--basis def2-tzvpd --adiabatic-opt-level high`로 둔다. 이것만으로 gas-cycle/thermal/reference 또는 exact source geometry까지 재현되지는 않는다.
+
+### 3.2 B3LYP profile
+
+- B3LYP/6-311++G(d,p)를 geometry와 SPE 모두에 사용한다.
+- 검증 문헌 lane은 PCM, ε=89.78이다.
+- 해당 논문은 PCM variant, cavity radii/scaling을 완전하게 명시하지 않았다. 따라서 geometry motif와 KS LUMO ranking을 우선 비교하고 absolute cross-code threshold를 강하게 두지 않는다.
+- B3LYP/SMD cluster paper lane은 현재 없다.
+
+## 4. solvent 선택과 재현 조건
+
+### 4.1 SMD
+
+wB97X 주 테스트셋의 paper condition:
+
+```text
+model = SMD
+epsilon = 33.6
+descriptors = [1.415, 1.415, 0.0, 0.735, 20.2, 33.6, 0.0, 0.0]
+```
+
+즉 ε만 바꾸는 일반 PCM과 달리 SMD는 8개 solvent descriptor와 cavity/CDS 구현이 모두 protocol이다. 현 코드는 EC-like descriptor vector 전체를 method signature에 넣는다.
+
+### 4.2 PCM
+
+wB97X comparison subset은 `C-PCM`, ε=33.6이다. B3LYP set은 Gaussian 09 “PCM”, EC ε=89.78로만 보고되어 variant가 불명확하다.
+
+PCM exact-match checklist:
+
+- PCM equation: C-PCM/IEF-PCM/COSMO/SS(V)PE
+- static dielectric ε
+- cavity radii table, scale, probe radius
+- surface discretization/Lebedev order
+- equilibrium/frozen setting
+- solvent solver threshold
+- PySCF/GPU4PySCF version
+
+[PySCF solvent documentation](https://pyscf.org/user/solvent.html)은 C-PCM, IEF-PCM, SS(V)PE, COSMO와 SMD를 지원한다. 그러나 같은 model 이름만으로 Gaussian/ORCA cavity까지 같아지지는 않는다. 논문이 생략한 항목은 “unknown”으로 남기며 exact match로 승격하지 않는다.
+
+### 4.3 일관성 gate
+
+1. driver가 모든 stage에 같은 solvent option을 전달한다.
+2. stage 1/2 JSON은 resolved method와 signature를 저장한다.
+3. stage 3/4/5는 stage 2 signature와 runtime 요청을 비교하고 불일치 시 SCF 전에 실패한다.
+4. 각 scientific log의 `REDOX_EFFECTIVE_METHOD` JSON block에서 resolved method, runtime solvent object, charge/spin, SCF class, software version을 확인한다.
+5. result JSON의 `software_versions`와 `device`가 log 및 upstream energy JSON과 같아야 한다. 불일치하면 stage 1→2 및 stage 2→3/4/5 차감을 실행하지 않는다.
+6. 같은 case의 Q와 Q±1 block에서 `method_signature`가 같아야 energy difference를 채택한다.
+
+## 5. 구조·전자상태 protocol
+
+1. 문헌 Cartesian 좌표가 있으면 그대로 seed와 고정-구조 test에 사용한다.
+2. 좌표가 그림뿐이면 EC 및 Li/EC cluster seed dataset에서 조성에 맞는 구조를 선택하고 source/hash를 기록한다. 이는 paper geometry reproduction이 아니라 independent optimization이다.
+3. Q와 Q−1/Q+1 각각 여러 cluster arrangement/conformer seed를 생성한다.
+4. 각 state에서 even electron은 최소 `2S=0,2`, odd electron은 최소 `2S=1,3`을 시험한다. 자동 parity spin은 임시값일 뿐이다.
+5. 최저 stable state와 저에너지 conformer들을 유지한다.
+6. Li coordination, fragment 접촉, ring opening, ligand dissociation을 기록한다.
+
+현재 코드는 3–5를 자동 완성하지 않는다. 특히 conformer search와 multiplicity scan은 외부에서 입력을 준비해야 한다.
+
+## 6. 298 K solution redox potential
+
+redox potential이 최종 목표이면 주 production 경로는 gas geometry/frequency와 same-geometry continuum single point를 조립하는 `thermodynamic_cycle`로 둔다. 이는 Born–Haber-style 분해이며 thermal correction을 없애지 않는다. solution Hessian 대신 gas Hessian을 사용해 continuum cavity response의 비용·수치 잡음을 피할 수 있다는 것이 장점이다.
+
+현재 전자에너지에서 298 K solution redox potential로 가려면 다음 stage가 모두 필요하다.
+
+1. 각 charge/conformer의 Hessian/frequency와 true-minimum 확인
+2. ZPE, `Hcorr`, `TS`, raw RRHO 및 qRRHO correction
+3. 1 atm↔1 M standard-state correction과 reaction molecularity
+4. conformer Boltzmann ensemble
+5. 같은 gas geometry·electronic method의 gas/continuum single point에서 `ΔGsolv` 계산
+6. 동일 electrolyte 조건의 FeCp+/0 calibration과 Li/Li+ 변환
+
+state/conformer `i`에 대한 cycle은 다음과 같다.
+
+\[
+\Delta G_{\mathrm{solv},i}=
+E_{\mathrm{high}}^{\mathrm{SMD/PCM}}(R_i^{\mathrm{gas}})
+-E_{\mathrm{high}}^{\mathrm{gas}}(R_i^{\mathrm{gas}})
+\]
+
+\[
+\delta G_{\mathrm{thermal},i}^{\mathrm{gas}}=
+G_{\mathrm{RRHO/qRRHO,low}}^{\mathrm{gas}}(R_i,T)
+-E_{\mathrm{low}}^{\mathrm{gas}}(R_i)
+\]
+
+\[
+G_i^{\circ,\mathrm{sol}} = E_{\mathrm{high}}^{\mathrm{gas}}(R_i)
++\delta G_{\mathrm{thermal},i}^{\mathrm{gas}}
++\Delta G_{\mathrm{solv},i}
++\delta G_{i}^{\circ,\mathrm{state}}
+\]
+
+\[
+G_{\mathrm{ens}}=-RT\ln\sum_i g_i\exp[-G_i^\circ/(RT)]
+\]
+
+주 wB97X 문헌은 gas-phase harmonic frequency, SMD solvation-energy difference, FeCp+/0 experimental reference와 method correction을 사용한다. `298.15 K, 1 atm`은 논문 입력에서 확인된 값이 아니라 ORCA 6 기본값에 근거한 재현용 추론이다. 논문 SMD lane의 전체 shift 1.43 V를 다른 solvent/method에 보편 상수로 적용하지 않는다.
+
+환원 `Ox+n e⁻→Red`에는 `ΔG_red=G_Red,ens-G_Ox,ens`를 사용한다. potential의 부호, `n`, energy unit과 reference scale은 calibration artifact의 식으로 명시한다. 고정 `4.44 V`, proton energy 또는 논문 `1.43 V`를 출처·조건 없이 전역 상수로 넣지 않는다.
+
+target과 reference couple을 모두 같은 reduction convention으로 계산할 때는 다음 상대식으로 보고한다.
+
+\[
+E_{\mathrm{target}}^{(\mathrm{declared\ scale})}
+=E_{\mathrm{ref,exp}}^{(\mathrm{same\ scale})}
+-\frac{\Delta G_{\mathrm{red,target}}}{n_tF}
++\frac{\Delta G_{\mathrm{red,ref}}}{n_rF}
+\]
+
+reference의 solvent/electrolyte, 농도, 온도와 experimental potential scale을 함께 저장한다. 동일 조성의 1분자→1분자 electron transfer에서는 solute 1 atm→1 M 항이 상쇄될 수 있지만, 코드는 molecularity를 확인하여 각 항과 상쇄 결과를 명시적으로 기록한다.
+
+raw harmonic RRHO와 qRRHO는 동일한 signed Hessian frequencies에서 나란히 계산·보존한다. PySCF bench-parity lane은 공개 구현이 호출하는 `pyscf.hessian.thermo.thermo`의 raw RRHO를 사용한다. Multi-Li ORCA 논문이 명시한 것은 gas-optimized geometry의 harmonic frequency로 얻은 ZPE/entropy까지이며 qRRHO flag는 미보고이므로 어느 convention도 paper-exact라고 부르지 않는다. Production robustness lane의 project qRRHO는 frequency scale `1.0`, `nu_ref=100 cm^-1`, numerical cutoff `1 cm^-1`, `T=298.15 K`, `p=1 atm`을 profile로 고정하고, `nu_ref=50/100/150 cm^-1` sensitivity는 같은 Hessian을 쓰되 각각 별도의 checksum-linked profile JSON으로만 수행한다. 50/150은 `project_sensitivity`이며 raw RRHO를 덮어쓰거나 같은 benchmark score에 섞지 않는다. `nu_ref`를 mode-exclusion cutoff와 혼동하지 않는다. 근거는 [PySCF RRHO benchmark](https://doi.org/10.1021/prechem.5c00258), [multi-Li 논문 v2](https://doi.org/10.26434/chemrxiv-2025-ndqzk-v2), [Grimme 2012](https://doi.org/10.1002/chem.201200497)이다.
+
+### 6.1 direct solution과 gas cycle 선택
+
+| 경로 | 필요한 계산 | 장점 | 위험/용도 |
+|---|---|---|---|
+| direct solution | state별 solution opt + solution Hessian + ensemble | solvent-induced geometry 변화 포함 | continuum Hessian/cavity response가 비싸고 noisy할 수 있음 |
+| gas thermodynamic cycle | gas opt + gas Hessian + gas/solution SP + ensemble | solution Hessian 회피, component audit 용이, 주 문헌 cycle과 비교 가능 | gas ionic cluster 해리/재배열 가능 |
+
+“solution geometry optimization of open-shell structures always fails and solution calculations are necessarily much more expensive”라고 일반화하지 않는다. continuum optimization이 어려운 case는 있지만 gas ionic cluster도 더 불안정할 수 있다. 대표 3 case로 wall time, SCF/geometry success rate, motif integrity를 비교한다. 목표가 실제 redox potential이면 어느 경로든 frequency/Hessian과 ensemble은 결국 필요하다.
+
+### 6.2 gas-phase 사용 판정
+
+| 목적 | gas 필요 | 현재 상태 |
+|---|---|---|
+| equilibrium SMD/PCM fixed-geometry ΔSCF, adiabatic electronic EA/IP 내부 검증 | 아니오 | legacy/schema-v1 electronic lane 또는 v2 stage 3/4로 실행 |
+| gas vertical IP/EA 및 ECLiPF6 paired regression | 예 | 신규 gas SP task 필요 |
+| physical solution vertical IP/EA | gas가 필수는 아님 | frozen/non-equilibrium PCM task 필요; 현 equilibrium stage와 다름 |
+| B3LYP/PCM 구조 motif와 KS LUMO ranking | 아니오 | stage 1–2로 부분 회귀 |
+| ChemRxiv Table 4/5 absolute potential | 예 | gas option, frequency, thermal/standard-state와 electrode reference가 모두 미구현 |
+
+현재 `--solvent-model`은 `smd|pcm`만 받으며 모든 `make_mf()`에 continuum가 부착된다. 따라서 현 코드로 gas 값을 계산했다고 보고하지 않는다. `ε=1`은 cavity/model이 남으므로 gas substitute가 아니다. 향후에는 `phase.kind=gas|smd|pcm`을 signature에 포함하고, gas에서는 solvent object를 전혀 만들지 않는다. 구현 상세는 [plan.md](plan.md)를 따른다.
+
+`redox_thermo.py`의 ensemble helper는 아직 production ensemble에 연결되지 않았다. 반면 numerical cutoff와 Grimme entropy interpolation helper는 schema-v2 stage 5가 실제 Hessian/RRHO 결과에 적용한다. Gas-cycle/conformer/reference-electrode stage는 여전히 미구현이다.
+
+## 7. 보고 형식
+
+각 case마다 다음을 분리 저장한다.
+
+- electronic energies와 ΔSCF
+- geometry/source/hash, charge, `2S`, SCF class
+- XC/basis/grid/threshold
+- SMD descriptors 또는 PCM method/ε/cavity runtime values
+- software versions, CPU/GPU execution backend와 method signature
+- frequency/ZPE/H/TS/qRRHO: legacy/schema-v1은 `not_computed`; schema-v2 stage 5는 state artifact에 저장
+- conformer ensemble: 모든 현 lane에서 `not_computed`
+- standard-state/reference electrode: v2 1→1 reaction의 per-species standard-state 항은 기록 후 상쇄; 기준전극은 필수 profile로 적용하고 path/SHA/signature와 부호식을 저장
+- paper observable과 현재 결과의 comparability level
+
+HOMO/LUMO는 screening 또는 B3LYP paper regression용 orbital observable로만 사용하며 EA/IP나 electrode potential로 이름을 바꾸지 않는다.
+
+현재 stage result JSON과 `REDOX_EFFECTIVE_METHOD` log block에는 geometry hash, Q/2S, XC/basis/grid, SMD descriptor 또는 PCM 설정, method signature, software version과 CPU/GPU backend가 저장된다. Frequency/qRRHO와 reference calibration은 schema-v2 stage 5에서만 계산·적용되며, conformer ensemble은 모든 현 lane에서 `false`/`not_computed`로 남는다.
+
+신규 cycle에서는 다음을 별도 immutable artifact로 저장한다.
+
+- gas optimization, gas frequency/Hessian, gas high-level SP
+- 같은 gas geometry의 PCM/SMD SP와 `ΔGsolv`
+- RRHO/qRRHO와 standard-state analysis
+- state별 conformer ensemble
+- reference calibration
+- component artifact IDs와 coefficient/sign/unit을 가진 final `cycle_result.json`
+
+전체 schema와 저장 경로는 [plan.md](plan.md)의 “JSON/metadata에 남길 정보”를 normative implementation plan으로 사용한다.
+
+## 8. 방법론 출처
+
+- physical vertical process의 slow/frozen solvent polarization: [Tomasi et al., PCCP 2002](https://pubs.rsc.org/en/Content/ArticleLanding/2002/CP/B207281P), [PCM review](https://doi.org/10.1021/cr9904009)
+- redox thermodynamic cycle, 표준상태와 reference convention: [Marenich et al., PCCP 2014](https://comp.chem.umn.edu/Truhlar/docs/1029.pdf)
+- direct SMD와 gas-cycle 비교: [Ho, PCCP 2015](https://pubs.rsc.org/en/content/getauthorversionpdf/C4CP04538F)
+- SMD의 electrostatic+CDS 정의: [Marenich, Cramer, Truhlar](https://doi.org/10.1021/jp810292n)
+- 저주파 qRRHO: [Grimme 2012](https://doi.org/10.1002/chem.201200497)
+- PySCF gas RRHO/Born–Haber workflow reference: [Benchmarking Foundation Potentials against Quantum Chemistry Methods for Predicting Molecular Redox Potentials](https://doi.org/10.1021/prechem.5c00258). 논문 workflow와 저자 공개 코드의 `thermo.thermo` 호출에서 raw PySCF RRHO를 확인했으며 qRRHO 후처리는 없다.
+- PySCF PCM/SMD 및 frozen-solvent interface: [PySCF 공식 문서](https://pyscf.org/user/solvent.html)
+
+## Schema-v2 direct implicit-solution thermochemistry
+
+The Hessian/thermal execution contract is copied from the locally supplied
+`C:/Users/rhosh.LGENSOL/Documents/claude_workspace/bench_code/redox/utils/pyscf_utils.py`
+(SHA-256 `6DBCE3113AE15843B2DCADF9AB74EAAD382576B5C3B12AADDBFB4B648EE497F8`):
+
+| item | effective contract |
+|---|---|
+| KS construction | PySCF RKS/UKS → density fitting → `to_gpu()` → gas/no attachment, PCM, or SMD attachment |
+| DFT grids | atom grid `(99,590)`; NLC grid `(50,194)` |
+| SCF | `conv_tol=1e-8`, `direct_scf_tol=1e-8`, `max_cycle=50`; retry details are logged and a shifted retry must finish with an unshifted cleanup SCF |
+| density fitting | enabled; `def2-universal-jkfit` recorded in the resolved method |
+| continuum surface | PCM/SMD `lebedev_order=29` unless an explicit, profile-matched PCM order is supplied |
+| Hessian | GPU4PySCF `mf.Hessian().kernel()`, `auxbasis_response=2`; no project/full numerical Hessian or fallback |
+| thermochemistry | PySCF `harmonic_analysis` and raw RRHO at profile-matched `T`/`P` (normally 298.15 K, 101325 Pa) |
+
+The copied scope does not include the bench code's Sella optimizer; stages 1/4
+retain geomeTRIC. It also does not copy the bench script's permissive behavior
+after failed SCF/optimization or imaginary modes: the canonical lane fails
+closed instead.
+
+The implemented v2 direct lane is
+
+`solution opt(Q) + solution opt(Q±1) -> solution Hessian for each state ->`
+`E_high,solution + [G_low,RRHO/qRRHO - E_low,solution]`.
+
+For each selected thermal model,
+
+`Delta G = (E_high,target - E_high,reference) +`
+`[(G-E)_thermal,target - (G-E)_thermal,reference] + Delta G_standard-state`.
+
+The reaction convention is always target minus reference. Reduction affinity
+is `-Delta G`; oxidation free-energy IP is `+Delta G`. The 1 atm to 1 M
+per-species term is recorded but cancels for this one-state-to-one-state
+reaction. No gas energy or separately computed solvation term is permitted in
+this lane. Translation/rotation remains ideal-gas RRHO applied to a continuum
+solution Hessian and is labelled as that hybrid approximation.
+
+The RRHO/qRRHO model and reference profile are mandatory user inputs. qRRHO
+settings come only from the validated profile; the ORCA-compatible molecular
+rotor inertia is derived separately for each optimized state as
+`trace(principal moments)/3`. The numerical mode-exclusion cutoff remains
+distinct from the interpolation reference frequency. The cutoff-filtered RRHO base supplies
+ZPE/enthalpy for qRRHO, while raw RRHO from all positive projected modes is kept
+as a separate audit value. `nu_ref=50/100/150 cm^-1` sensitivity must reuse the
+same signed Hessian/frequencies and numerical cutoff, but each choice is an
+explicit profile JSON; 50/150 are labelled `project_sensitivity` rather than a
+paper setting.
+Significant imaginary modes, unconverged center SCFs, excessive
+center gradient, excessive Hessian antisymmetry, mixed thermal Hamiltonians,
+and changed geometry hashes are hard failures. A project-level/full numerical
+Hessian, displaced-geometry fallback, CPU/semi-analytical Hessian, or unknown
+backend component is forbidden. The accepted GPU4PySCF
+`mf.Hessian().kernel` path may internally finite-difference only SMD CDS and
+D3/D3BJ dispersion components. Each used component, its backend displacement
+(SMD CDS `1e-4` bohr; D3 `1e-5` bohr), returned tensor evidence and total
+assembly residual must be stored. Thus an active `wB97X-D3BJ` thermal Hessian
+is allowed only with that D3 evidence; it is not described as fully analytic.
+D4 is outside the audited allowlist and fails closed. The primary composite
+protocol remains B3LYP thermal/geometry plus a
+wB97X-D3BJ final electronic single point and is not paper-exact parity.
+
+The validation paper's Table 5 uses gas-frequency Born–Haber thermochemistry.
+Direct-solution Hessian results must not be scored as a reproduction of that
+table; that comparison belongs to the separate `PySCF_Born_Haber` project.
+
+For one electron and `DeltaG = G_target-G_reference`, calibration is fixed as
+`E_vs_ref = s*DeltaG/e - E_abs(reference)`, where `s=-1` for reduction and
+`s=+1` for oxidation. For PCM/SMD, the absolute reference value, applicable
+solvent identity/electrolyte, temperature/pressure, exact model parameters,
+Lebedev/cavity, label, standard state and citation are mandatory profile fields.
+The profile is required even for `thermal_model=rrho`; in that branch its
+`thermal_qrrho` block is provenance-only and no qRRHO correction is applied.
+PCM method/epsilon/Lebedev or SMD name/descriptors/Lebedev are exact machine
+gates. `cavity_definition` is required source provenance but is not
+machine-bound to a canonical runtime string. The profile cavity text must
+be manually checked against the state JSON's `solvent_runtime` audit record; custom radii
+tables are not selectable in the current CLI and therefore cannot be claimed as
+paper-exact without a separate implementation. Gas thermochemistry also
+requires a profile, but uses only its temperature/pressure and RRHO/qRRHO
+provenance. Gas output contains reaction ΔG only and null calibration/potential;
+it is not a direct-solvent potential or a Born–Haber-cycle reproduction.
+
+Each state is stored below
+`results_v2/stage5/states/<tag>/<state-label>/<artifact-id>/`, where the ID binds
+charge/spin, geometry, electronic/thermal signatures, backend, and software
+versions. The state JSON checksums its NPZ; the terminal reaction JSON checksums
+both state JSON files. A mismatch is a resume/validation hard failure.
+
+문헌 method name만 같아도 cavity, radii, discretization, nonequilibrium treatment 또는 non-electrostatic term이 다르면 exact cross-code condition은 아니다.

@@ -3,9 +3,9 @@
 
 The checker reads stage JSON/XYZ/log files; it does not run DFT.  It verifies
 hashes, method signatures, state charges, SCF convergence, <S^2>, energy
-formulas, reused reference energies, final optimization gradient diagnostics,
-spin-density cube metadata, and EC bending when both reference and relaxed
-reduction structures are available.
+formulas, reused reference energies, software-version/CPU-GPU provenance,
+final optimization gradient diagnostics, spin-density cube metadata, and EC
+bending when both reference and relaxed reduction structures are available.
 """
 
 from __future__ import annotations
@@ -254,7 +254,15 @@ def check_spin_square(
     )
 
 
-def check_log(report: Report, log_value: Any, stage: str, gradient_warn: float) -> Optional[float]:
+def check_log(
+    report: Report,
+    log_value: Any,
+    stage: str,
+    gradient_warn: float,
+    expected_method_signature: Optional[str] = None,
+    expected_software_versions: Optional[Mapping[str, Any]] = None,
+    expected_device: Optional[str] = None,
+) -> Optional[float]:
     if not log_value:
         report.add("INFO", "log_missing", "No log path recorded", stage=stage)
         return None
@@ -263,6 +271,111 @@ def check_log(report: Report, log_value: Any, stage: str, gradient_warn: float) 
         report.add("WARN", "log_missing", f"Recorded log does not exist: {path}", stage=stage)
         return None
     text = path.read_text(encoding="utf-8", errors="replace")
+    method_blocks = re.findall(
+        r"=== REDOX_EFFECTIVE_METHOD_BEGIN ===\s*(\{.*?\})\s*"
+        r"=== REDOX_EFFECTIVE_METHOD_END ===",
+        text,
+        flags=re.DOTALL,
+    )
+    if not method_blocks:
+        report.add(
+            "WARN",
+            "effective_method_log_missing",
+            "Calculation log has no REDOX_EFFECTIVE_METHOD block",
+            stage=stage,
+        )
+    else:
+        signatures: List[str] = []
+        logged_software_versions: List[Mapping[str, Any]] = []
+        logged_devices: List[str] = []
+        for raw_block in method_blocks:
+            try:
+                block = json.loads(raw_block)
+                signatures.append(str(block["method_signature"]))
+                versions = block.get("software_versions")
+                if isinstance(versions, Mapping):
+                    logged_software_versions.append(versions)
+                if block.get("device") is not None:
+                    logged_devices.append(str(block["device"]))
+            except Exception as exc:
+                report.add(
+                    "FAIL",
+                    "effective_method_log_invalid",
+                    f"Cannot parse effective-method block: {exc}",
+                    stage=stage,
+                )
+        if expected_method_signature is None and signatures:
+            report.add(
+                "PASS",
+                "effective_method_log",
+                f"Found {len(signatures)} parseable effective-method block(s)",
+                stage=stage,
+            )
+        elif expected_method_signature is not None and str(expected_method_signature) in signatures:
+            report.add(
+                "PASS",
+                "effective_method_log",
+                "Log method signature matches result JSON",
+                stage=stage,
+            )
+        elif expected_method_signature is not None:
+            report.add(
+                "FAIL",
+                "effective_method_log_mismatch",
+                "No log method signature matches result JSON",
+                stage=stage,
+                value={"expected": expected_method_signature, "logged": signatures},
+            )
+        if expected_software_versions is None:
+            report.add(
+                "FAIL",
+                "software_provenance_missing",
+                "Result JSON has no software_versions provenance",
+                stage=stage,
+            )
+        elif any(
+            dict(item) == dict(expected_software_versions)
+            for item in logged_software_versions
+        ):
+            report.add(
+                "PASS",
+                "software_provenance_log",
+                "Log software versions match result JSON",
+                stage=stage,
+            )
+        else:
+            report.add(
+                "FAIL",
+                "software_provenance_log_mismatch",
+                "No log software_versions block matches result JSON",
+                stage=stage,
+                value={
+                    "expected": dict(expected_software_versions),
+                    "logged": [dict(item) for item in logged_software_versions],
+                },
+            )
+        if expected_device is None:
+            report.add(
+                "FAIL",
+                "execution_backend_missing",
+                "Result JSON has no device provenance",
+                stage=stage,
+            )
+        elif str(expected_device) in logged_devices:
+            report.add(
+                "PASS",
+                "execution_backend_log",
+                "Log execution backend matches result JSON",
+                stage=stage,
+            )
+        else:
+            report.add(
+                "FAIL",
+                "execution_backend_log_mismatch",
+                "No log device matches result JSON",
+                stage=stage,
+                value={"expected": expected_device, "logged": logged_devices},
+            )
     fatal_patterns = {
         "traceback": r"Traceback \(most recent call last\):",
         "cuda_ptx": r"CUDA Error in .*unsupported toolchain",
@@ -298,11 +411,62 @@ def check_log(report: Report, log_value: Any, stage: str, gradient_warn: float) 
     return None
 
 
+def check_electronic_only_status(
+    report: Report, result: Mapping[str, Any], stage: str
+) -> None:
+    """Require an explicit statement that thermochemistry/electrode terms are absent."""
+    record = result.get("corrections")
+    if not isinstance(record, Mapping):
+        report.add(
+            "WARN",
+            "correction_status_missing",
+            "Result does not explicitly state which thermal/reference corrections were applied",
+            stage=stage,
+        )
+        return
+    expected_false = (
+        "frequency_hessian_computed",
+        "rrho_applied",
+        "qrrho_applied",
+        "conformer_search_performed",
+        "conformer_ensemble_applied",
+        "standard_state_correction_applied",
+        "reference_electrode_correction_applied",
+    )
+    invalid = [key for key in expected_false if record.get(key) is not False]
+    if record.get("electronic_energy_only") is True and not invalid:
+        report.add(
+            "PASS",
+            "electronic_only_status",
+            "Result explicitly records that thermal, conformer, and electrode corrections are absent",
+            stage=stage,
+        )
+    else:
+        report.add(
+            "FAIL",
+            "electronic_only_status",
+            "Correction provenance is inconsistent with the current electronic-only pipeline",
+            stage=stage,
+            value={"invalid_fields": invalid, "record": dict(record)},
+        )
+
+
 def finite_number(value: Any) -> bool:
     try:
         return math.isfinite(float(value))
     except Exception:
         return False
+
+
+def valid_software_provenance(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    required = {"pyscf", "gpu4pyscf", "numpy"}
+    return required.issubset(value) and all(
+        isinstance(value.get(package), Mapping)
+        and {"distribution", "version"}.issubset(value[package])
+        for package in required
+    )
 
 
 def check_energy_formula(
@@ -423,9 +587,19 @@ def validate_tag(
     s5o = records["stage5_oxidation"]
 
     if s1 and s1.get("status") == "success":
-        check_signature(report, s1, "method", "method_signature", "stage1")
+        stage1_signature = check_signature(
+            report, s1, "method", "method_signature", "stage1"
+        )
         check_xyz_hash(report, s1.get("optimized_xyz_path"), s1.get("geometry_sha256"), "stage1", "optimized")
-        check_log(report, s1.get("log_path"), "stage1", gradient_warn)
+        check_log(
+            report,
+            s1.get("log_path"),
+            "stage1",
+            gradient_warn,
+            stage1_signature,
+            s1.get("software_versions"),
+            s1.get("device"),
+        )
         report.metrics["reference_charge_q"] = s1.get("reference_state", {}).get("charge")
         report.metrics["reference_spin_2s"] = s1.get("reference_state", {}).get("spin")
 
@@ -444,7 +618,15 @@ def validate_tag(
             int(s2.get("reference_state", {}).get("spin", 0)),
             spin_tolerance,
         )
-        check_log(report, s2.get("log_path"), "stage2", gradient_warn)
+        check_log(
+            report,
+            s2.get("log_path"),
+            "stage2",
+            gradient_warn,
+            stage2_signature,
+            s2.get("software_versions"),
+            s2.get("device"),
+        )
         if finite_number(s2.get("reference_energy_hartree")):
             reference_energy = float(s2["reference_energy_hartree"])
             report.metrics["reference_energy_hartree"] = reference_energy
@@ -455,12 +637,47 @@ def validate_tag(
             report.add("PASS", "stage1_stage2_geometry", "Stage 2 uses the Stage 1 optimized geometry", stage="stage2")
         elif s1:
             report.add("FAIL", "stage1_stage2_geometry", "Stage 1 and Stage 2 geometry hashes differ", stage="stage2")
+        if (
+            s1
+            and valid_software_provenance(s1.get("software_versions"))
+            and valid_software_provenance(s2.get("software_versions"))
+            and s1.get("software_versions") == s2.get("software_versions")
+        ):
+            report.add(
+                "PASS",
+                "stage1_stage2_software",
+                "Stage 1 and Stage 2 software versions match",
+                stage="stage2",
+            )
+        elif s1:
+            report.add(
+                "FAIL",
+                "stage1_stage2_software",
+                "Stage 1 and Stage 2 software versions differ or are missing",
+                stage="stage2",
+            )
+        if s1 and s1.get("device") == s2.get("device") and s2.get("device") in {"cpu", "gpu"}:
+            report.add(
+                "PASS",
+                "stage1_stage2_backend",
+                "Stage 1 and Stage 2 execution backends match",
+                stage="stage2",
+            )
+        elif s1:
+            report.add(
+                "FAIL",
+                "stage1_stage2_backend",
+                "Stage 1 and Stage 2 execution backends differ or are missing",
+                stage="stage2",
+            )
 
     def validate_vertical(record: Optional[Dict[str, Any]], mode: str) -> None:
         if not record or record.get("status") != "success":
             return
         stage = "stage3" if mode == "reduction" else "stage4"
-        check_signature(report, record, "method", "method_signature", stage)
+        record_signature = check_signature(
+            report, record, "method", "method_signature", stage
+        )
         check_scf(report, record, stage)
         check_spin_square(
             report,
@@ -469,11 +686,53 @@ def validate_tag(
             int(record.get("target_state", {}).get("spin", 0)),
             spin_tolerance,
         )
-        check_log(report, record.get("log_path"), stage, gradient_warn)
+        check_log(
+            report,
+            record.get("log_path"),
+            stage,
+            gradient_warn,
+            record_signature,
+            record.get("software_versions"),
+            record.get("device"),
+        )
+        check_electronic_only_status(report, record, stage)
         if stage2_signature and record.get("method_signature") == stage2_signature:
             report.add("PASS", "method_matches_stage2", "Final method matches Stage 2", stage=stage)
         elif stage2_signature:
             report.add("FAIL", "method_matches_stage2", "Final method differs from Stage 2", stage=stage)
+        if (
+            s2
+            and valid_software_provenance(record.get("software_versions"))
+            and valid_software_provenance(s2.get("software_versions"))
+            and record.get("software_versions") == s2.get("software_versions")
+        ):
+            report.add(
+                "PASS",
+                "software_matches_stage2",
+                "Software versions match Stage 2",
+                stage=stage,
+            )
+        elif s2:
+            report.add(
+                "FAIL",
+                "software_matches_stage2",
+                "Software versions differ from Stage 2 or are missing",
+                stage=stage,
+            )
+        if s2 and record.get("device") == s2.get("device") and record.get("device") in {"cpu", "gpu"}:
+            report.add(
+                "PASS",
+                "backend_matches_stage2",
+                "Execution backend matches Stage 2",
+                stage=stage,
+            )
+        elif s2:
+            report.add(
+                "FAIL",
+                "backend_matches_stage2",
+                "Execution backend differs from Stage 2 or is missing",
+                stage=stage,
+            )
         if reference_energy is not None and finite_number(record.get("reference_energy_hartree")):
             delta_ref = float(record["reference_energy_hartree"]) - reference_energy
             report.add(
@@ -511,8 +770,20 @@ def validate_tag(
         if not record or record.get("status") != "success":
             return
         stage = "stage5_reduction" if mode == "reduction" else "stage5_oxidation"
-        check_signature(report, record, "geometry_optimization_method", "geometry_optimization_method_signature", stage)
-        check_signature(report, record, "final_energy_method", "final_energy_method_signature", stage)
+        optimization_signature = check_signature(
+            report,
+            record,
+            "geometry_optimization_method",
+            "geometry_optimization_method_signature",
+            stage,
+        )
+        final_energy_signature = check_signature(
+            report,
+            record,
+            "final_energy_method",
+            "final_energy_method_signature",
+            stage,
+        )
         check_xyz_hash(report, record.get("relaxed_xyz_path"), record.get("relaxed_geometry_sha256"), stage, "relaxed")
         check_scf(report, record, stage)
         check_spin_square(
@@ -522,13 +793,63 @@ def validate_tag(
             int(record.get("target_state", {}).get("spin", 0)),
             spin_tolerance,
         )
-        check_log(report, record.get("opt_log_path"), stage + "_opt", gradient_warn)
-        check_log(report, record.get("sp_log_path"), stage + "_sp", gradient_warn)
+        check_log(
+            report,
+            record.get("opt_log_path"),
+            stage + "_opt",
+            gradient_warn,
+            optimization_signature,
+            record.get("software_versions"),
+            record.get("device"),
+        )
+        check_log(
+            report,
+            record.get("sp_log_path"),
+            stage + "_sp",
+            gradient_warn,
+            final_energy_signature,
+            record.get("software_versions"),
+            record.get("device"),
+        )
+        check_electronic_only_status(report, record, stage)
         validate_cube(report, record, stage, spin_tolerance)
         if stage2_signature and record.get("final_energy_method_signature") == stage2_signature:
             report.add("PASS", "final_method_matches_stage2", "Stage 5 final SPE method matches Stage 2", stage=stage)
         elif stage2_signature:
             report.add("FAIL", "final_method_matches_stage2", "Stage 5 final SPE method differs from Stage 2", stage=stage)
+        if (
+            s2
+            and valid_software_provenance(record.get("software_versions"))
+            and valid_software_provenance(s2.get("software_versions"))
+            and record.get("software_versions") == s2.get("software_versions")
+        ):
+            report.add(
+                "PASS",
+                "software_matches_stage2",
+                "Software versions match Stage 2",
+                stage=stage,
+            )
+        elif s2:
+            report.add(
+                "FAIL",
+                "software_matches_stage2",
+                "Software versions differ from Stage 2 or are missing",
+                stage=stage,
+            )
+        if s2 and record.get("device") == s2.get("device") and record.get("device") in {"cpu", "gpu"}:
+            report.add(
+                "PASS",
+                "backend_matches_stage2",
+                "Execution backend matches Stage 2",
+                stage=stage,
+            )
+        elif s2:
+            report.add(
+                "FAIL",
+                "backend_matches_stage2",
+                "Execution backend differs from Stage 2 or is missing",
+                stage=stage,
+            )
         if s2 and record.get("reference_geometry_sha256") == s2.get("geometry_sha256"):
             report.add("PASS", "reference_geometry_reuse", "Stage 5 starts from the Stage 2 reference geometry", stage=stage)
         elif s2:
@@ -681,7 +1002,7 @@ def print_report(report: Report) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", default=str(Path(__file__).resolve().parent.parent))
+    parser.add_argument("--project-root", default=str(Path(__file__).resolve().parent.parent.parent))
     parser.add_argument("--tag", action="append", default=[], help="Cluster tag; may be repeated")
     parser.add_argument("--all", action="store_true", help="Validate every tag found in results_stage1/json")
     parser.add_argument(
