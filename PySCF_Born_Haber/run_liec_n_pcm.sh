@@ -4,7 +4,10 @@ set -euo pipefail
 # same-geometry gas/IEF-PCM(33.6) TZVPD SP, then Ox/Red ensembles.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${1:-${SCRIPT_DIR}/runs/liec_n_pcm}"
-PYTHON_BIN="${PYTHON_BIN:-python}"; DEVICE="${DEVICE:-gpu}"; MAX_PARALLEL="${MAX_PARALLEL:-1}"; FORCE="${FORCE:-0}"
+PYTHON_BIN="${PYTHON_BIN:-python}"
+DEVICE="${DEVICE:-gpu}"
+MAX_PARALLEL="${MAX_PARALLEL:-3}"
+FORCE="${FORCE:-0}"
 PROFILE_JSON="${PROFILE_JSON:-${SCRIPT_DIR}/profiles/liec_pcm_33p6.json}"
 REFERENCE_CSV="${REFERENCE_CSV:-${SCRIPT_DIR}/validation_data/pure_ec_cpcm_reference.csv}"
 CUDA_COMPAT="${CUDA_COMPAT:-/usr/local/cuda-12.8/compat}"
