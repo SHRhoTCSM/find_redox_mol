@@ -7,7 +7,7 @@
 
 단분자 benchmark는 필수 조건에서 제거했다. cluster/pair만으로 domain case 수는 충분하지만, **논문값이 10개 있다는 사실과 exact Cartesian을 가진 실행 benchmark가 10개 있다는 사실은 다르다.** 현재 multi-Li SMD 11건은 전위의 문헌 target이며 exact source Cartesian이 없어 아직 strict numerical reproduction set이 아니다. 모든 현재 기계 판독 기준은 `validation_data/benchmark_manifest.json`에 있다.
 
-두 실행 lane을 구분한다. `scripts/run_redox_pipeline.py`와 기존 `stage3_vertical_reduction_qm1.py`/`stage4_vertical_oxidation_qp1.py`/`stage5_adiabatic_relaxation.py`는 **legacy schema-v1 electronic-only** lane이다. 반면 canonical `scripts/run_redox_pipeline_v2.py`의 stage 5는 direct implicit-solution Hessian과 RRHO/qRRHO를 실제 계산하고, 필수 reference profile로 reaction ΔG를 기준전극 전위로 변환한다. Conformer ensemble은 아직 어느 lane에도 연결되지 않았으므로 v2 결과는 `single-conformer direct-solution protocol`로만 보고한다.
+두 실행 lane을 구분한다. `scripts/run_redox_pipeline.py`와 기존 `stage3_vertical_reduction_qm1.py`/`stage4_vertical_oxidation_qp1.py`/`stage5_adiabatic_relaxation.py`는 **legacy schema-v1 electronic-only** lane이다. 반면 canonical `scripts/run_redox_pipeline_v2.py`의 stage 5는 direct implicit-solution Hessian과 RRHO/qRRHO를 실제 계산하고, 필수 reference profile로 reaction ΔG를 기준전극 전위로 변환한다. 일반 v2 driver는 여전히 `single-conformer direct-solution protocol`이다. 다만 Li+(EC)n 디버깅 전용 `run_liec_n_pcm.sh`는 n당 3개 seed를 계산하고, collector가 두 charge state의 sampled minimum을 각각 독립적으로 선택한다. 이는 제공된 3-seed sampling이지, global conformer ensemble/Boltzmann average의 완성을 의미하지는 않는다.
 
 Repository 경계도 고정한다. 이 `PySCF` tree는 direct implicit-solvent 전용이다. Gas optimization/frequency와 Born–Haber thermodynamic cycle은 sibling [PySCF_Born_Haber](../../PySCF_Born_Haber/README.md)에서만 개발하며, direct stage artifact를 cycle component로 암묵 재사용하지 않는다. 현재 sibling은 strict config/DAG/식 scaffold까지이고 PySCF backend는 아직 hard-block 상태다.
 
@@ -161,9 +161,9 @@ python scripts/validations/validate_redox_outputs.py \
 ### 4. gas-phase 및 redox-potential 판단
 
 - 현재 direct-SMD/PCM electronic EA, geometry, LUMO 및 bookkeeping 검증에는 gas 계산이 필요하지 않다.
-- 목표가 298 K **redox potential**이면 gas Q/Q−1 conformer optimization·frequency, gas high-level energy, 같은 gas geometry의 SMD/PCM single point, standard state, state ensemble 및 reference-electrode calibration이 모두 필요하다. Born–Haber-style cycle은 thermal correction을 없애는 방법이 아니라 solution Hessian을 gas Hessian과 solvation SP로 대체하는 방법이다.
-- 현재 CLI는 `smd|pcm`만 지원한다. `ε=1`을 gas 대용으로 사용하지 않는다.
-- 따라서 현 pilot은 electronic diagnostic으로만 실행하고, 별도 artifact DAG에 전체 thermodynamic-cycle stage를 구현한 뒤 `gas` option을 추가한다. gas option 하나만 추가한 결과를 paper potential이라고 부르지 않는다.
+- 298 K **redox potential**은 두 일관된 경로로 계산할 수 있다. (1) 각 charge state를 용액 Hamiltonian에서 최적화하고 solution Hessian/열보정을 쓰는 direct-solution 경로, (2) gas 열화학과 동일 geometry/state의 continuum solvation free-energy 차이를 조립하는 Born–Haber 경로다. Born–Haber는 유일한 정의가 아니며, solution Hessian을 gas Hessian+solvation SP로 바꾸는 실용적 대안이다.
+- 어느 경로든 charge state별 conformer sampling, 동일 electronic root 확인, standard state, reference-electrode calibration이 필요하다. 서로 다른 geometry/열보정/continuum/reference를 섞은 두 결과가 수치적으로 같아야 한다고 가정하지 않는다.
+- `scripts/stage5_direct_solution_thermochemistry.py`는 direct-solution 경로를 구현한다. `ε=1`을 gas 대용으로 사용하지 않으며, 논문의 gas-energy cycle·C-PCM·FeCp+/0 보정을 그대로 재현한 결과로 부르지 않는다.
 
 ## Method별 실행 명령
 

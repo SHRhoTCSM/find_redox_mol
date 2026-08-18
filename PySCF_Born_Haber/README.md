@@ -1,97 +1,88 @@
-# GPU4PySCF Born–Haber redox project scaffold
+# GPU4PySCF Born–Haber redox workflow
 
-이 디렉터리는 direct-solvent `PySCF`와 분리된 독립 `PySCF_Born_Haber` 프로젝트 root다. 현재 구현된 것은 scientific config hard validation, task identity/DAG, 순수 Born–Haber 식과 schema다. PySCF geometry, Hessian, single-point backend는 아직 구현되지 않았으며 task의 `execute()`는 반드시 실패한다. 따라서 현재 상태를 “계산 가능” 또는 “논문 재현 완료”라고 부르면 안 된다.
+이 프로젝트는 Li+(EC)n(n=1..4) 환원 전위를 Born–Haber thermodynamic cycle로 계산하는 실행 가능한 GPU4PySCF workflow를 포함한다. 기존의 일반 task/DAG 계약은 유지하며, 현재 실제 backend가 연결된 production lane은 `run_liec_n_pcm.sh`의 pure-EC/IEF-PCM 경로다.
 
-## AS-IS
+## 계산 계약
 
-- direct `PySCF`에는 legacy/schema-v1 electronic lane과 canonical schema-v2 direct implicit-solvent lane이 있다. V2 stage 5는 solution Hessian과 RRHO/qRRHO reaction ΔG까지 계산하지만 gas energy, conformer ensemble과 기준전극 calibration은 사용하지 않는다.
-- direct의 신규 결과는 `results_v2`에 분리되지만 terminal 결과는 여전히 tag/direction latest path이고, Born–Haber cycle에 필요한 state/conformer/task DAG 저장소와 동일하지 않다.
-- 외부 참고 코드는 optimization/frequency/solvation/calibration이 한 driver에 결합되어 있고, 이 프로젝트의 목표 method와 provenance gate를 그대로 만족하지 않는다.
-- 이 `PySCF_Born_Haber`에는 strict config/schema, task role/DAG와 순수 조립식만 구현되어 있다. 실제 PySCF/CREST backend와 artifact store는 아직 없으므로 scientific task 실행은 의도적으로 hard-block된다.
+각 n과 conformer에 대해 산화 상태 Li+(EC)n(+1, singlet)와 환원 상태 Li(EC)n(0, doublet)를 각각 계산한다.
 
-## TO-BE
+1. gas `wB97X-D3BJ/def2-SVPD` geometry optimization
+2. 같은 수준의 gas Hessian 및 RRHO
+3. 최적화된 동일 geometry에서 `wB97X-D3BJ/def2-TZVPD` gas/IEF-PCM(ε=33.6) single point
+4. conformer별
+   `Gsol = Ehigh,gas + (Ehigh,PCM-Ehigh,gas) + (Glow,RRHO-Elow,gas)`
+5. 산화종과 환원종의 conformer ensemble을 독립적으로 조립
+6. `ΔGred = GRed,ens - GOx,ens`
+7. `E(vs Li/Li+) = -ΔGred/n - 1.4 V`
 
-```text
-ingest
-  -> gas_opt[state, conformer]
-       -> gas_frequency -> thermo[RRHO/qRRHO variants]
-       -> gas_sp -------\
-       -> solution_sp ---+-> solvation_pair
-thermo + gas_sp + solvation_pair
-  -> ensemble[oxidized/reduced]
-target ensembles[oxidized/reduced] ---------------------------\
-reference ensembles[oxidized/reduced]
-  -> calibration[computed_reference_cycle] -------------------+-> cycle -> validation/report
-calibration[experimental_reference, no upstream artifact] ----/
-```
+Li 기준전극 profile은 반드시 **+1.4 V**다. 과거 -1.4 V는 결과를 정확히 2.8 V 높이는 부호 오류이며 profile validator와 regression test가 이를 차단한다.
 
-Task 이름은 계산 의미를 나타내며 번호형 stage를 사용하지 않는다. gas/solution single point는 같은 gas geometry와 같은 electronic signature를 사용하고 phase만 달라야 한다.
+## SCF hard gate
 
-현재 task builder가 강제하는 것은 upstream **role과 개수**뿐이다. `ArtifactRef`에 case/state/conformer, geometry hash, method/phase signature가 아직 없으므로 같은 geometry/method인지 실제로 비교할 수 없다. 모든 `execute()`는 이 metadata와 checksum gate가 구현될 때까지 hard-block된다. `TASK_DEPENDENCIES`의 calibration edge는 두 mode의 보수적 합집합이고, 정확한 mode별 role은 `calibration_input_roles_by_mode`와 calibration builder 계약을 따른다.
+geomeTRIC이 에너지/gradient를 요청하는 모든 geometry에서 다음 순서를 실행한다.
 
-## 지원 범위
+- 물리적인 unshifted SCF
+- 실패 시 level shift 0.2 Ha, damping 0.2, DIIS 12, max cycle 150으로 같은 geometry 즉시 재시도
+- 안정화 재시도가 수렴해도 level shift/damping을 제거한 cleanup SCF를 다시 수렴
+- 위 과정이 모두 성공한 뒤에만 nuclear gradient 계산
 
-사용자가 요청한 다음 두 method family만 template에 둔다.
+재시도가 실패하면 그 geometry에서 gradient를 만들지 않고 작업을 즉시 실패 처리한다. 최종 SP, Hessian, population/cube도 수렴 SCF만 소비한다.
 
-- `wB97X-D3BJ/def2-SVPD` geometry/frequency + `wB97X-D3BJ/def2-TZVPD` energy
-- `B3LYP/6-311++G(d,p)` geometry/frequency/energy
+## 입력 conformer
 
-이름이 유사한 다른 composite method를 자동 치환하지 않는다. 특히 참고 PDF에서 언급된 `wB97X-3c`를 채택하거나 이 template에 전달하지 않는다.
+기본 runner는 아래 세 successful stage-1 JSON의 `input_xyz_path`를 사용한다.
 
-## config 원칙
+- `SSIP_000000_0002.opt_q.json`
+- `SSIP_000020_0000.opt_q.json`
+- `SSIP_000020_0002.opt_q.json`
 
-`profiles/*.template.json`은 실행 config가 아니다. 다음 항목은 default 없이 모두 명시해야 한다.
+각 구조에서 Li–carbonyl-O 거리가 가까운 EC n개를 유지해 n=1,2,3,4 구조를 만들므로 총 12개 job(각 n당 conformer 3개)이 생성된다. fragment coverage, EC topology, source status/checksum과 formula를 fail-closed로 검증한다.
 
-- case/structure provenance와 Ox/Red `charge`, `spin_2s`, `n_electrons`
-- geometry/frequency/energy별 XC, basis, dispersion, grid, SCF, density fitting
-- 실제 gas와 SMD/PCM 종류 및 전체 descriptor/cavity parameter
-- conformer source/sampling phase/window/dedup/최소 retained 수
-- T/P, RRHO 또는 qRRHO implementation, damping exponent, rotor inertia, frequency scale, numerical cutoff, qRRHO reference frequencies, standard state
-- reference scale, source, equation과 computed/experimental calibration 방식
-- CPU/GPU, environment reuse policy, Hessian derivative mode 및 finite-difference 선택 시 displacement(bohr)
-
-누락/null/`__REQUIRED__`는 `ConfigError`다. `epsilon=1` continuum를 gas로 해석하는 경로도 구현하지 않는다.
-
-## 현재 실행 가능한 명령
-
-패키지를 설치한 뒤 또는 `PYTHONPATH=src`에서 다음 inspection 명령만 사용한다.
+## 실행
 
 ```bash
-python -m born_haber.cli show-dag
-python -m born_haber.cli validate-config path/to/completed-config.json
+cd /home/rhosh/find_redox_mol/PySCF_Born_Haber
+bash run_liec_n_pcm.sh
+```
+
+주요 override:
+
+```bash
+MAX_PARALLEL=1 DEVICE=gpu FORCE=0 \
+PYTHON_BIN=python bash run_liec_n_pcm.sh /path/to/run_root
+```
+
+`FORCE=0`은 input/profile/artifact checksum이 모두 맞는 성공 결과만 재사용한다. profile이나 입력이 달라진 stale 결과는 재사용하지 않는다. reference 오차를 강제로 gate하려면 `STRICT_REFERENCE_TOLERANCE_V=...`를 명시한다. 구조와 calibration scheme이 공개 reference와 정확히 같지 않으므로 기본 비교는 diagnostic이다.
+
+## radical 결과
+
+각 최종 환원종의 high-level PCM UKS 결과에서 다음을 저장한다.
+
+- atom/fragment별 symmetric Löwdin spin population JSON
+- dominant radical fragment와 delocalized/ambiguous 판정
+- alpha SOMO cube
+- spin-density(ρα−ρβ) cube와 적분 진단
+- fragment spin SVG
+- cube 확인용 VMD script
+
+결과는 `n*/conformer_*/reduced/radical_analysis/` 아래에 저장되고, 전체 radical assignment는 `summary/liec_n_summary.json`에 모인다.
+
+## reference 검증 결과
+
+`collect-liec`은 12개 job의 SCF/geometry/frequency/checksum gate를 먼저 검증한 다음 다음 파일을 만든다.
+
+- `summary/liec_n_summary.json`
+- `summary/liec_n_potentials.csv`
+- `summary/liec_n_reference_comparison.svg`
+
+비교 대상 C-PCM reference는 n=1..4에 대해 0.58, 0.43, 0.12, 0.04 V vs Li다. reference는 공개 exact geometry가 없고 FeCp+/0 calibration을 사용하므로, 요청된 +1.4 V Li constant 결과와의 비교는 exact reproduction이 아니라 model/calibration sensitivity 확인이다. reference가 ZPE/entropy를 생략했기 때문에 electronic Born–Haber 값을 주 비교량으로 사용하고 RRHO 결과도 함께 기록한다.
+
+## 검사 명령
+
+```bash
+PYTHONPATH=src python -m born_haber.cli validate-liec-profile profiles/liec_pcm_33p6.json
+PYTHONPATH=src python -m born_haber.cli show-dag
 python -m unittest discover -s tests -v
 ```
 
-`run`, `gas-opt`, `frequency` 같은 scientific execution CLI는 backend와 validation gate가 구현되기 전까지 제공하지 않는다.
-
-## TO-BE 결과 저장 계약 — 아직 구현되지 않음
-
-아래 layout은 목표 저장소 설계이며 현재 디렉터리 생성, attempt lifecycle, atomic artifact commit, catalog 또는 resume 기능은 구현되어 있지 않다.
-
-```text
-inputs/{cases,structures,sources}/
-runs/<run_id>/{run-manifest.json,resolved-config.json,commands.jsonl,events.jsonl}
-attempts/<task_type>/<task_id>/<attempt_id>/{attempt.json,stdout.log,stderr.log,work/}
-artifacts/<task_type>/<artifact_id>/{result.json,checksums.json,COMPLETE,files/}
-index/catalog.sqlite
-reports/<validation_id>/
-```
-
-- 구현 후 `task_id`는 task type, scientific config, upstream artifact IDs의 canonical hash가 된다.
-- 구현 후 `attempt_id`는 동일 task의 독립 실행을 나타낸다.
-- 구현 후 `artifact_id`는 성공 result와 output checksum을 검증한 뒤에만 생성한다.
-- failed/interrupted/running attempt를 resume하지 않는 정책도 아직 저장 backend에서 구현해야 한다.
-- direct project의 energy/result를 이 store에 자동 import하지 않는 정책을 유지한다. 원 seed structure만 source path와 SHA-256을 가진 명시적 `ingest` input으로 허용할 예정이다.
-
-## 코드 지도
-
-- `src/born_haber/config.py`: 모든 과학 선택의 fail-closed validator
-- `src/born_haber/dag.py`: 보수적 static task-type 순서와 mode별 calibration role 계약
-- `src/born_haber/tasks/`: immutable task specification, role/cardinality validator와 미구현 execution hard-block
-- `src/born_haber/energy.py`: 순수 식, 부호, standard-state와 ensemble helper
-- `src/born_haber/provenance.py`: canonical hash와 atomic JSON helper
-- `schemas/`: machine-readable input/result/cycle 계약
-- `profiles/`: 반드시 사용자가 완성해야 하는 method template
-- `tests/`: PySCF 없이 실행 가능한 순수 unit test
-
-문서 책임은 `protocol.md`(normative 계산 정의), `decision-log.md`(이유), `validation.md`(gate/금지), `test-set.md`(데이터 provenance), `plan.md`(미구현 작업)로 분리한다.
+일반 DAG의 모든 추상 task `execute()`가 구현된 것은 아니다. 실행 보장 범위는 이 문서에 명시한 pure-EC runner이며, 다른 분자/solvent/reference로 확장할 때는 해당 task metadata compatibility gate를 추가해야 한다.

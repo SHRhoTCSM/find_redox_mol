@@ -5,7 +5,7 @@
   "electron_count": 1,
   "reference_electrode": {
     "label": "Li/Li+ (traditional vacuum-based constant convention, 1.4 V)",
-    "absolute_potential_V": -1.4,
+    "absolute_potential_V": 1.4,
     "potential_zero": "electron_at_rest_in_vacuum"
   },
   "applicability": {
@@ -38,6 +38,6 @@
     "citation": "Borodin, O.; Behl, W.; Jow, T. R. Oxidative Stability and Initial Decomposition Reactions of Carbonate, Sulfone, and Alkyl Phosphate-Based Electrolytes. J. Phys. Chem. C 2013, 117 (17), 8661-8682.",
     "locator": "Section on computed reduction/oxidation potentials referenced to Li/Li+ via a constant vacuum-based shift; DOI 10.1021/jp400527c",
     "value_origin": "literature_convention_constant_not_case_specific_calculation",
-    "notes": "Traditional constant vacuum-based Li/Li+ reference of 1.4 V, as used by Borodin et al. 2013/2014, Delp et al. 2016, and Gibson/Pfaendtner/Mundy 2021. This is the SAME convention that the benchmark target paper (Dajnowicz et al., ChemRxiv 2025, DOI 10.26434/chemrxiv-2025-ndqzk-v2, main text p.16 'Reduction potentials versus Li/Li+ via ferrocenium/ferrocene') explicitly departs from in favor of an FeCp+/0 experimental-calibration scheme (Eref(FeCp+/0)=3.25 V vs Li/Li+, O'Laoire et al. 2009; plus a method-specific gas-phase IP correction, Rudshteyn et al. 2022). Per explicit project decision, THIS pipeline uses the simpler constant-1.4V convention for its own IEF-PCM(eps=33.6) calculations rather than reproducing the paper's FeCp+/0 calibration; the benchmark_cases.csv reference_value column is left untouched (paper-original values), so any comparison is a solvent-model/calibration-scheme sensitivity check, not an exact reproduction (already flagged by benchmark_cases.csv match_level=relative_model_sensitivity_only). Sign derivation: redox_reference.py calibrate_reaction_delta_g() computes E(vs ref) = -DeltaG/n - absolute_potential_V for reduction; to reproduce the common statement 'add 1.4 V to the vacuum-referenced computed potential', absolute_potential_V must be -1.4."
+    "notes": "Traditional constant vacuum-based Li/Li+ absolute reference potential of +1.4 V. The benchmark target paper instead uses an FeCp+/0 experimental-calibration scheme, so comparisons remain model/calibration sensitivity checks rather than exact reproductions. Sign contract: redox_reference.py computes E(vs Li/Li+) = -DeltaG_reduction/n - E_abs(Li/Li+); therefore E_abs(Li/Li+) must be +1.4 V. The former -1.4 value added 1.4 V instead of subtracting it and shifted every reported reduction potential upward by exactly 2.8 V."
   }
 }

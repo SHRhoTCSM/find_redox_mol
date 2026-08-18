@@ -55,3 +55,9 @@
 - analytic Hessian의 D3BJ derivative 검증과 numerical fallback
 
 결정 전에는 template의 해당 필드를 null/`__REQUIRED__`로 유지한다.
+
+## 2026-08-18 — pure-EC 실행 lane과 Li 부호
+
+**결정:** pure-EC 검증 lane은 gas SVPD optimization/frequency, same-geometry TZVPD gas/IEF-PCM SP, Ox/Red conformer ensemble을 사용한다. Li/Li+ absolute constant는 +1.4 V로 고정한다.
+
+**이유:** 구현식 `E=-ΔGred/n-Eabs(ref)`에서 -1.4 V를 넣으면 +1.4 V를 더해 결과가 정확히 2.8 V 높아진다. reference calibration 차이는 diagnostic comparison metadata에 기록한다.

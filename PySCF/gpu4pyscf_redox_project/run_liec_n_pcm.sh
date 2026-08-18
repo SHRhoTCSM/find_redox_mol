@@ -4,21 +4,13 @@ set -euo pipefail
 # Li+(EC)_n (n=1..4) IEF-PCM(eps=33.6) redox-potential screening.
 # Background/decisions: see plan_Li_EC_n.md (this project directory).
 #
-# Structural design (plan_Li_EC_n.md section 11):
-#   n=4         : inputs/liec_n_pcm/n4_source/LiEC4_source.json (real structure
-#                 that converged on the remote server at pcm_eps=18.5, tag
-#                 SSIP_000000_0002).
-#   n=1,2,3     : hand-derived from the SAME LiEC4_source coordinates by
-#                 dropping the farthest-coordinating EC fragment(s), ranked by
-#                 ascending Li-to-carbonyl-O distance (same canonical-nested
-#                 convention as validation_test_ami.py's prepare(), but computed
-#                 directly since that tool only accepts a Li+(EC)5 source).
-#   n=5         : out of scope for this script (see plan_Li_EC_n.md section 7 --
-#                 the only available n=5 seed came from a non-convergent remote
-#                 stage1 attempt and was deliberately dropped).
-# All four compositions are re-optimized from scratch by *this* pipeline's own
-# stage1 at eps=33.6/max_geometry_steps=100, independent of whatever settings
-# produced the LiEC4_source input coordinates.
+# Structural design:
+#   Three independent, successful remote stage-1 JSONs are used as conformer
+#   sources.  Their *input_xyz_path* structures are read at runtime.  For each
+#   source, scripts/prepare_liec_n_conformers.py retains the n closest EC
+#   fragments by Li--carbonyl-O distance for n=1..4.  This gives 3 conformers
+#   per n (12 jobs total) with collision-free tags and result directories.
+#   Every generated structure is re-optimized from scratch at eps=33.6.
 #
 # This script calls schema-v2 stage scripts directly (not run_redox_pipeline_v2.py,
 # which hardcodes max_geometry_steps=200). It must run where GPU4PySCF/PySCF and a
@@ -28,6 +20,8 @@ set -euo pipefail
 #   bash run_liec_n_pcm.sh [PROJECT_ROOT]
 #
 # Key env overrides (all optional, defaults shown):
+#   SOURCE_STAGE1_JSONS="/path/a.opt_q.json /path/b.opt_q.json /path/c.opt_q.json"
+#                                                   # exactly three
 #   OPT_XC=wb97x-d3bj OPT_BASIS=def2-svpd        # stage1 geometry-optimization level
 #   FINAL_XC=wb97x-d3bj FINAL_BASIS=def2-tzvpd   # stage2+ single-point level (paper-matching basis)
 #   PCM_METHOD=IEF-PCM PCM_EPS=33.6 PCM_LEBEDEV_ORDER=29
@@ -35,9 +29,11 @@ set -euo pipefail
 #   DIRECTION=reduction THERMAL_MODEL=both
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
 #   RUN_STAGE3=1                                  # set to 0 to skip the diagnostic vertical stage3 run
+#   RUN_RADICAL_ANALYSIS=1 CUBE_RESOLUTION_BOHR=0.25 CUBE_MARGIN_BOHR=5.0
+#   RADICAL_LOCALIZATION_THRESHOLD=0.55 RADICAL_LOCALIZATION_MARGIN=0.15
 #   CUDA_COMPAT=/usr/local/cuda-12.8/compat       # set empty to disable; same default as run_redox_pipeline.py
-#   FORCE=0                                        # set to 1 to re-run every stage even if a *.json with
-#                                                   # status=success already exists (default: skip it)
+#   MAX_PARALLEL=1                                 # simultaneous GPU jobs; raise only when resources allow
+#   FORCE=1                                        # default: regenerate inputs and recompute all stages/caches
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
@@ -74,21 +70,66 @@ DIRECTION="${DIRECTION:-reduction}"
 THERMAL_MODEL="${THERMAL_MODEL:-both}"
 REFERENCE_PROFILE_JSON="${REFERENCE_PROFILE_JSON:-profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json}"
 RUN_STAGE3="${RUN_STAGE3:-1}"
-FORCE="${FORCE:-0}"
+RUN_RADICAL_ANALYSIS="${RUN_RADICAL_ANALYSIS:-1}"
+CUBE_RESOLUTION_BOHR="${CUBE_RESOLUTION_BOHR:-0.25}"
+CUBE_MARGIN_BOHR="${CUBE_MARGIN_BOHR:-5.0}"
+RADICAL_LOCALIZATION_THRESHOLD="${RADICAL_LOCALIZATION_THRESHOLD:-0.55}"
+RADICAL_LOCALIZATION_MARGIN="${RADICAL_LOCALIZATION_MARGIN:-0.15}"
+FORCE="${FORCE:-1}"
+MAX_PARALLEL="${MAX_PARALLEL:-1}"
+
+if ! [[ "${MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MAX_PARALLEL must be a positive integer; got: ${MAX_PARALLEL}" >&2
+  exit 2
+fi
+
+DEFAULT_SOURCE_STAGE1_JSONS=(
+  "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/json/SSIP_000000_0002.opt_q.json"
+  "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/json/SSIP_000020_0000.opt_q.json"
+  "/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/pure_EC/3.00A_Li/results_stage1/json/SSIP_000020_0002.opt_q.json"
+)
+if [[ -n "${SOURCE_STAGE1_JSONS:-}" ]]; then
+  # Deliberately shell-split: remote Linux paths supplied here must not contain whitespace.
+  read -r -a SOURCE_JSONS <<<"${SOURCE_STAGE1_JSONS}"
+else
+  SOURCE_JSONS=("${DEFAULT_SOURCE_STAGE1_JSONS[@]}")
+fi
+SOURCE_COUNT="${#SOURCE_JSONS[@]}"
+if [[ "${SOURCE_COUNT}" -ne 3 ]]; then
+  echo "SOURCE_STAGE1_JSONS must contain exactly three sources; got ${SOURCE_COUNT}" >&2
+  exit 2
+fi
 
 mkdir -p "${PROJECT_ROOT}"
 
-declare -A METADATA_JSON
-METADATA_JSON[1]="inputs/liec_n_pcm/n1_source/LiEC1_source.json"
-METADATA_JSON[2]="inputs/liec_n_pcm/n2_source/LiEC2_source.json"
-METADATA_JSON[3]="inputs/liec_n_pcm/n3_source/LiEC3_source.json"
-METADATA_JSON[4]="inputs/liec_n_pcm/n4_source/LiEC4_source.json"
-# Tags equal each metadata JSON's "tag" field (see inputs/liec_n_pcm/*/*.json).
-declare -A TAG
-TAG[1]="LiEC1_source"
-TAG[2]="LiEC2_source"
-TAG[3]="LiEC3_source"
-TAG[4]="LiEC4_source"
+# Regenerate the deterministic self-contained metadata/XYZ pairs even for a
+# FORCE=0 resume; unchanged inputs retain identical content hashes.
+PREPARED_INPUT_ROOT="${PROJECT_ROOT}/prepared_inputs"
+PREPARE_ARGS=(
+  --output-root "${PREPARED_INPUT_ROOT}"
+  --expected-source-count "${SOURCE_COUNT}"
+  --force
+)
+for source_json in "${SOURCE_JSONS[@]}"; do
+  PREPARE_ARGS+=(--source-stage1-json "${source_json}")
+done
+"${PYTHON_BIN}" scripts/prepare_liec_n_conformers.py "${PREPARE_ARGS[@]}"
+PREPARED_MANIFEST="${PREPARED_INPUT_ROOT}/manifest.json"
+
+# Fields: n, conformer_index, tag, metadata_json.  Paths are absolute and tabs
+# are safe because source paths containing whitespace were rejected above.
+mapfile -t JOB_ROWS < <("${PYTHON_BIN}" -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    manifest = json.load(handle)
+for job in sorted(manifest["jobs"], key=lambda item: (item["n"], item["conformer_index"])):
+    print("\t".join((str(job["n"]), str(job["conformer_index"]), job["tag"], job["metadata_json"])))
+' "${PREPARED_MANIFEST}")
+EXPECTED_JOB_COUNT="$((4 * SOURCE_COUNT))"
+if [[ "${#JOB_ROWS[@]}" -ne "${EXPECTED_JOB_COUNT}" ]]; then
+  echo "Prepared manifest must contain exactly ${EXPECTED_JOB_COUNT} jobs; got ${#JOB_ROWS[@]}" >&2
+  exit 2
+fi
 
 # Prints nothing; exit 0 if $1 is an existing JSON file with "status":"success".
 stage_output_ok() {
@@ -107,15 +148,16 @@ sys.exit(0 if data.get("status") == "success" else 1)
 # --- stage1 -> stage2 -> (stage3 diagnostic) -> stage4 -> stage5, per n -----
 # Re-running this script skips any stage whose expected output JSON already
 # has "status":"success" (set FORCE=1 to always re-run and overwrite).
-run_one_n() {
+run_one_conformer() {
   local n="$1"
-  local metadata_json="$2"
-  local tag="${TAG[${n}]}"
-  local out="${PROJECT_ROOT}/n${n}"
+  local conformer_index="$2"
+  local tag="$3"
+  local metadata_json="$4"
+  local out="${PROJECT_ROOT}/n${n}/conformer_$(printf '%02d' "${conformer_index}")"
   mkdir -p "${out}"
   local log="${out}/run.log"
   {
-    echo "[n=${n}] metadata_json=${metadata_json} tag=${tag}"
+    echo "[n=${n} conformer=${conformer_index}] metadata_json=${metadata_json} tag=${tag}"
 
     opt_json="${out}/results_stage1/json/${tag}.opt_q.json"
     if [[ "${FORCE}" != "1" ]] && stage_output_ok "${opt_json}"; then
@@ -164,7 +206,22 @@ run_one_n() {
     fi
 
     adiabatic_json="${out}/results_stage4/${DIRECTION}/json/${tag}.adiabatic_${DIRECTION}.json"
-    if [[ "${FORCE}" != "1" ]] && stage_output_ok "${adiabatic_json}"; then
+    radical_root="${out}/results_stage4/${DIRECTION}/radical_analysis"
+    radical_json="${radical_root}/json/${tag}.radical_analysis.json"
+    local -a radical_stage4_args=()
+    if [[ "${RUN_RADICAL_ANALYSIS}" == "1" ]]; then
+      radical_stage4_args+=(
+        --save-radical-analysis
+        --radical-output-dir "${radical_root}"
+        --radical-cube-resolution-bohr "${CUBE_RESOLUTION_BOHR}"
+        --radical-cube-margin-bohr "${CUBE_MARGIN_BOHR}"
+        --radical-localization-threshold "${RADICAL_LOCALIZATION_THRESHOLD}"
+        --radical-localization-margin "${RADICAL_LOCALIZATION_MARGIN}"
+      )
+    fi
+    if [[ "${FORCE}" != "1" ]] \
+      && stage_output_ok "${adiabatic_json}" \
+      && { [[ "${RUN_RADICAL_ANALYSIS}" != "1" ]] || stage_output_ok "${radical_json}"; }; then
       echo "[n=${n}] stage4 already succeeded, skipping (${adiabatic_json})"
     else
       echo "[n=${n}] stage4 adiabatic_relaxation (${DIRECTION})"
@@ -174,8 +231,10 @@ run_one_n() {
         --output-dir "${out}/results_stage4" \
         --device "${DEVICE}" \
         --opt-level low \
+        --xc "${OPT_XC}" --basis "${OPT_BASIS}" \
         --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
-        --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}"
+        --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
+        "${radical_stage4_args[@]}"
     fi
 
     stage5_json="${out}/results_stage5/${DIRECTION}/json/${tag}.direct_solution_${DIRECTION}.json"
@@ -183,6 +242,11 @@ run_one_n() {
       echo "[n=${n}] stage5 already succeeded, skipping (${stage5_json})"
     else
       echo "[n=${n}] stage5 direct_solution_thermochemistry"
+      local -a stage5_force_args=()
+      if [[ "${FORCE}" == "1" ]]; then
+        # Stage 5 has state-level caches below its top-level output JSON.
+        stage5_force_args+=(--force-state-recompute)
+      fi
       "${PYTHON_BIN}" scripts/stage5_direct_solution_thermochemistry.py \
         "${frontier_json}" "${adiabatic_json}" \
         --reference-profile-json "${REFERENCE_PROFILE_JSON}" \
@@ -190,23 +254,29 @@ run_one_n() {
         --thermal-model "${THERMAL_MODEL}" \
         --thermal-phase pcm \
         --output-dir "${out}/results_stage5" \
-        --device "${DEVICE}"
+        --device "${DEVICE}" \
+        "${stage5_force_args[@]}"
     fi
 
     echo "[n=${n}] done"
   } >"${log}" 2>&1
 }
 
-pids=()
-for n in 1 2 3 4; do
-  run_one_n "${n}" "${METADATA_JSON[${n}]}" &
-  pids+=("$!")
-done
-
 status=0
-for pid in "${pids[@]}"; do
+active_pids=()
+for row in "${JOB_ROWS[@]}"; do
+  IFS=$'\t' read -r n conformer_index tag metadata_json <<<"${row}"
+  run_one_conformer "${n}" "${conformer_index}" "${tag}" "${metadata_json}" &
+  active_pids+=("$!")
+  if [[ "${#active_pids[@]}" -ge "${MAX_PARALLEL}" ]]; then
+    wait "${active_pids[0]}" || status=1
+    active_pids=("${active_pids[@]:1}")
+  fi
+done
+for pid in "${active_pids[@]}"; do
   wait "${pid}" || status=1
 done
 
-echo "All n=1..4 runs finished (exit status ${status}). Per-n logs: ${PROJECT_ROOT}/n*/run.log"
+echo "All ${EXPECTED_JOB_COUNT} Li+(EC)n conformer runs finished (exit status ${status})."
+echo "Per-job logs: ${PROJECT_ROOT}/n*/conformer_*/run.log"
 exit "${status}"

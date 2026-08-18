@@ -87,3 +87,9 @@ checksums가 있어야 한다. solvation pair, ensemble, calibration, cycle exec
 필드를 실제 upstream result에서 읽어 비교하고 불일치·누락·extra edge를 모두
 hard-fail해야 한다. 이 validator와 end-to-end negative test 없이는 `execute()` stub을
 해제하지 않는다.
+
+## pure-EC runner validation
+
+pure-EC runner는 12개(n=1..4 × conformer 3) 결과가 모두 성공하고 geometry-gradient SCF gate, 최종 SCF, Hessian/minimum, same-geometry, checksum과 radical-artifact gate를 통과한 뒤에만 ensemble과 potential을 만든다. 과거 Li 부호와 정확히 2.8 V 차이가 나는 regression도 결과 JSON에 저장한다.
+
+C-PCM reference 0.58/0.43/0.12/0.04 V는 공개 exact geometry가 없고 FeCp+/0 calibration을 쓰므로 기본 판정은 model/calibration sensitivity다. strict numerical gate는 `STRICT_REFERENCE_TOLERANCE_V`를 명시할 때만 활성화한다.

@@ -76,3 +76,9 @@ E_t=E_{ref,exp}-\frac{\Delta G_{red,t}}{n_t}+\frac{\Delta G_{red,ref}}{n_r}
 SCF/optimization/stability/frequency/fragment integrity, gas–solution pair signature, output checksum 중 하나라도 실패하면 downstream ensemble이나 potential을 생성하지 않는다.
 
 현재 scaffold는 role과 cardinality만 build 시점에 검사한다. `ArtifactRef`가 계산 metadata를 담지 않으므로 gas/solution 동일 geometry, method/phase compatibility, ensemble triplet 대응, calibration/reference 조건은 아직 검사할 수 없다. 이 조건을 통과했다고 가정해서는 안 되며, metadata schema와 validator가 구현될 때까지 모든 scientific `execute()`가 실패하는 것이 현재 normative 동작이다.
+
+## Executable pure-EC lane (2026-08-18)
+
+`run_liec_n_pcm.sh`는 Ox=Li+(EC)n(+1, singlet), Red=Li(EC)n(0, doublet)에 대해 gas SVPD optimization/frequency와 동일 gas geometry의 TZVPD gas/IEF-PCM(ε=33.6) SP를 실행한다. 모든 geometry gradient 직전에 SCF를 검사하고, 미수렴 시 같은 geometry에서 stabilized retry와 unshifted cleanup을 마친 뒤에만 gradient를 허용한다.
+
+Li 기준식은 `E(vs Li/Li+)=-ΔGred/n-1.4 V`다. 최종 환원종의 Löwdin spin population, alpha SOMO cube, spin-density cube와 radical-fragment 판정은 같은 high-level PCM UKS density에서 생성한다.

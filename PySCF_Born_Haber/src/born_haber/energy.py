@@ -121,6 +121,24 @@ def reduction_delta_g_eV(reduced_ensemble_g_eV: float, oxidized_ensemble_g_eV: f
     )
 
 
+def absolute_reference_reduction_potential_V(
+    delta_g_red_eV: float,
+    n_electrons: int,
+    absolute_reference_potential_V: float,
+) -> float:
+    """Return ``E(vs reference) = -DeltaG_red/n - E_abs(reference)``.
+
+    The traditional Li/Li+ constant is **+1.4 V**. Passing -1.4 V adds rather
+    than subtracts the offset and shifts every potential upward by 2.8 V.
+    """
+    if isinstance(n_electrons, bool) or not isinstance(n_electrons, int) or n_electrons <= 0:
+        raise ValueError("n_electrons must be a positive integer")
+    return (
+        -_finite(delta_g_red_eV, "delta_g_red_eV") / n_electrons
+        - _finite(absolute_reference_potential_V, "absolute_reference_potential_V")
+    )
+
+
 def relative_reduction_potential_V(
     target_delta_g_red_eV: float,
     target_n_electrons: int,

@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from radical_analysis import analyze_converged_radical
 from redox_common import (
     HARTREE2EV,
     OPT_SETTINGS,
@@ -63,6 +64,12 @@ def adiabatic_relaxation(
     xc: Optional[str] = None,
     basis: Optional[str] = None,
     allow_extreme_charge: bool = False,
+    save_radical_analysis: bool = False,
+    radical_output_dir: Optional[str] = None,
+    radical_cube_resolution_bohr: float = 0.25,
+    radical_cube_margin_bohr: float = 5.0,
+    radical_localization_threshold: float = 0.55,
+    radical_localization_margin: float = 0.15,
 ) -> Dict[str, Any]:
     if direction not in {"reduction", "oxidation"}:
         raise ValueError("direction must be 'reduction' or 'oxidation'")
@@ -241,6 +248,10 @@ def adiabatic_relaxation(
             pcm_lebedev_order=final_settings.get("pcm_lebedev_order"),
         )
         target_energy, scf_summary = run_scf_with_retry(mf_sp)
+        if not bool(getattr(mf_sp, "converged", False)):
+            raise RuntimeError(
+                "Final target-state SCF is unconverged; radical artifacts cannot be exported."
+            )
         reference_energy = float(frontier_result["reference_energy_hartree"])
         reaction_delta_e = (target_energy - reference_energy) * HARTREE2EV
         if direction == "reduction":
@@ -251,6 +262,85 @@ def adiabatic_relaxation(
             alias_name = "adiabatic_ip_eV"
             alias_value = reaction_delta_e
             quantity = "adiabatic_electronic_ip"
+
+        radical_analysis_summary: Optional[Dict[str, Any]] = None
+        if save_radical_analysis:
+            if int(target_state["spin"]) == 0:
+                radical_analysis_summary = {
+                    "status": "skipped",
+                    "reason": (
+                        "Target state has spin=0; there is no net-spin radical to assign."
+                    ),
+                }
+            else:
+                analysis_root = (
+                    Path(radical_output_dir).expanduser().resolve()
+                    if radical_output_dir is not None
+                    else layout["root"] / "radical_analysis"
+                )
+                radical_result = analyze_converged_radical(
+                    mf_sp,
+                    frontier_result.get("fragments", []),
+                    analysis_root,
+                    tag,
+                    xyz_path=xyz_path,
+                    direction=direction,
+                    cube_resolution_bohr=radical_cube_resolution_bohr,
+                    cube_margin_bohr=radical_cube_margin_bohr,
+                    localization_threshold=radical_localization_threshold,
+                    localization_margin=radical_localization_margin,
+                    write_cubes=True,
+                    provenance={
+                        "execution_mode": "stage4_in_process_final_scf_reuse",
+                        "input_frontier_json": str(Path(frontier_json).resolve()),
+                        "input_frontier_json_sha256": file_sha256(frontier_json),
+                        "relaxed_geometry_sha256": relaxed_hash,
+                        "target_state": target_state,
+                        "method": final_settings,
+                        "method_signature": final_signature,
+                        "target_energy_hartree": float(target_energy),
+                        "scf": scf_summary,
+                        "spin_square": spin_square_summary(mf_sp),
+                        "device": device,
+                        "source_sp_log_path": str(sp_log_path.resolve()),
+                    },
+                )
+                assignment = radical_result["radical_fragment_assignment"]
+                primary_assignment = radical_result.get(
+                    "standard_lowdin_primary_assignment", assignment
+                )
+                meta_crosscheck = radical_result.get("population_crosschecks", {}).get(
+                    "meta_lowdin", {}
+                )
+                meta_assignment = meta_crosscheck.get(
+                    "radical_fragment_assignment", {}
+                )
+                radical_analysis_summary = {
+                    "status": str(radical_result["status"]),
+                    "analysis_json_path": str(radical_result["analysis_json_path"]),
+                    "classification": assignment.get("classification"),
+                    "confidence": assignment.get("confidence"),
+                    "dominant_radical_fragment": assignment.get(
+                        "dominant_radical_fragment"
+                    ),
+                    "spin_density_cube": radical_result.get("spin_density_cube"),
+                    "somo_cubes": radical_result.get("somo_cubes", []),
+                    "visualization": radical_result.get("visualization"),
+                    "population_method": "standard_symmetric_lowdin_primary",
+                    "primary_standard_lowdin_classification": primary_assignment.get(
+                        "classification"
+                    ),
+                    "meta_lowdin_crosscheck_status": meta_crosscheck.get("status"),
+                    "meta_lowdin_crosscheck_classification": meta_assignment.get(
+                        "classification"
+                    ),
+                    "standard_meta_lowdin_agreement": radical_result.get(
+                        "lowdin_method_agreement"
+                    ),
+                    "meta_lowdin_conservative_veto_applied": assignment.get(
+                        "meta_lowdin_conservative_veto_applied"
+                    ),
+                }
 
         result: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION_V2,
@@ -291,6 +381,8 @@ def adiabatic_relaxation(
             ),
             "scf": scf_summary,
             "spin_square": spin_square_summary(mf_sp),
+            "radical_analysis_requested": bool(save_radical_analysis),
+            "radical_analysis": radical_analysis_summary,
             "phase": str(final_settings["phase"]),
             "solvent_model": str(final_settings["solvent_model"]),
             "separate_solvation_free_energy_added": False,
@@ -343,6 +435,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pcm-lebedev-order", type=int, default=None)
     parser.add_argument("--no-trajectory", action="store_true")
     parser.add_argument("--allow-extreme-charge", action="store_true")
+    parser.add_argument(
+        "--save-radical-analysis",
+        action="store_true",
+        help=(
+            "Reuse the converged final SCF to save primary standard-Loewdin and "
+            "cross-check meta-Loewdin spin/SOMO populations, SOMO and spin-density "
+            "cubes, SVG, and a PyMOL script."
+        ),
+    )
+    parser.add_argument(
+        "--radical-output-dir",
+        default=None,
+        help=(
+            "Artifact root; default is <stage4>/<direction>/radical_analysis."
+        ),
+    )
+    parser.add_argument("--radical-cube-resolution-bohr", type=float, default=0.25)
+    parser.add_argument("--radical-cube-margin-bohr", type=float, default=5.0)
+    parser.add_argument("--radical-localization-threshold", type=float, default=0.55)
+    parser.add_argument("--radical-localization-margin", type=float, default=0.15)
     return parser
 
 
@@ -366,6 +478,12 @@ def main() -> None:
         xc=args.xc,
         basis=args.basis,
         allow_extreme_charge=args.allow_extreme_charge,
+        save_radical_analysis=args.save_radical_analysis,
+        radical_output_dir=args.radical_output_dir,
+        radical_cube_resolution_bohr=args.radical_cube_resolution_bohr,
+        radical_cube_margin_bohr=args.radical_cube_margin_bohr,
+        radical_localization_threshold=args.radical_localization_threshold,
+        radical_localization_margin=args.radical_localization_margin,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

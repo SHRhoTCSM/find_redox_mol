@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from copy import deepcopy
 from pathlib import Path
@@ -338,6 +339,23 @@ def test_reference_profile_and_direction_sign_equations() -> None:
     assert reduction["electrode_potential_V_by_model"]["qrrho"] == -2.0
     assert oxidation["candidate_absolute_potential_V_by_model"]["qrrho"] == 6.0
     assert oxidation["electrode_potential_V_by_model"]["qrrho"] == 2.0
+
+
+@pytest.mark.unit
+def test_shipped_li_reference_profile_subtracts_positive_1p4_volts() -> None:
+    profile_path = (
+        Path(stage5_v2.__file__).resolve().parents[1]
+        / "profiles"
+        / "reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json"
+    )
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    assert profile["reference_electrode"]["absolute_potential_V"] == 1.4
+
+    calibrated = calibrate_reaction_delta_g(
+        {"electronic": -2.0}, direction="reduction", profile=profile
+    )
+    assert calibrated["candidate_absolute_potential_V_by_model"]["electronic"] == 2.0
+    assert calibrated["electrode_potential_V_by_model"]["electronic"] == pytest.approx(0.6)
 
 
 @pytest.mark.unit

@@ -1,4 +1,14 @@
-# Plan: Li+(EC)_n (n=1-5) IEF-PCM(33.6) redox potential 계산 및 benchmark 비교
+# Plan: Li+(EC)_n (n=1-4) IEF-PCM(33.6) direct-solution 디버깅
+
+> **2026-08-18 현재 구현:** 아래의 초기 조사 기록 중 single-seed/n=5 설계는
+> 이력 보존용이며 더 이상 실행 계약이 아니다. `run_liec_n_pcm.sh`는 사용자가
+> 지정한 성공 stage-1 JSON 3개의 `input_xyz_path`에서 각각 n=1..4를 만들고,
+> 총 12개 conformer를 독립적으로 다시 최적화한다. 모든 geometry point에는
+> SCF convergence gate를 적용하며, 최종 환원종에는 primary standard Löwdin과
+> meta-Löwdin cross-check spin/SOMO, spin-density cube 및 radical-fragment 분석을 남긴다. `FORCE=1`이
+> 기본이며 stage5의 state cache도 강제로 재계산한다. Li/Li+ 절대 기준전위는
+> 코드 식 `E(vs Li)=-ΔG-E_abs(Li)`에 맞는 **+1.4 V**이다. 예전 -1.4 V는
+> 결과를 정확히 +2.8 V 과대 이동시킨 부호 오류였다.
 
 ## 0. 결론 요약
 
@@ -100,7 +110,7 @@ Step E: benchmark_cases.csv의 pcm_smd_liec{1..4}_cpcm.reference_value 와 대�
    - n=4: SSIP_000000_0002 자체(제거 없이 그대로) 사용.
    - n=5: 별도 성공 candidate가 없어, 폐기된 SSIP_000000_0001의 **마지막(미수렴) 좌표를 초기 추정값**으로 재사용해 우리 pipeline의 stage1(eps=33.6, max_geometry_steps=100)을 처음부터 다시 돌린다. 200 스텝에서도 안 되던 게 100 스텝으로 줄여서 되리라는 보장은 없음 — **이 부분은 실행 중 수렴 실패 가능성이 가장 높은 지점으로 별도 표시**하고, 실패 시 대체 candidate가 필요하면 그때 다시 요청.
 2. **Stage1 max geometry step**: 전 n 공통으로 `max_geometry_steps=100`(200 아님)으로 설정. `stage1_optimize_reference_q.py`가 이 옵션을 받는지 확인 후 CLI에 명시.
-3. **Reference electrode 보정**: 논문의 FeCp+/0 상대보정(8절)은 채택하지 않음. 대신 **전통적 vacuum-based 고정값 1.4 V** 사용(사용자 지시). `redox_reference.py:604`의 환산식 `E(vs ref) = -ΔG/n - E_abs(ref)`(reduction)에 대입하면, "계산값에 +1.4V를 더한다"는 통상 표현과 일치시키려면 **`absolute_potential_V = -1.4`**로 설정해야 함(부호 유도 과정은 파일 내 주석/provenance에 기록). 출처: Borodin, Behl, Jow, *J. Phys. Chem. C* 117(17):8661-8682 (2013) 및 대상 논문이 각주로 인용하는 동일 관행(54-57번 문헌) — 논문 자체 값(`benchmark_cases.csv`의 reference_value)은 그대로 유지, 우리 계산에만 이 고정값 보정을 적용.
+3. **Reference electrode 보정 (정정)**: 논문의 FeCp+/0 상대보정(8절)은 채택하지 않고 전통적 vacuum-based Li/Li+ 절대전위 1.4 V를 사용한다. `redox_reference.py`의 환산식 `E(vs ref) = -ΔG/n - E_abs(ref)`에 따라 **`absolute_potential_V = +1.4`**가 올바르다. 이전 -1.4 설정은 기준전위를 빼는 대신 더해 모든 reduction potential을 +2.8 V 이동시켰다.
 
 ## 7. [신규] 시드 구조 미수렴 문제
 
@@ -138,17 +148,18 @@ Ered(vs Li/Li+) = Eref(FeCp+/0) + Ecalc(FeCp+/0) - E_calc(species) + Γ
 
 **권장: A로 1차 진행**하고(빠른 결과 확보), 이후 필요시 B로 정밀화. 어느 쪽으로 할지 확인 부탁드립니다.
 
-## 9. 구현 완료 (2차 확인 반영)
+## 9. 현재 구현 (2026-08-18 direct-solution 디버깅)
 
-사용자가 SSIP_000000_0002(n=4, 수렴 성공) 구조 제공, `max_geometry_steps=100`, `vacuum-based 1.4V 고정값` 사용을 확정함에 따라 아래 파일을 작성 완료:
+사용자가 지정한 성공 stage-1 artifact 3개를 독립 seed로 사용한다. 각 artifact의 `input_xyz_path`에서 n=1..4를 만들고, 총 12개 구조를 계산한다.
 
 | 파일 | 내용 |
 |---|---|
-| `profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json` | `absolute_potential_V=-1.4`(Borodin et al. 2013 인용, 부호 유도 과정 provenance.notes에 기록). 논문의 FeCp+/0 상대보정(8절)은 미채택 — 논문 값(benchmark_cases.csv)은 그대로 두고 우리 계산에만 적용 |
-| `inputs/liec_n_pcm/n5_source/LiEC5_source.{xyz,json}` | n=5 소스. 좌표는 원격 미수렴(SSIP_000000_0001) 마지막 좌표를 초기 추정값으로 재사용. fragments는 SSIP_000000_0002의 원자 순서 규칙을 그대로 적용해 재구성(추측 아님, 동일 컨벤션 확인됨) |
-| `inputs/liec_n_pcm/n4_source/LiEC4_source.{xyz,json}` | n=4 소스. SSIP_000000_0002(원격 성공, eps=18.5) 좌표·fragments 그대로 사용 |
-| `run_liec_n_pcm.sh` | n=1,2,3은 `validation_test_ami.py prepare`(canonical-nested EC 제거)로 LiEC5_source에서 파생, n=4/n=5는 위 소스 직접 사용. 5개 n 모두 자체 stage1(eps=33.6, maxsteps=100)→stage2→(stage3, 진단용·non-blocking)→stage4(adiabatic reduction)→stage5(thermal-model=both) 체인을 백그라운드로 병렬 실행 |
-| `scripts/collect_liec_n_pcm_results.py` | 5개 n의 stage5 `electrode_potential_V_by_model.{rrho,qrrho}`를 모아 표로 출력, n=1~4는 `benchmark_cases.csv`의 CPCM `reference_value`와 Δ 계산, n=5는 참고행 |
+| `profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json` | `absolute_potential_V=+1.4`; 코드 식에서 이를 빼서 Li/Li+ 기준으로 환산. 논문의 FeCp+/0 상대보정(8절)은 미채택 — 논문 값(benchmark_cases.csv)은 그대로 두고 우리 계산에만 적용 |
+| `scripts/prepare_liec_n_conformers.py` | 세 stage-1 JSON과 `input_xyz_path`/hash/state/fragment 계약을 검증하고, Li–carbonyl-O 거리 기준으로 n=1..4의 self-contained metadata/XYZ 12쌍 생성 |
+| `scripts/redox_common.py` | 모든 geometry point에서 SCF retry+unshifted cleanup이 수렴한 뒤에만 gradient 계산; geomeTRIC threshold를 명시적으로 고정·기록 |
+| `scripts/radical_analysis.py` | 최종 수렴 `mf_sp`를 재사용해 primary standard Löwdin 및 meta-Löwdin cross-check spin/SOMO population, spin-density/SOMO cube, SVG/PyMOL 시각화 및 generic radical-fragment 판정 |
+| `run_liec_n_pcm.sh` | n=1..4×3 conformer의 stage1→2→(3 진단)→4→5 실행. `FORCE=1`, stage5 state-cache 강제 재계산, GPU 동시작업 기본 1개 |
+| `scripts/collect_liec_n_pcm_results.py` | 12개 결과와 누락을 모두 표시하고, Q와 Q−1의 sampled minimum을 각각 독립 선택. Table 4에는 electronic-only 값만 비교하며, 각 conformer의 radical 분류·우세 fragment·standard/meta-Löwdin agreement·SVG/PyMOL/cube 경로도 같이 수집 |
 
 **설계 근거 요약**
 - `run_redox_pipeline_v2.py`/`test_v2.sh`는 `max_geometry_steps=200`을 내부 검증에서 기대(코드 확인: `expected_stage4_method["max_geometry_steps"]=200`)해서 100으로 바꿀 방법이 없음 → **stage1~5 스크립트를 직접 호출**하는 방식으로 전환(사용자가 원래 요청한 5개 스크립트 그대로 사용).
@@ -157,12 +168,12 @@ Ered(vs Li/Li+) = Eref(FeCp+/0) + Ecalc(FeCp+/0) - E_calc(species) + Γ
 
 ## 10. 남은 리스크·확인 필요
 
-1. **n=5 재수렴 불확실**: 이전에 200 스텝으로도 안 됐던 것을 100 스텝(다른 eps=33.6)으로 다시 시도. 실패하면 다른 candidate가 필요 — 원격 서버에서 `pure_EC/313K/3.00A_Li/` 아래 Li+(EC)5 조성의 다른 성공 candidate가 있는지 미리 확인해두면 좋음.
-2. **실행 위치**: 이 스크립트들은 GPU4PySCF/PySCF가 설치된 원격 서버에서 실행되어야 함(`PYTHON_BIN`은 서버의 실제 conda/venv python으로 지정). 로컬(Windows)에는 실행 환경이 없어 문법 검증만 가능했고 실제 구동 테스트는 못함.
-3. **git 반영**: 로컬에서 작성한 파일들을 커밋 후 push할지 확인 부탁드립니다(현재 branch: `validation_ThermCorr_and_BornHaberCycle`) — push는 원격에 영향을 주는 작업이라 먼저 확인합니다.
+1. **sampling 한계**: 독립 minima는 제공된 세 seed 안의 최저점이지 global minimum의 증명은 아니다. 일부 conformer가 실패하면 collector가 `partial_success`로 표시한다.
+2. **electronic-root 한계**: 수렴은 lowest SCF solution을 보장하지 않는다. Standard/meta-Löwdin 및 SOMO/cube가 서로 다른 fragment를 지목하면 우선 cube를 직접 확인하고, 그 결과가 실제 결론을 바꿀 때만 해당 case의 stability/state-following 검사를 검토한다.
+3. **실행 위치**: GPU4PySCF/PySCF가 설치된 원격 서버에서 실행해야 한다. 로컬 Windows에는 Python/PySCF runtime이 없어 shell/static 검증만 가능하다.
 4. **stage2 이후 파일명 태그 일치**: 스크립트는 `tag`가 stage1~4에서 그대로 유지된다고 가정(예: `LiEC1_source`~`LiEC4_source`). 실제 실행 로그에서 파일명이 예상과 다르면 `ls`/`glob` 패턴을 조정해야 할 수 있음 — 첫 실행 시 `n1/run.log` 등을 먼저 확인 권장.
 
-## 11. [변경] n=5 제외, n=1~4만 진행
+## 11. [이력·현재 실행 계약 아님] single-seed에서 n=5를 제외한 이전 변경
 
 사용자 결정: n=5(미수렴 시드 기반)는 제외하고 **n=1,2,3,4만** 진행. 이에 따라 설계를 다음과 같이 단순화함:
 

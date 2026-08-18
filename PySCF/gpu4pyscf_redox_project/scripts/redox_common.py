@@ -46,6 +46,17 @@ BENCH_DIRECT_SCF_TOL = 1.0e-8
 BENCH_SCF_MAX_CYCLE = 50
 BENCH_DF_AUXBASIS = "def2-universal-jkfit"
 
+# Pin PySCF/geomeTRIC's documented equilibrium-optimization defaults instead of
+# inheriting version-dependent implicit values.  ``max_geometry_steps`` is only
+# an iteration cap; these are the actual convergence thresholds.
+GEOMETRIC_CONVERGENCE_THRESHOLDS: Dict[str, float] = {
+    "convergence_energy": 1.0e-6,  # Eh
+    "convergence_grms": 3.0e-4,  # Eh/Bohr
+    "convergence_gmax": 4.5e-4,  # Eh/Bohr
+    "convergence_drms": 1.2e-3,  # Angstrom
+    "convergence_dmax": 1.8e-3,  # Angstrom
+}
+
 
 def electronic_only_correction_status(quantity: str) -> Dict[str, Any]:
     """Machine-readable warning that a reported redox value is not a Gibbs potential."""
@@ -198,6 +209,165 @@ def make_trajectory_callback(trajectory_path: os.PathLike[str] | str, tag: str):
     return _callback
 
 
+class SCFConvergenceError(RuntimeError):
+    """SCF retry exhaustion with machine-readable attempt diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        attempts: Sequence[Mapping[str, Any]],
+        *,
+        context: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.attempts = [dict(attempt) for attempt in attempts]
+        self.context = dict(context or {})
+
+
+class _SCFConvergenceGatedGradientScanner:
+    """Energy/gradient scanner that never evaluates a gradient from a bad SCF.
+
+    PySCF's normal gradient scanner runs SCF and then evaluates the gradient in
+    one call.  By the time geomeTRIC's ``assert_convergence`` check runs, a
+    gradient based on a non-stationary density has already been computed.  This
+    scanner deliberately splits those operations: it first converges SCF at the
+    requested geometry (including the standard stabilized retry and unshifted
+    cleanup), and only then constructs/evaluates the nuclear gradient object.
+    """
+
+    def __init__(self, mf: Any) -> None:
+        self._energy_scanner = mf.as_scanner()
+        # ``PySCFEngine`` and its diagnostics expect GradScanner-like fields.
+        self.base = self._energy_scanner
+        self.atmlst = None
+        self.evaluations: List[Dict[str, Any]] = []
+
+    @property
+    def mol(self) -> Any:
+        return self._energy_scanner.mol
+
+    @property
+    def verbose(self) -> int:
+        return int(getattr(self._energy_scanner, "verbose", 0) or 0)
+
+    @property
+    def converged(self) -> bool:
+        return bool(getattr(self._energy_scanner, "converged", False))
+
+    def __getattr__(self, name: str) -> Any:
+        # Preserve logger/stdout and other scanner attributes expected by
+        # PySCF/geomeTRIC without duplicating the full GradScanner API.
+        return getattr(self._energy_scanner, name)
+
+    def __call__(self, mol: Any) -> Tuple[float, np.ndarray]:
+        evaluation = len(self.evaluations) + 1
+        try:
+            energy, scf_summary = run_scf_with_retry(
+                self._energy_scanner,
+                mol=mol,
+            )
+        except SCFConvergenceError as exc:
+            self.evaluations.append(
+                {
+                    "evaluation": evaluation,
+                    "scf_converged": False,
+                    "gradient_evaluated": False,
+                    "attempts": [dict(attempt) for attempt in exc.attempts],
+                }
+            )
+            raise SCFConvergenceError(
+                f"Geometry-point SCF failed after robust retry at evaluation "
+                f"{evaluation}; no nuclear gradient was evaluated.",
+                exc.attempts,
+                context={
+                    "geometry_evaluation": evaluation,
+                    "gradient_evaluated": False,
+                },
+            ) from exc
+
+        # This check is intentionally redundant with run_scf_with_retry.  It is
+        # the final gate immediately before any derivative code is entered.
+        if not self.converged:
+            attempts = list(scf_summary.get("attempts", []))
+            self.evaluations.append(
+                {
+                    "evaluation": evaluation,
+                    "scf_converged": False,
+                    "gradient_evaluated": False,
+                    "attempts": attempts,
+                }
+            )
+            raise SCFConvergenceError(
+                f"Geometry-point SCF reported non-convergence at evaluation "
+                f"{evaluation}; no nuclear gradient was evaluated.",
+                attempts,
+                context={
+                    "geometry_evaluation": evaluation,
+                    "gradient_evaluated": False,
+                },
+            )
+
+        gradient_method = self._energy_scanner.nuc_grad_method()
+        if self.atmlst is not None:
+            gradient_method.atmlst = self.atmlst
+        gradients = np.asarray(to_cpu_array(gradient_method.kernel()), dtype=float)
+
+        self.evaluations.append(
+            {
+                "evaluation": evaluation,
+                "scf_converged": True,
+                "gradient_evaluated": True,
+                "attempts": [
+                    dict(attempt) for attempt in scf_summary.get("attempts", [])
+                ],
+            }
+        )
+        return float(energy), gradients
+
+    def summary(self) -> Dict[str, Any]:
+        retry_count = sum(
+            max(0, len(entry.get("attempts", [])) - 1)
+            for entry in self.evaluations
+        )
+        return {
+            "enabled": True,
+            "all_returned_gradients_scf_converged": all(
+                bool(entry.get("scf_converged"))
+                and bool(entry.get("gradient_evaluated"))
+                for entry in self.evaluations
+            ),
+            "geometry_evaluations": len(self.evaluations),
+            "scf_retry_attempts": int(retry_count),
+            "evaluations": [dict(entry) for entry in self.evaluations],
+        }
+
+
+class _SCFConvergenceGatedGradientMethod:
+    def __init__(self, scanner: _SCFConvergenceGatedGradientScanner) -> None:
+        self._scanner = scanner
+
+    def as_scanner(self) -> _SCFConvergenceGatedGradientScanner:
+        return self._scanner
+
+
+class _SCFConvergenceGatedMethod:
+    """Minimal method adapter consumed by ``geometric_solver.kernel``."""
+
+    def __init__(self, mf: Any, scanner: _SCFConvergenceGatedGradientScanner) -> None:
+        self._mf = mf
+        self._scanner = scanner
+
+    @property
+    def mol(self) -> Any:
+        return self._mf.mol
+
+    def nuc_grad_method(self) -> _SCFConvergenceGatedGradientMethod:
+        return _SCFConvergenceGatedGradientMethod(self._scanner)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._mf, name)
+
+
 
 def run_geometry_optimization(
     mf,
@@ -206,23 +376,29 @@ def run_geometry_optimization(
 ) -> Tuple[Any, Dict[str, Any]]:
     """Run a geomeTRIC geometry optimization and require explicit convergence.
 
-    Calling ``pyscf.geomopt.geometric_solver.optimize`` directly and trusting
-    its return value is not safe: whether a non-converged run raises depends
-    on that function's ``assert_convergence`` default, which has differed
-    across pyscf/geomeTRIC versions. This wrapper always reads the
-    optimizer's own ``converged`` flag via ``geometric_solver.kernel`` and
-    raises explicitly when ``maxsteps`` is reached without convergence, so a
-    truncated optimization is never mistaken for a successful one.
+    In addition to checking geomeTRIC's final convergence flag, every requested
+    energy/gradient point passes through an SCF convergence gate.  A failed SCF
+    is retried at the same nuclear coordinates and a gradient is evaluated only
+    after the required unshifted SCF has converged.
     """
     from pyscf.geomopt.geometric_solver import kernel as geometric_kernel
 
+    scf_gate = _SCFConvergenceGatedGradientScanner(mf)
+    gated_method = _SCFConvergenceGatedMethod(mf, scf_gate)
     converged, mol = geometric_kernel(
-        mf,
-        assert_convergence=False,
+        gated_method,
+        # Backstop the explicit gate against future scanner/API changes.
+        assert_convergence=True,
         callback=callback,
         maxsteps=int(maxsteps),
+        **GEOMETRIC_CONVERGENCE_THRESHOLDS,
     )
-    info = {"converged": bool(converged), "maxsteps": int(maxsteps)}
+    info = {
+        "converged": bool(converged),
+        "maxsteps": int(maxsteps),
+        "convergence_thresholds": dict(GEOMETRIC_CONVERGENCE_THRESHOLDS),
+        "scf_convergence_gate": scf_gate.summary(),
+    }
     if not converged:
         raise RuntimeError(
             f"Geometry optimization did not converge within {maxsteps} steps "
@@ -1132,10 +1308,19 @@ def write_spin_density_cube(
     }
 
 
-def run_scf_with_retry(mf) -> Tuple[float, Dict[str, Any]]:
-    """Run SCF once, then retry from the current density with mild stabilization."""
+def run_scf_with_retry(
+    mf,
+    *,
+    mol: Optional[Any] = None,
+) -> Tuple[float, Dict[str, Any]]:
+    """Run SCF once, then retry from the current density with mild stabilization.
+
+    ``mol`` is used by geometry optimization scanners to reset all geometry-
+    dependent SCF/DF/solvent intermediates before the first attempt.  Later
+    attempts operate at that same geometry from the latest density.
+    """
     attempts: List[Dict[str, Any]] = []
-    energy = float(mf.kernel())
+    energy = float(mf(mol) if mol is not None else mf.kernel())
     attempts.append({
         "attempt": 1,
         "converged": bool(mf.converged),
@@ -1164,7 +1349,10 @@ def run_scf_with_retry(mf) -> Tuple[float, Dict[str, Any]]:
         "diis_space": int(getattr(mf, "diis_space", 0) or 0),
     })
     if not mf.converged:
-        raise RuntimeError("SCF did not converge after the stabilized retry.")
+        raise SCFConvergenceError(
+            "SCF did not converge after the stabilized retry.",
+            attempts,
+        )
 
     # Level shifting is only a convergence aid.  Leaving it active corrupts
     # the virtual orbital eigenvalues subsequently consumed by the frontier
@@ -1185,8 +1373,9 @@ def run_scf_with_retry(mf) -> Tuple[float, Dict[str, Any]]:
         "diis_space": int(getattr(mf, "diis_space", 0) or 0),
     })
     if not mf.converged:
-        raise RuntimeError(
-            "SCF stabilization converged, but the required unshifted cleanup SCF failed."
+        raise SCFConvergenceError(
+            "SCF stabilization converged, but the required unshifted cleanup SCF failed.",
+            attempts,
         )
     return energy, {"converged": True, "attempts": attempts}
 
@@ -1210,7 +1399,7 @@ def result_failure(
     started_at: float,
     exc: BaseException,
 ) -> Dict[str, Any]:
-    return {
+    result = {
         "schema_version": SCHEMA_VERSION,
         "stage": stage,
         "tag": tag,
@@ -1223,6 +1412,13 @@ def result_failure(
             "traceback": traceback.format_exc(),
         },
     }
+    if isinstance(exc, SCFConvergenceError):
+        result["error"]["scf_attempts"] = [
+            dict(attempt) for attempt in exc.attempts
+        ]
+        if exc.context:
+            result["error"]["scf_context"] = dict(exc.context)
+    return result
 
 
 
