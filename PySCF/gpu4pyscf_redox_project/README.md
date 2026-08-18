@@ -478,6 +478,24 @@ explicit grids, density fitting, solvent attachment order, Hessian API,
 Stages 1/4 still use geomeTRIC rather than the bench code's Sella optimizer, so
 optimized structures are not claimed to be optimizer-identical bench replays.
 
+### Density-fitting/direct-SCF invariant
+
+GPU4PySCF density fitting and the direct-SCF J/K builder are mutually exclusive
+execution modes. The shared `redox_common.make_mf()` factory therefore enforces
+the following invariant for gas, PCM, and SMD calculations:
+
+```text
+density_fitting = true  -> direct_scf = false
+density_fitting = false -> direct_scf = true
+```
+
+Do not set `mf.direct_scf = True` unconditionally after `mf.density_fit()`.
+GPU4PySCF's DF `get_veff()` rejects that combination, including when it is
+reached through a geomeTRIC gradient scanner. Canonical stages 1--5 must create
+SCF objects only through `make_mf()` and must not override `direct_scf` locally.
+The unit suite checks both the runtime invariant and the stage 1--5 construction
+paths so that this failure cannot be silently reintroduced.
+
 `run_redox_pipeline_v2.py`의 전체 option은 다음과 같다. Stage 5가 포함될 때
 `--thermal-model`, `--reference-profile-json` 및 해당 backend/model의 필수 option을
 명시해야 하며, 현재 동일 thermal Hamiltonian 계약 때문에

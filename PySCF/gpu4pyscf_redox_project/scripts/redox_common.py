@@ -949,7 +949,8 @@ def make_mf(
     mf.grids.atom_grid = tuple(int(value) for value in atom_grid)
     if hasattr(mf, "nlcgrids"):
         mf.nlcgrids.atom_grid = tuple(int(value) for value in nlc_atom_grid)
-    if bool(settings.get("density_fitting", True)):
+    use_density_fitting = bool(settings.get("density_fitting", True))
+    if use_density_fitting:
         mf = mf.density_fit(
             auxbasis=str(settings.get("auxbasis", BENCH_DF_AUXBASIS))
         )
@@ -1006,7 +1007,12 @@ def make_mf(
         settings.get("direct_scf_tol", BENCH_DIRECT_SCF_TOL)
     )
     mf.max_cycle = int(settings.get("max_cycle", BENCH_SCF_MAX_CYCLE))
-    mf.direct_scf = True
+    # GPU4PySCF's density-fitting and direct-SCF J/K builders are mutually
+    # exclusive. ``density_fit()`` creates a DF mixin with ``direct_scf=False``
+    # and its ``get_veff()`` asserts that this invariant is preserved. Never
+    # replace this conditional with an unconditional ``direct_scf=True``: every
+    # stage 1--5 SCF/gradient/Hessian path is constructed through ``make_mf``.
+    mf.direct_scf = not use_density_fitting
     effective_method = resolved_method_settings(
         settings,
         solvent_model=solvent_model,
