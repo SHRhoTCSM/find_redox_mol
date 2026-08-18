@@ -35,6 +35,7 @@ set -euo pipefail
 #   DIRECTION=reduction THERMAL_MODEL=both
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
 #   RUN_STAGE3=1                                  # set to 0 to skip the diagnostic vertical stage3 run
+#   CUDA_COMPAT=/usr/local/cuda-12.8/compat       # set empty to disable; same default as run_redox_pipeline.py
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
@@ -42,6 +43,22 @@ cd "${SCRIPT_DIR}"
 PROJECT_ROOT="${1:-runs/liec_n_pcm}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 DEVICE="${DEVICE:-gpu}"
+
+# Same CUDA forward-compat shim as run_redox_pipeline.py's build_subprocess_env()
+# (scripts/run_redox_pipeline.py:68-95). Needed because this script calls the
+# stage1-5 scripts directly instead of going through run_command(), which is
+# where run_redox_pipeline.py/run_redox_pipeline_v2.py normally set this.
+# Without it, GPU4PySCF/CuPy can fail with "the provided PTX was compiled with
+# an unsupported toolchain" on CUDA driver/toolkit version mismatches.
+CUDA_COMPAT="${CUDA_COMPAT-/usr/local/cuda-12.8/compat}"
+if [[ -n "${CUDA_COMPAT}" && -d "${CUDA_COMPAT}" ]]; then
+  export LD_LIBRARY_PATH="${CUDA_COMPAT}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
+export PYTHONUTF8=1
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-6}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-6}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-6}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-6}"
 
 OPT_XC="${OPT_XC:-wb97x-d3bj}"
 OPT_BASIS="${OPT_BASIS:-def2-svpd}"

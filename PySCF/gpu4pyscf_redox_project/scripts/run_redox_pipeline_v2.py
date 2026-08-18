@@ -8,9 +8,13 @@ Schema-v2 artifacts are isolated below ``<project-root>/results_v2``.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import os
+import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -22,13 +26,6 @@ from redox_common import (
     normalize_metadata,
     resolved_method_settings,
     settings_signature,
-)
-from run_redox_pipeline import (
-    ClusterJob,
-    discover_jobs,
-    discover_jobs_from_csv,
-    probe_child_software_versions,
-    run_command,
 )
 from stage2_frontier_screen_q import FRONTIER_SETTINGS
 from redox_frequency import HESSIAN_CAPABILITY_POLICY
@@ -48,6 +45,230 @@ V2_STAGE_NAMES = {
     4: "stage4_adiabatic_relaxation",
     5: "stage5_direct_solution_thermochemistry",
 }
+KNOWN_OUTPUT_SUFFIXES = (
+    ".opt_q.json",
+    ".frontier_q.json",
+    ".vertical_qm1.json",
+    ".vertical_qp1.json",
+    ".adiabatic_reduction.json",
+    ".adiabatic_oxidation.json",
+    "pipeline_summary.json",
+)
+CUDA_COMPAT_DEFAULT = "/usr/local/cuda-12.8/compat"
+
+
+# --- Inlined from run_redox_pipeline.py (schema-v1 driver) -----------------
+# Copied rather than imported so this module has no dependency on
+# run_redox_pipeline.py, which is scheduled for removal.
+
+
+def build_subprocess_env(
+    cuda_compat: str | None = CUDA_COMPAT_DEFAULT,
+) -> dict[str, str]:
+
+    env = os.environ.copy()
+
+    if cuda_compat:
+        compat_path = Path(cuda_compat).expanduser().resolve()
+
+        if compat_path.is_dir():
+            current = env.get("LD_LIBRARY_PATH", "")
+
+            entries = [str(compat_path)]
+            if current:
+                entries.append(current)
+
+            env["LD_LIBRARY_PATH"] = os.pathsep.join(entries)
+
+    env["PYTHONUTF8"] = "1"
+    env["OMP_NUM_THREADS"] = "6"
+    env["MKL_NUM_THREADS"] = "6"
+    env["NUMEXPR_NUM_THREADS"] = "6"
+    env["OPENBLAS_NUM_THREADS"] = "6"
+
+    return env
+
+
+def valid_software_provenance(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    required = {"pyscf", "gpu4pyscf", "numpy"}
+    if not required.issubset(value):
+        return False
+    return all(
+        isinstance(value.get(package), Mapping)
+        and {"distribution", "version"}.issubset(value[package])
+        for package in required
+    )
+
+
+def probe_child_software_versions(python_executable: str) -> Dict[str, Any]:
+    """Read provenance from the exact interpreter used for stage subprocesses."""
+    marker = "REDOX_SOFTWARE_VERSIONS="
+    code = (
+        "import json; "
+        "from redox_common import software_versions; "
+        f"print({marker!r} + json.dumps(software_versions(), sort_keys=True))"
+    )
+    try:
+        completed = subprocess.run(
+            [python_executable, "-c", code],
+            cwd=str(SCRIPT_DIR),
+            env=build_subprocess_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"Cannot probe stage interpreter {python_executable!r}: {exc}"
+        ) from exc
+    for line in reversed(completed.stdout.splitlines()):
+        if line.startswith(marker):
+            payload = json.loads(line[len(marker) :])
+            if valid_software_provenance(payload):
+                return dict(payload)
+            break
+    raise RuntimeError(
+        f"Stage interpreter provenance probe failed (exit={completed.returncode}): "
+        f"{completed.stdout[-2000:]}"
+    )
+
+
+@dataclass(frozen=True)
+class ClusterJob:
+    tag: str
+    metadata_json: Path
+    xyz_path: Optional[Path] = None
+
+
+def discover_jobs(metadata_dir: Path, metadata_glob: str) -> List[ClusterJob]:
+    paths = sorted(path for path in metadata_dir.glob(metadata_glob) if path.is_file())
+    jobs: List[ClusterJob] = []
+    errors: List[str] = []
+    tags: Dict[str, Path] = {}
+    for path in paths:
+        if any(path.name.endswith(suffix) for suffix in KNOWN_OUTPUT_SUFFIXES):
+            continue
+        try:
+            normalized = normalize_metadata(load_json(path), path)
+        except Exception as exc:
+            errors.append(f"{path}: {type(exc).__name__}: {exc}")
+            continue
+        tag = str(normalized["tag"])
+        if tag in tags:
+            raise RuntimeError(
+                f"Duplicate tag '{tag}' from {tags[tag]} and {path}. Add unique 'tag' fields."
+            )
+        tags[tag] = path
+        xyz_path = Path(str(normalized["xyz_path"])).resolve()
+        jobs.append(ClusterJob(tag=tag, metadata_json=path.resolve(), xyz_path=xyz_path))
+    if not jobs:
+        detail = "\n".join(errors[:10])
+        raise RuntimeError(f"No valid cluster metadata JSON files found.\n{detail}")
+    if errors:
+        print(f"[warning] skipped {len(errors)} invalid JSON files", file=sys.stderr)
+        for message in errors[:10]:
+            print(f"  {message}", file=sys.stderr)
+    return jobs
+
+
+def discover_jobs_from_csv(csv_path: Path) -> List[ClusterJob]:
+    """Build cluster jobs from a CSV listing 'metadata_file,cluster_file' rows.
+
+    Each metadata_file JSON is loaded and normalized as usual; cluster_file is
+    used as the expected XYZ path and cross-checked against the path embedded
+    in the metadata JSON (mismatches are reported as warnings, not errors).
+    """
+    csv_path = Path(csv_path).resolve()
+    jobs: List[ClusterJob] = []
+    errors: List[str] = []
+    tags: Dict[str, Path] = {}
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or (
+            "metadata_file" not in reader.fieldnames or "cluster_file" not in reader.fieldnames
+        ):
+            raise RuntimeError(
+                f"{csv_path} must have a header with 'metadata_file' and 'cluster_file' columns."
+            )
+        for row_num, row in enumerate(reader, start=2):
+            metadata_value = (row.get("metadata_file") or "").strip()
+            cluster_value = (row.get("cluster_file") or "").strip()
+            if not metadata_value:
+                continue
+            metadata_path = Path(metadata_value)
+            if not metadata_path.is_absolute():
+                metadata_path = (csv_path.parent / metadata_path).resolve()
+            else:
+                metadata_path = metadata_path.resolve()
+            try:
+                normalized = normalize_metadata(load_json(metadata_path), metadata_path)
+            except Exception as exc:
+                errors.append(f"row {row_num} ({metadata_path}): {type(exc).__name__}: {exc}")
+                continue
+            tag = str(normalized["tag"])
+            if tag in tags:
+                raise RuntimeError(
+                    f"Duplicate tag '{tag}' from {tags[tag]} and {metadata_path}. Add unique 'tag' fields."
+                )
+            tags[tag] = metadata_path
+            xyz_path = Path(str(normalized["xyz_path"])).resolve()
+            if cluster_value:
+                expected_xyz_path = Path(cluster_value)
+                if not expected_xyz_path.is_absolute():
+                    expected_xyz_path = (csv_path.parent / expected_xyz_path).resolve()
+                else:
+                    expected_xyz_path = expected_xyz_path.resolve()
+                if expected_xyz_path != xyz_path:
+                    print(
+                        f"[warning] row {row_num}: cluster_file {expected_xyz_path} does not match "
+                        f"metadata xyz path {xyz_path}; using metadata xyz path",
+                        file=sys.stderr,
+                    )
+            jobs.append(ClusterJob(tag=tag, metadata_json=metadata_path, xyz_path=xyz_path))
+    if not jobs:
+        detail = "\n".join(errors[:10])
+        raise RuntimeError(f"No valid cluster metadata rows found in {csv_path}.\n{detail}")
+    if errors:
+        print(f"[warning] skipped {len(errors)} invalid CSV rows", file=sys.stderr)
+        for message in errors[:10]:
+            print(f"  {message}", file=sys.stderr)
+    return jobs
+
+
+def run_command(
+    command: Sequence[str],
+    log_path: Path,
+    dry_run: bool,
+    progress_message: Optional[str] = None,
+) -> int:
+    env = build_subprocess_env()
+
+    if progress_message:
+        print(progress_message)
+    printable = " ".join(command)
+    print(printable)
+    if dry_run:
+        return 0
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "w", encoding="utf-8") as handle:
+        handle.write(f"$ {printable}\n")
+        handle.flush()
+        process = subprocess.run(
+            list(command),
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+            env=env,
+        )
+    return int(process.returncode)
+
+
+# --- End inlined block ------------------------------------------------------
 
 
 def parse_stages(value: str) -> List[int]:
