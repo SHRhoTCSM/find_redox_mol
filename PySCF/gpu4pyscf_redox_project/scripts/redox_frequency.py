@@ -27,6 +27,7 @@ ANGSTROM_TO_M = 1.0e-10
 BENCH_TEMPERATURE_K = 298.15
 BENCH_PRESSURE_PA = 101325.0
 BENCH_FREQUENCY_SCALE_FACTOR = 1.0
+LINEAR_ROTOR_MOMENT_RATIO_THRESHOLD = 1.0e-6
 BACKEND_INTERNAL_FD_DISPLACEMENT_BOHR = {
     "smd_cds": 1.0e-4,
     "d3_dispersion": 1.0e-5,
@@ -671,14 +672,32 @@ def rotational_data(mol: Any) -> Dict[str, Any]:
             np.dot(vector, vector) * np.eye(3) - np.outer(vector, vector)
         )
     principal = np.linalg.eigvalsh(inertia)
-    largest = max(float(np.max(np.abs(principal))), np.finfo(float).eps)
-    rotor_type = "linear" if float(np.min(np.abs(principal))) / largest < 1.0e-6 else "nonlinear"
+    absolute_principal = np.abs(principal)
+    largest = float(np.max(absolute_principal))
+    if not np.isfinite(largest) or largest <= 0.0:
+        raise RuntimeError(
+            "Cannot classify rotor from non-positive or non-finite principal moments: "
+            f"{principal.tolist()}"
+        )
+
+    # This must be a dimensionless, molecule-relative comparison. Principal
+    # moments are stored in SI units (~1e-47--1e-43 kg m^2); using the
+    # dimensionless machine epsilon (~1e-16) as a denominator floor makes every
+    # ordinary molecule appear linear and incorrectly changes 3N-6 to 3N-5.
+    linearity_ratio = float(np.min(absolute_principal)) / largest
+    rotor_type = (
+        "linear"
+        if linearity_ratio < LINEAR_ROTOR_MOMENT_RATIO_THRESHOLD
+        else "nonlinear"
+    )
     return {
         "masses_amu": masses_amu.tolist(),
         "center_of_mass_angstrom": center.tolist(),
         "inertia_tensor_kg_m2": inertia.tolist(),
         "principal_moments_kg_m2": principal.tolist(),
         "rotor_type": rotor_type,
+        "linearity_ratio_min_over_max": linearity_ratio,
+        "linearity_ratio_threshold": LINEAR_ROTOR_MOMENT_RATIO_THRESHOLD,
         "isotope_policy": "pyscf_average_isotopic_masses",
     }
 

@@ -507,7 +507,9 @@ def compute_state_thermochemistry(
     if len(frequencies) != expected_modes:
         raise RuntimeError(
             f"Frequency count {len(frequencies)} does not match expected {expected_modes} "
-            f"for a {rotation['rotor_type']} {len(elems)}-atom structure."
+            f"for a {rotation['rotor_type']} {len(elems)}-atom structure; "
+            f"principal_moments_kg_m2={rotation['principal_moments_kg_m2']}, "
+            f"linearity_ratio={rotation['linearity_ratio_min_over_max']}."
         )
 
     rrho_g_minus_e = thermo_value(rrho, "G_tot") - thermo_value(rrho, "E_elec")

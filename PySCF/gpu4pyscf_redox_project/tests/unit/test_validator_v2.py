@@ -10,7 +10,7 @@ import pytest
 from redox_common import HARTREE2EV, file_sha256, settings_signature
 from redox_reference import calibrate_reaction_delta_g, reference_profile_signature
 from redox_thermo import grimme_qrrho_correction_hartree
-from validate_redox_outputs_v2 import validate_tag
+from validate_redox_outputs_v2 import _validate_frequency_contract, validate_tag
 
 
 TAG = "known_good"
@@ -579,6 +579,27 @@ def test_schema_v2_validator_accepts_linked_known_good_fixture(
     report = validate_tag(fixture["results_root"], TAG, DIRECTION)
     assert report["status"] == "valid", report["errors"]
     assert report["errors"] == []
+
+
+@pytest.mark.unit
+def test_frequency_validator_rejects_rotor_type_inconsistent_with_moments() -> None:
+    state = {
+        "frequencies_cm1": [100.0, 200.0, 300.0, 400.0],
+        "rotational_data": {
+            "masses_amu": [16.0, 12.0, 16.0],
+            "rotor_type": "linear",
+            "principal_moments_kg_m2": [1.0e-46, 2.0e-46, 3.0e-46],
+            "state_isotropic_rotor_inertia_kg_m2": 2.0e-46,
+            "state_isotropic_rotor_inertia_definition": (
+                "trace_principal_moments_over_3"
+            ),
+        },
+    }
+    errors: list[str] = []
+
+    _validate_frequency_contract(state, "fixture", errors)
+
+    assert any("rotor_type disagrees" in error for error in errors)
 
 
 @pytest.mark.unit

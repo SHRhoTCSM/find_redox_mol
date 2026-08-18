@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 
 from redox_common import HARTREE2EV, electronic_only_correction_status
+from redox_frequency import rotational_data
 from redox_thermo import (
     classify_imaginary_frequencies,
     conformer_ensemble_free_energy_eV,
@@ -49,3 +53,40 @@ def test_electronic_results_explicitly_disclaim_unapplied_corrections() -> None:
     assert status["qrrho_applied"] is False
     assert status["conformer_ensemble_applied"] is False
     assert status["reference_electrode_correction_applied"] is False
+
+
+@pytest.mark.unit
+def test_rotor_classification_is_relative_to_molecular_inertia_scale() -> None:
+    nonlinear_mol = SimpleNamespace(
+        atom_mass_list=lambda isotope_avg=True: [15.999, 1.008, 1.008],
+        atom_coords=lambda unit="Angstrom": np.asarray(
+            [
+                [0.0000, 0.0000, 0.0000],
+                [0.9572, 0.0000, 0.0000],
+                [-0.2390, 0.9270, 0.0000],
+            ]
+        ),
+    )
+    linear_mol = SimpleNamespace(
+        atom_mass_list=lambda isotope_avg=True: [15.999, 12.011, 15.999],
+        atom_coords=lambda unit="Angstrom": np.asarray(
+            [
+                [-1.1600, 0.0000, 0.0000],
+                [0.0000, 0.0000, 0.0000],
+                [1.1600, 0.0000, 0.0000],
+            ]
+        ),
+    )
+
+    nonlinear = rotational_data(nonlinear_mol)
+    linear = rotational_data(linear_mol)
+
+    assert nonlinear["rotor_type"] == "nonlinear"
+    assert (
+        nonlinear["linearity_ratio_min_over_max"]
+        > nonlinear["linearity_ratio_threshold"]
+    )
+    assert linear["rotor_type"] == "linear"
+    assert linear["linearity_ratio_min_over_max"] == pytest.approx(
+        0.0, abs=1.0e-15
+    )

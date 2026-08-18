@@ -22,6 +22,7 @@ from redox_common import (  # noqa: E402
     load_json,
     settings_signature,
 )
+from redox_frequency import LINEAR_ROTOR_MOMENT_RATIO_THRESHOLD  # noqa: E402
 from redox_reference import (  # noqa: E402
     calibrate_reaction_delta_g,
     load_reference_profile,
@@ -316,6 +317,50 @@ def _validate_frequency_contract(
             errors,
         )
         if all(value is not None for value in moments) and stored_isotropic is not None:
+            absolute_moments = [abs(float(value)) for value in moments]
+            largest_moment = max(absolute_moments)
+            if largest_moment <= 0.0:
+                errors.append(f"{label}: principal moments cannot classify the rotor")
+            else:
+                expected_ratio = min(absolute_moments) / largest_moment
+                expected_rotor_type = (
+                    "linear"
+                    if expected_ratio < LINEAR_ROTOR_MOMENT_RATIO_THRESHOLD
+                    else "nonlinear"
+                )
+                _require(
+                    rotor_type == expected_rotor_type,
+                    f"{label}: rotor_type disagrees with principal-moment ratio",
+                    errors,
+                )
+                if "linearity_ratio_min_over_max" in rotation:
+                    stored_ratio = _finite_float(
+                        rotation.get("linearity_ratio_min_over_max"),
+                        f"{label}: linearity ratio",
+                        errors,
+                    )
+                    if stored_ratio is not None:
+                        _require(
+                            _close(stored_ratio, expected_ratio, abs_tol=1.0e-15),
+                            f"{label}: stored linearity ratio is inconsistent",
+                            errors,
+                        )
+                if "linearity_ratio_threshold" in rotation:
+                    stored_threshold = _finite_float(
+                        rotation.get("linearity_ratio_threshold"),
+                        f"{label}: linearity ratio threshold",
+                        errors,
+                    )
+                    if stored_threshold is not None:
+                        _require(
+                            _close(
+                                stored_threshold,
+                                LINEAR_ROTOR_MOMENT_RATIO_THRESHOLD,
+                                abs_tol=1.0e-15,
+                            ),
+                            f"{label}: linearity ratio threshold mismatch",
+                            errors,
+                        )
             expected_isotropic = sum(float(value) for value in moments) / 3.0
             _require(
                 _close(stored_isotropic, expected_isotropic, abs_tol=1.0e-50),
