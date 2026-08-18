@@ -119,9 +119,10 @@ run_one_n() {
       echo "[n=${n}] stage3 fixed_geometry_redox (diagnostic vertical value, non-blocking)"
       "${PYTHON_BIN}" scripts/stage3_fixed_geometry_redox.py \
         "${frontier_json}" \
+        --direction "${DIRECTION}" \
         --output-dir "${out}/results_stage3" \
         --device "${DEVICE}" \
-        --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
+        --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
         --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
         || echo "[n=${n}] stage3 failed (non-fatal, diagnostic only)"
     fi
@@ -133,7 +134,7 @@ run_one_n() {
       --output-dir "${out}/results_stage4" \
       --device "${DEVICE}" \
       --opt-level low \
-      --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
+      --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
       --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}"
 
     adiabatic_json="$(ls "${out}/results_stage4/json/${tag}.adiabatic_${DIRECTION}"*.json | head -n1)"
