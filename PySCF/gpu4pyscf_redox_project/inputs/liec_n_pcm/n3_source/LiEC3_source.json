@@ -1,0 +1,21 @@
+{
+  "tag": "LiEC3_source",
+  "xyz_path": "./LiEC3_source.xyz",
+  "reference_charge": 1,
+  "reference_spin": 0,
+  "reduction": {
+    "charge": 0,
+    "spin": 1
+  },
+  "oxidation": {
+    "charge": 2,
+    "spin": 1
+  },
+  "fragments": [
+    {"fragment_id": 0, "name": "Li", "atom_indices": [0]},
+    {"fragment_id": 1, "name": "EC", "coordination_rank": 1, "li_to_carbonyl_o_distance_angstrom": 1.9322, "atom_indices": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]},
+    {"fragment_id": 2, "name": "EC", "coordination_rank": 2, "li_to_carbonyl_o_distance_angstrom": 1.9502, "atom_indices": [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]},
+    {"fragment_id": 3, "name": "EC", "coordination_rank": 3, "li_to_carbonyl_o_distance_angstrom": 1.9581, "atom_indices": [21, 22, 23, 24, 25, 26, 27, 28, 29, 30]}
+  ],
+  "provenance_note": "Derived from inputs/liec_n_pcm/n4_source/LiEC4_source.json (SSIP_000000_0002, real server-converged structure) by dropping the EC fragment with the largest Li-to-carbonyl-O distance (1.9694 A, the original fragment_id=0 block). Ranking/removal follows the same canonical-nested convention as validation_test_ami.py's prepare() (rank by ascending Li-to-carbonyl-O distance, drop farthest first), computed directly from the LiEC4_source coordinates -- not run through validation_test_ami.py itself, since that tool hardcodes a Li+(EC)5-only source-formula check. See plan_Li_EC_n.md section 9/11."
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": "redox-reference-electrode-profile-v1",
+  "profile_id": "LiEC_n_IEFPCM_33p6_vacuum_constant_1p4V",
+  "calibration_mode": "absolute_reference_electrode_potential",
+  "electron_count": 1,
+  "reference_electrode": {
+    "label": "Li/Li+ (traditional vacuum-based constant convention, 1.4 V)",
+    "absolute_potential_V": -1.4,
+    "potential_zero": "electron_at_rest_in_vacuum"
+  },
+  "applicability": {
+    "phase": "implicit_solution",
+    "temperature_K": 298.15,
+    "pressure_Pa": 101325.0,
+    "solvent_models": [
+      "pcm"
+    ],
+    "solvent_identity": "ethylene carbonate (EC), implicit continuum only (no explicit EC descriptors)",
+    "electrolyte_context": "Li+(EC)_n (n=1..5) reduction potential screening vs Li/Li+, IEF-PCM continuum",
+    "pcm_method": "IEF-PCM",
+    "pcm_eps": 33.6,
+    "pcm_lebedev_order": 29,
+    "cavity_definition": "PySCF/GPU4PySCF PCM backend default cavity (backend-default van der Waals radii table and cavity discretization; no project-specific radii override applied, see redox_common.py resolved_method_settings/pcm_method_runtime_snapshot)",
+    "standard_state": "1_mol_L"
+  },
+  "thermal_qrrho": {
+    "variant": "orca6_grimme_entropy_interpolation",
+    "reference_frequency_cm1": 100.0,
+    "alpha": 4.0,
+    "numerical_frequency_cutoff_cm1": 1.0,
+    "frequency_scale_factor": 1.0,
+    "rotor_inertia": "state_isotropic_trace_principal_moments_over_3",
+    "source_status": "project_qrrho",
+    "source_citation": "Grimme, Chem. Eur. J. 2012, 18, 9955-9964; project implementation policy",
+    "source_locator": "DOI 10.1002/chem.201200497; protocol.md raw-RRHO/qRRHO section"
+  },
+  "provenance": {
+    "citation": "Borodin, O.; Behl, W.; Jow, T. R. Oxidative Stability and Initial Decomposition Reactions of Carbonate, Sulfone, and Alkyl Phosphate-Based Electrolytes. J. Phys. Chem. C 2013, 117 (17), 8661-8682.",
+    "locator": "Section on computed reduction/oxidation potentials referenced to Li/Li+ via a constant vacuum-based shift; DOI 10.1021/jp400527c",
+    "value_origin": "literature_convention_constant_not_case_specific_calculation",
+    "notes": "Traditional constant vacuum-based Li/Li+ reference of 1.4 V, as used by Borodin et al. 2013/2014, Delp et al. 2016, and Gibson/Pfaendtner/Mundy 2021. This is the SAME convention that the benchmark target paper (Dajnowicz et al., ChemRxiv 2025, DOI 10.26434/chemrxiv-2025-ndqzk-v2, main text p.16 'Reduction potentials versus Li/Li+ via ferrocenium/ferrocene') explicitly departs from in favor of an FeCp+/0 experimental-calibration scheme (Eref(FeCp+/0)=3.25 V vs Li/Li+, O'Laoire et al. 2009; plus a method-specific gas-phase IP correction, Rudshteyn et al. 2022). Per explicit project decision, THIS pipeline uses the simpler constant-1.4V convention for its own IEF-PCM(eps=33.6) calculations rather than reproducing the paper's FeCp+/0 calibration; the benchmark_cases.csv reference_value column is left untouched (paper-original values), so any comparison is a solvent-model/calibration-scheme sensitivity check, not an exact reproduction (already flagged by benchmark_cases.csv match_level=relative_model_sensitivity_only). Sign derivation: redox_reference.py calibrate_reaction_delta_g() computes E(vs ref) = -DeltaG/n - absolute_potential_V for reduction; to reproduce the common statement 'add 1.4 V to the vacuum-referenced computed potential', absolute_potential_V must be -1.4."
+  }
+}
