@@ -82,7 +82,7 @@ def electronic_only_correction_status(quantity: str) -> Dict[str, Any]:
 # use this (not the literal xc/basis strings) to check that the "final energy"
 # settings handed to them by stage 2 are actually the large-basis final level,
 # so xc/basis can be overridden per run (see --xc/--basis) without duplicating
-# the whole codebase per method (e.g. PySCF_B3LYP_6-311Gdp/).
+# the whole codebase into a separate tree for every method.
 OPT_SETTINGS: Dict[str, Any] = {
     "xc": "wb97x-d3bj",
     "basis": "def2-svpd",

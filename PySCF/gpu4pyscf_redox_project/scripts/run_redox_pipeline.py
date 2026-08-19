@@ -697,8 +697,8 @@ def xc_basis_command_args(args: argparse.Namespace) -> List[str]:
     """--xc/--basis 오버라이드를 각 stage 스크립트에 전달할 CLI 인자로 변환한다.
 
     이 두 옵션은 xc/basis가 다른 계산조건(예: B3LYP/6-311++G(d,p))을 별도
-    디렉토리 트리(PySCF_B3LYP_6-311Gdp/)로 복제하지 않고 같은 코드베이스에서
-    돌리기 위한 것이다.
+    method-specific 디렉토리로 복제하지 않고 같은 코드베이스에서 돌리기 위한
+    것이다.
     """
     extra: List[str] = []
     if args.xc is not None:
@@ -1277,7 +1277,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Exchange-correlation functional override passed through to stage 1/2 "
             "(and stage 5 when --adiabatic-opt-level low). Use this instead of a "
-            "separate duplicated project tree (e.g. PySCF_B3LYP_6-311Gdp/) to run a "
+            "separate duplicated method-specific project tree to run a "
             "different xc/basis condition; default: OPT_SETTINGS/FRONTIER_SETTINGS in "
             "redox_common.py."
         ),

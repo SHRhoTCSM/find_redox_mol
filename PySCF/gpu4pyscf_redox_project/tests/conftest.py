@@ -13,6 +13,5 @@ for value in (SCRIPT_DIR, VALIDATION_DIR):
 sys.path.insert(0, VALIDATION_DIR)
 sys.path.insert(0, SCRIPT_DIR)
 
-# The production scripts directory must win over the intentionally retained
-# stale copies under scripts/validations.
+# Production modules take precedence over validation-only helper modules.
 assert sys.path.index(SCRIPT_DIR) < sys.path.index(VALIDATION_DIR)

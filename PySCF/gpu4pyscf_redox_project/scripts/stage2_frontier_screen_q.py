@@ -49,7 +49,7 @@ from redox_common import (
 # stages 3/4/5 require before reusing reference_energy_hartree. Stages 3/4/5
 # check this tag (not a literal basis-name match) so xc/basis can be
 # overridden via --xc/--basis without needing a separate duplicated codebase
-# per method (see PySCF_B3LYP_6-311Gdp/).
+# for every method.
 FRONTIER_SETTINGS: Dict[str, Any] = {
     "xc": "wb97x-d3bj",
     "basis": "def2-tzvpd",

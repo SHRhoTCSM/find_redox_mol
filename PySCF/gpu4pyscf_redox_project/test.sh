@@ -3,8 +3,8 @@ set -euo pipefail
 
 # 입력 목록은 FILES 배열에 넣는다.
 # 각 항목은 최소한 metadata_file, cluster_file 열을 가진 CSV 파일이어야 한다.
-# 아래 파일은 carbonyl_li_representative_dedup.py가 만든 결과로, 다음 컬럼을 추가로 갖는다.
-#   composition                    : run_index_cluster_fragments.py와 동일한 canonical 순서로 만든 조성 라벨
+# 입력 CSV는 다음과 같은 optional derived column을 추가로 가질 수 있다.
+#   composition                    : canonical 순서로 만든 cluster 조성 라벨
 #   carbonyl_pattern                : EC/DMC/EMC/DEC 등 carbonyl(C=O) 산소가 Li+에 더 가까운지
 #                                      (neighbor) 아닌지(away)를 분자 이름별로 정리한 값
 #   n_duplicates_removed            : 같은 composition+carbonyl_pattern을 가져서 제거된 중복 cluster 수

@@ -23,7 +23,7 @@
 
 ## 0. 결론 요약
 
-- `03.run_dft_pyscf.sh`는 수정하지 않는다. 이 파일은 legacy schema-v1 전용(run_redox_pipeline.py 호출)이며, 요청된 stage1~5 스크립트는 전부 schema-v2 계약이라 섞을 수 없다. 대신 `test_v2.sh` 패턴을 참고한 **새 스크립트** `run_liec_n_pcm.sh`를 `gpu4pyscf_redox_project/` 아래에 작성한다.
+- legacy schema-v1 root entrypoint는 schema-v2 stage1~5 계약과 섞지 않는다. `test_v2.sh` 패턴을 참고한 **새 스크립트** `run_liec_n_pcm.sh`를 `gpu4pyscf_redox_project/` 아래에 작성했으며, branch 정리 과정에서 사용하지 않는 root entrypoint는 제거했다.
 - Li+(EC)_n 구조는 이 저장소/로컬 환경 어디에도 없다. 원격 서버(`/home/rhosh/find_redox_mol/PySCF/results_cluster_fragments/pure_EC/3.00A_Li/...`)에 이미 존재하는 **Li+(EC)5 stage1 최적화 구조**(`SSIP_000000_0001.q_opt.xyz`, 51원자, Li1C15H20O15)를 시드로 받아, `validation_test_ami.py prepare`의 "EC 하나씩 제거" 로직으로 n=4,3,2,1 서브셋을 파생시킨다. n=5는 시드 그대로 사용한다.
 - `validation_test_ami.py`는 **prepare 서브커맨드만** 재사용한다. screen/select/redox/compare는 다른 논문(ACS AMI, B3LYP/6-311++G(d,p)/PCM eps=89.78)에 하드코딩되어 있어(`validation_test_ami.py:1045` 등) eps=33.6에 쓸 수 없다(ValueError 발생). n당 대표 구조 1개만 계산한다는 요구사항(사용자 확인: 통상 조성당 3-seed 앙상블을 도는 관례를 이번엔 1개로 축소)은 `select` 서브커맨드의 "n당 stage-2 에너지 최저 1개 선택" 로직으로 커버되지만, 이는 eps=89.78 lane에 묶여 있어 우리는 직접 만든 스크립트에서 "n당 1개"를 구현한다(어차피 prepare가 n당 정확히 1개 서브셋만 만들기 때문에 추가 선택 로직 자체가 불필요 — 아래 3절 참고).
 - 계산 조건: `SOLVENT_MODEL=pcm PCM_METHOD=IEF-PCM PCM_EPS=33.6`, `DIRECTION_MODE=reduction`(참조 Q=+1,spin=0 → 목표 Q=0,spin=1). XC/BASIS는 프로젝트 production 관례를 따라 `OPT_XC=wb97x-d3bj OPT_BASIS=def2-svpd`(지오메트리) / `FINAL_XC=wb97x-d3bj FINAL_BASIS=def2-tzvpd`(최종 SPE, 논문 방법과 동일 basis).
@@ -36,10 +36,10 @@
 
 | 항목 | 확인 결과 |
 |---|---|
-| `03.run_dft_pyscf.sh` | 헤더에 "LEGACY/schema-v1, canonical은 run_redox_pipeline_v2.py 또는 test_v2.sh"라고 명시. v1 stage3/4/5 스크립트명이 v2와 다름(혼용 불가) |
+| legacy root schema-v1 entrypoint | v1 stage3/4/5 스크립트명이 v2와 달라 혼용하지 않았으며, direct-solvation branch 정리 과정에서 제거함 |
 | stage1~5 스크립트(사용자 요청분) | 전부 schema-v2 계약. `stage5_direct_solution_thermochemistry.py`는 `--reference-profile-json`(필수), `--thermal-model {rrho,qrrho,both}`(필수), `--thermal-phase`가 `--solvent-model`과 정확히 일치해야 함 |
 | `run_redox_pipeline_v2.py` | `--max-jobs-per-stage` 옵션 없음(v1에만 있었고 기본값도 `None`=무제한이라 "default 3"의 근거가 아님) |
-| Li+(EC)_n 구조 | 로컬/저장소에 xyz 파일 0건. `02.run_index_cluster_fragments.sh`는 원격 MD 트라젝토리 필요, 이 환경에서 재현 불가. 사용자가 원격 서버 시드 경로와 Li+(EC)5 xyz(51원자, Li1C15H20O15)를 제공함 |
+| Li+(EC)_n 구조 | 로컬/저장소에 xyz 파일 0건. 기존 indexing lane은 원격 MD 트라젝토리가 필요해 이 환경에서 재현 불가. 사용자가 원격 서버 시드 경로와 Li+(EC)5 xyz(51원자, Li1C15H20O15)를 제공함 |
 | `validation_test_ami.py` | Li+(EC)1-4 **ACS AMI 논문(DOI 10.1021/acsami.5b05552)** 전용 lane. `EXPECTED_FULL_FORMULA=Li1C15H20O15`(정확히 n=5 시드와 일치). `prepare`는 EC 제거로 n=1~4 서브셋 생성(범용, eps 무관). `screen/select/redox/compare`는 B3LYP/6-311++G(d,p)/PCM eps=89.78에 하드코딩(`validation_test_ami.py:672,704,760,762,801,827,1045`) — eps=33.6에는 사용 불가 |
 | `benchmark_cases.csv` pcm_smd_liec1~4_cpcm | `solvent_parameters="C-PCM; epsilon=33.6"`(IEF-PCM 아님), `match_level=relative_model_sensitivity_only`, `audit_note="Current direct-solvent energy is not the same thermodynamic cycle"` — 애초에 정확 재현용 데이터셋이 아님 |
 | `reference_electrode.INVALID_TEMPLATE.json` | 전 필드 placeholder(`INVALID_TEMPLATE_REPLACE_WITH_*`), `absolute_potential_V: null`. `pcm_eps: 20.0`(더미)도 33.6으로 교체 필요 |
@@ -103,11 +103,10 @@ Step E: benchmark_cases.csv의 pcm_smd_liec{1..4}_cpcm.reference_value 와 대�
 | `gpu4pyscf_redox_project/run_liec_n_pcm.sh` (신규) | n=1..5 병렬 실행 오케스트레이터 (test_v2.sh 래핑) |
 | `gpu4pyscf_redox_project/scripts/collect_liec_n_pcm_results.py` (신규) | stage5 결과 취합 + benchmark_cases.csv 대비 표 생성 |
 | `gpu4pyscf_redox_project/profiles/reference_electrode.LiEC_PCM_33p6.json` (신규, 6절 값 확정 후) | INVALID_TEMPLATE을 실값으로 채운 사본 |
-| `03.run_dft_pyscf.sh` | **수정 없음** |
 
 ## 5. 확정된 결정 사항 (질의 응답 반영)
 
-1. 스크립트 대상: 새 스크립트 작성 (legacy 03.run_dft_pyscf.sh 보존).
+1. 스크립트 대상: schema-v2용 새 `run_liec_n_pcm.sh` 작성. 사용하지 않는 legacy root entrypoint는 branch 정리 과정에서 제거.
 2. 구조 소스: 원격 서버의 Li+(EC)5 stage1 산출물을 시드로 `prepare` 재사용.
 3. "default 3"의 의미: 조성당 3-seed 관례를 1개로 축소 — 맞음.
 4. PCM 모델: IEF-PCM 33.6 그대로 진행(모델 민감도 비교로 보고).

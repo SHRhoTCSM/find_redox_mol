@@ -169,7 +169,7 @@ Hessian/RRHO·qRRHO를 지원한다. 다만 이 direct-repository gas terminal�
 gas reaction ΔG까지만 보고하며 기준전극 calibration과 전극전위는 `null`이다.
 ChemRxiv Table 4/5의 gas-geometry thermodynamic cycle을 재현하려면 여기에
 same-geometry solution solvation single point와 cycle 조립이 더 필요하며,
-그 구현은 `PySCF_Born_Haber`의 범위다. `ε=1` SMD/PCM을 gas로 간주하지 않는다.
+그 구현은 이 direct-solvation branch의 범위 밖이다. `ε=1` SMD/PCM을 gas로 간주하지 않는다.
 
 ## 6. 이 방법을 사용하면 안 되는 경우
 

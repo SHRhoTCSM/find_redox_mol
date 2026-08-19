@@ -169,7 +169,7 @@ cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가
 
 ## 2026-08-15 — solvent model을 user-selectable하되 lane을 고정
 
-**결정:** `--solvent-model smd|pcm` 선택은 유지한다. manifest validator가 method profile과 solvent model 조합별 case 수와 match level을 보여준다.
+**결정:** 당시 `--solvent-model smd|pcm` 선택을 도입했다. 이후 schema-v2는 solvent-free `gas` diagnostic까지 확장됐으며, manifest validator가 method profile과 phase 조합별 case 수와 match level을 보여준다.
 
 **이유:** SMD와 PCM은 단순히 ε만 다른 같은 model이 아니다. SMD descriptor/CDS와 PCM equation/cavity 차이가 있어 서로의 문헌값을 교차 비교할 수 없다.
 
@@ -188,7 +188,7 @@ cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가
 
 **이유:** 이전에는 결과 JSON을 열지 않으면 custom SMD 설정을 로그에서 확인하기 어려웠고, stage 2 PCM energy와 downstream SMD energy가 섞일 위험이 있었다.
 
-root `03.run_dft_pyscf.sh`도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 새 condition은 기본 `STAGES=all`로 stage 1부터 만들며 `XC`, `BASIS`, `SOLVENT_MODEL`, `SOLVENT_EPS`, `PCM_METHOD`, `PCM_EPS`, `PCM_LEBEDEV_ORDER`를 명시할 수 있다.
+당시 root schema-v1 entrypoint도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 이 legacy entrypoint는 이후 direct-solvation branch 정리 과정에서 제거했으며, 현재 계산은 canonical schema-v2 driver를 사용한다.
 
 ## 2026-08-15 — cross-stage solvent mismatch를 hard failure로 변경
 

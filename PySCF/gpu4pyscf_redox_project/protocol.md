@@ -185,14 +185,14 @@ raw harmonic RRHO와 qRRHO는 동일한 signed Hessian frequencies에서 나란�
 | 목적 | gas 필요 | 현재 상태 |
 |---|---|---|
 | equilibrium SMD/PCM fixed-geometry ΔSCF, adiabatic electronic EA/IP 내부 검증 | 아니오 | legacy/schema-v1 electronic lane 또는 v2 stage 3/4로 실행 |
-| gas vertical IP/EA 및 ECLiPF6 paired regression | 예 | 신규 gas SP task 필요 |
+| gas vertical IP/EA 및 ECLiPF6 paired regression | 예 | schema-v2 gas stage 3 fixed-geometry ΔSCF 지원; paired regression fixture는 별도 필요 |
 | physical solution vertical IP/EA | gas가 필수는 아님 | frozen/non-equilibrium PCM task 필요; 현 equilibrium stage와 다름 |
 | B3LYP/PCM 구조 motif와 KS LUMO ranking | 아니오 | stage 1–2로 부분 회귀 |
-| ChemRxiv Table 4/5 absolute potential | 예 | gas option, frequency, thermal/standard-state와 electrode reference가 모두 미구현 |
+| ChemRxiv Table 4/5 absolute potential | 예 | gas optimization/frequency·reaction ΔG 진단은 구현; solvation pair, ensemble, calibrated cycle은 미구현 |
 
-현재 `--solvent-model`은 `smd|pcm`만 받으며 모든 `make_mf()`에 continuum가 부착된다. 따라서 현 코드로 gas 값을 계산했다고 보고하지 않는다. `ε=1`은 cavity/model이 남으므로 gas substitute가 아니다. 향후에는 `phase.kind=gas|smd|pcm`을 signature에 포함하고, gas에서는 solvent object를 전혀 만들지 않는다. 구현 상세는 [plan.md](plan.md)를 따른다.
+현재 schema-v2 `--solvent-model`은 `gas|smd|pcm`을 받는다. `gas`에서는 solvent object를 만들지 않고 phase signature를 `gas`로 기록하며, gas optimization/frequency와 reaction ΔG까지만 보고한다. `ε=1` continuum는 cavity/model이 남으므로 gas substitute가 아니다. 구현 상세는 [plan.md](plan.md)를 따른다.
 
-`redox_thermo.py`의 ensemble helper는 아직 production ensemble에 연결되지 않았다. 반면 numerical cutoff와 Grimme entropy interpolation helper는 schema-v2 stage 5가 실제 Hessian/RRHO 결과에 적용한다. Gas-cycle/conformer/reference-electrode stage는 여전히 미구현이다.
+`redox_thermo.py`의 ensemble helper는 아직 production ensemble에 연결되지 않았다. 반면 numerical cutoff와 Grimme entropy interpolation helper는 schema-v2 stage 5가 실제 Hessian/RRHO 결과에 적용한다. Full gas/continuum cycle, production conformer ensemble, gas-terminal electrode calibration은 여전히 미구현이다.
 
 ## 7. 보고 형식
 
@@ -302,7 +302,7 @@ wB97X-D3BJ final electronic single point and is not paper-exact parity.
 
 The validation paper's Table 5 uses gas-frequency Born–Haber thermochemistry.
 Direct-solution Hessian results must not be scored as a reproduction of that
-table; that comparison belongs to the separate `PySCF_Born_Haber` project.
+table; that comparison is outside this direct-solvation branch.
 
 For one electron and `DeltaG = G_target-G_reference`, calibration is fixed as
 `E_vs_ref = s*DeltaG/e - E_abs(reference)`, where `s=-1` for reduction and

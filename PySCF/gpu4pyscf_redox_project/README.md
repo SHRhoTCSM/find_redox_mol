@@ -9,7 +9,7 @@
 
 두 실행 lane을 구분한다. `scripts/run_redox_pipeline.py`와 기존 `stage3_vertical_reduction_qm1.py`/`stage4_vertical_oxidation_qp1.py`/`stage5_adiabatic_relaxation.py`는 **legacy schema-v1 electronic-only** lane이다. 반면 canonical `scripts/run_redox_pipeline_v2.py`의 stage 5는 direct implicit-solution Hessian과 RRHO/qRRHO를 실제 계산하고, 필수 reference profile로 reaction ΔG를 기준전극 전위로 변환한다. 일반 v2 driver는 여전히 `single-conformer direct-solution protocol`이다. 다만 Li+(EC)n 디버깅 전용 `run_liec_n_pcm.sh`는 n당 3개 seed를 계산하고, collector가 두 charge state의 sampled minimum을 각각 독립적으로 선택한다. 이는 제공된 3-seed sampling이지, global conformer ensemble/Boltzmann average의 완성을 의미하지는 않는다.
 
-Repository 경계도 고정한다. 이 `PySCF` tree는 direct implicit-solvent 전용이다. Gas optimization/frequency와 Born–Haber thermodynamic cycle은 sibling [PySCF_Born_Haber](../../PySCF_Born_Haber/README.md)에서만 개발하며, direct stage artifact를 cycle component로 암묵 재사용하지 않는다. 현재 sibling은 strict config/DAG/식 scaffold까지이고 PySCF backend는 아직 hard-block 상태다.
+Repository 경계도 고정한다. 이 branch의 `PySCF` tree는 direct implicit-solvent가 주 목적이며, schema-v2에는 solvent object가 없는 gas optimization/frequency와 reaction ΔG 진단도 포함한다. 다만 same-geometry gas/continuum solvation pair, conformer ensemble, electrode calibration을 조립하는 Born–Haber workflow는 포함하지 않으며, direct stage artifact를 cycle component로 암묵 재사용하지 않는다.
 
 아래에서 “electronic-only”, `corrections=false`, `not_computed`라고 적은 기존 설명은 명시적으로 legacy/schema-v1에만 적용된다. Schema-v2 계약과 실행법은 [Schema-v2 direct-solvent pipeline](#schema-v2-direct-solvent-pipeline)을 따른다.
 
@@ -19,8 +19,7 @@ Repository 경계도 고정한다. 이 `PySCF` tree는 direct implicit-solvent �
 - [decision-log.md](decision-log.md): 선택·제외 이유와 이번 검토 변경 내역
 - [validation.md](validation.md): gate, 허용 범위, 사용 금지 조건
 - [test-set.md](test-set.md): 31개 cluster/pair case, 수치, 구조 가용성
-- [plan.md](plan.md): direct/Born–Haber repository 경계, 첨부 코드 감사와 데이터셋 활성화 순서
-- [PySCF_Born_Haber/plan.md](../../PySCF_Born_Haber/plan.md): gas/frequency/thermodynamic-cycle의 authoritative 구현 계획
+- [plan.md](plan.md): direct/Born–Haber 방법론 경계, 첨부 코드 감사와 데이터셋 활성화 순서
 - [validation_data/benchmark_cases.csv](validation_data/benchmark_cases.csv): 구조·기준값·계산조건·출처를 case/observable/solvent별 한 행으로 정규화한 41행 audit table
 - `README.md`: 전체 scheme, 코드 구조, 실행법, 모든 CLI option
 
@@ -44,16 +43,9 @@ flowchart TD
     P --> ED["PySCF direct-solvent"]
     ED --> S1["equilibrium SMD/PCM opt"]
     S1 --> S2["frontier + fixed-R/relaxed electronic ΔSCF"]
-    P --> TC["sibling PySCF_Born_Haber"]
-    TC --> GO["state/conformer gas opt"]
-    GO --> GF["gas Hessian + RRHO/qRRHO"]
-    GO --> GS["gas high-level SP"]
-    GO --> SS["same-geometry SMD/PCM SP"]
-    GF --> EN["state conformer ensemble"]
-    GS --> EN
-    SS --> EN
-    EN --> REF["standard state + reference calibration"]
-    REF --> V["298 K redox potential"]
+    S2 --> S4["target relaxation + radical diagnostics"]
+    S4 --> S5["same-phase Hessian + RRHO/qRRHO"]
+    S5 --> V["reference-calibrated redox potential"]
 ```
 
 | legacy/schema-v1 stage | 기본 profile | 산출물 |
@@ -331,7 +323,7 @@ gpu4pyscf_redox_project/
 └── test-set.md
 ```
 
-`scripts/validations/run_redox_pipeline.py`와 `scripts/validations/stage5_adiabatic_relaxation.py`는 stale copy이므로 실행하지 않는다. root의 `calc_homo_lumo_v3.py`도 open-shell에 RKS를 쓰는 legacy 경로여서 검증 계산에 사용하지 않는다.
+Production entry point는 `scripts/` 바로 아래에 두며, `scripts/validations/`에는 validation-only helper만 둔다. 검증 계산에는 이 문서에 명시된 canonical direct-solvation driver와 stage만 사용한다.
 
 현재 구조는 stage 1–5의 선형 electronic workflow에는 적절하다. atomic JSON write, geometry/method hash, resolved solvent signature, software/backend provenance와 resume hard gate를 이미 갖는다. 이 부분은 신규 구현에서 재사용한다.
 
@@ -351,8 +343,6 @@ gpu4pyscf_redox_project/
 
 자동 spin은 전자수 parity로 0 또는 1만 정한다. ground-state 탐색이 아니므로 검증 metadata에는 각 charge state의 `2S`를 명시한다.
 
-root `03.run_dft_pyscf.sh`는 `STAGES`, `ADIABATIC_MODE`, `ADIABATIC_OPT_LEVEL`, `XC`, `BASIS`, `SOLVENT_MODEL`, `SOLVENT_EPS`, `PCM_METHOD`, `PCM_EPS`, `PCM_LEBEDEV_ORDER` 환경변수를 받는다. 기본은 all stages, wB97X composite, SMD ε=33.6이다. `BASIS=def2-tzvpd`를 줘야 wB97X paper geometry level이 된다.
-
 ## Main driver의 모든 argument
 
 | argument | 기본값 | 의미 |
@@ -368,7 +358,7 @@ root `03.run_dft_pyscf.sh`는 `STAGES`, `ADIABATIC_MODE`, `ADIABATIC_OPT_LEVEL`,
 | `--frontier-window` | `3` | HOMO/LUMO 양쪽 저장 orbital 수 |
 | `--xc` | stage 상수 | stage 1/2 및 stage5-low XC override |
 | `--basis` | stage 상수 | stage 1/2 및 stage5-low basis override |
-| `--solvent-model` | `smd` | `smd`/`pcm`; 모든 stage에 전달 |
+| `--solvent-model` | `smd` | `gas`/`smd`/`pcm`; gas는 solvent object를 만들지 않으며 모든 stage에 전달 |
 | `--pcm-method` | `IEF-PCM` | PCM variant |
 | `--pcm-eps` | `20.0` | PCM dielectric |
 | `--pcm-lebedev-order` | `29` | PCM cavity Lebedev order |
@@ -406,24 +396,6 @@ root `03.run_dft_pyscf.sh`는 `STAGES`, `ADIABATIC_MODE`, `ADIABATIC_OPT_LEVEL`,
 | `validate_benchmark_manifest.py` | 없음 | `--manifest`, `--minimum-cases`, `--method-profile`, `--solvent-model` |
 | `compare_ec_bending.py` | `reference_xyz target_xyz` | `--output-prefix` |
 | `ec_plane_angle_comparison.py` | `reference_xyz target_xyz` | `--output-prefix` |
-
-## Root legacy/수집 script argument
-
-아래는 CLI 누락 방지용 목록이다. legacy DFT 결과를 main validation에 사용하지 않는다.
-
-| script | arguments |
-|---|---|
-| `preprocess_fragment_v3.py` | positional `xyz` |
-| `preprocess_cluster_radius_batch.py` | `--source-dir`, `--output-dir`, `--limit` |
-| `run_index_cluster_fragments.py` | `--input-dir`, `--output-dir`, `--pattern`, `--plot-frames`, `--plot-metric`, `--dpi`, `--over-threshold-percent` |
-| `index_cluster_fragments.py` | positional `input_dir`; `--output-dir`, `--pattern`, `--recursive`, `--fragment-order`, `--frames-per-bin`, `--plot-metric`, `--top-n`, `--dpi` |
-| `carbonyl_li_representative_dedup.py` | `--input-csv`, `--output-csv`, `--center-name`, `--carbonyl-bond-cutoff` |
-| `run_parallel_16.py` | `--source-dir`, `--output-dir`, `--limit`, `--workers`, `--device`, `--solvent-eps` |
-| `calc_homo_lumo_v3.py` | positional `xyz`; `--charge`, `--spin`, `--ea-charge`, `--ea-spin`, `--ip-charge`, `--ip-spin`, `--solvent-eps`, `--dft-preset`, `--no-adiabatic`, `--device`, `--output-dir`, `--tag` |
-| `li_ec4_homolumo.py` | optional positional `xyz`; `--frame`, `--cluster-dir`, `--device`, `--threads` |
-| `collect_frontier_and_plot.py` | `--results-root`, `--csv-name`, `--datasets`, `--combined-csv`, `--plot`, `--include-gap`, `--dpi` |
-| `collect_vertical_and_plot.py` | `--results-root`, `--csv-name`, `--datasets`, `--mode`, `--combined-csv`, `--plot`, `--dpi` |
-| `collect_adiabatic_and_plot.py` | `--results-root`, `--csv-name`, `--datasets`, `--mode`, `--combined-csv`, `--plot`, `--dpi` |
 
 ## Schema-v2 direct-solvent pipeline
 

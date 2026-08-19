@@ -6,7 +6,7 @@
 
 **TO-BE direct:** 이 repository의 gas phase는 backend/thermal 진단 및 gas reaction ΔG 범위로 제한하고, same-geometry gas/continuum solvation pair를 조립하는 Born–Haber cycle은 추가하지 않는다. 남은 일은 gas/PCM/SMD GPU integration fixture, 허용된 component provenance의 실제 artifact 검증, qRRHO sensitivity와 conformer ensemble 확장이다.
 
-**TO-BE Born–Haber:** gas optimization/frequency, same-geometry gas/continuum SP, solvation pair, conformer ensemble, reference calibration과 potential 조립은 독립 sibling [PySCF_Born_Haber](../../PySCF_Born_Haber/README.md)에서만 개발한다. 아래 thermodynamic-cycle 감사·식·데이터 계획은 그 sibling으로 넘기는 scientific handoff이며, 이 direct repository에 같은 task를 다시 구현하라는 뜻이 아니다. 실제 구현 상태는 sibling의 `plan.md`가 authoritative하다.
+**TO-BE Born–Haber:** 이 branch의 solvent-free gas optimization/frequency 진단을 same-geometry gas/continuum SP, solvation pair, conformer ensemble, reference calibration과 연결해 potential을 조립하는 full cycle은 구현 범위 밖이다. 아래 thermodynamic-cycle 감사·식·데이터 계획은 향후 별도 workflow를 위한 scientific handoff이며, direct/gas diagnostic artifact를 검증 없이 cycle component로 재사용하라는 뜻이 아니다.
 
 ## 1. 결론과 범위
 
