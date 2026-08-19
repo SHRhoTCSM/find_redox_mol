@@ -30,18 +30,24 @@ class _FakeEnergyScanner:
         self.level_shift = 0.0
         self.damp = 0.0
         self.diis_space = 8
+        self.diis_start_cycle = 1
         self.max_cycle = 50
+        self.cycles = 0
         self.gradient_calls = 0
         self.calls: list[dict[str, object]] = []
 
     def _run(self, *, kind: str, dm0=None) -> float:
         self.converged = next(self._sequence)
+        self.cycles = len(self.calls) + 1
         self.calls.append(
             {
                 "kind": kind,
                 "dm0": dm0,
                 "level_shift": self.level_shift,
                 "damp": self.damp,
+                "max_cycle": self.max_cycle,
+                "diis_space": self.diis_space,
+                "diis_start_cycle": self.diis_start_cycle,
             }
         )
         return -1.0 - 0.01 * len(self.calls)
@@ -85,26 +91,66 @@ def test_geometry_scanner_returns_gradient_after_first_converged_scf() -> None:
 
 @pytest.mark.unit
 def test_geometry_scanner_retries_and_cleans_up_before_gradient() -> None:
-    mf = _FakeMF([False, True, True])
+    mf = _FakeMF([False, True, True, True])
     scanner = redox_common._SCFConvergenceGatedGradientScanner(mf)
 
     energy, _ = scanner(SimpleNamespace(label="point-1"))
 
-    assert energy == pytest.approx(-1.03)
+    assert energy == pytest.approx(-1.04)
     assert mf.energy_scanner.gradient_calls == 1
     assert [entry["kind"] for entry in mf.energy_scanner.calls] == [
         "geometry",
         "retry",
         "retry",
+        "retry",
     ]
     assert mf.energy_scanner.calls[1]["level_shift"] == pytest.approx(0.2)
-    assert mf.energy_scanner.calls[2]["level_shift"] == pytest.approx(0.0)
-    assert scanner.summary()["scf_retry_attempts"] == 2
+    assert mf.energy_scanner.calls[1]["diis_start_cycle"] == 4
+    assert mf.energy_scanner.calls[2]["level_shift"] == pytest.approx(0.1)
+    assert mf.energy_scanner.calls[3]["level_shift"] == pytest.approx(0.0)
+    assert scanner.summary()["scf_retry_attempts"] == 3
+    attempts = scanner.evaluations[0]["attempts"]
+    assert [attempt["purpose"] for attempt in attempts] == [
+        "default",
+        "mild_stabilization",
+        "deshift_0p1",
+        "zero_shift_cleanup",
+    ]
+    assert all("diis_start_cycle" in attempt for attempt in attempts)
+    assert all("cycles" in attempt for attempt in attempts)
+    assert mf.energy_scanner.level_shift == pytest.approx(0.0)
+    assert mf.energy_scanner.damp == pytest.approx(0.0)
+    assert mf.energy_scanner.max_cycle == 50
+    assert mf.energy_scanner.diis_space == 8
+    assert mf.energy_scanner.diis_start_cycle == 1
+
+
+@pytest.mark.unit
+def test_geometry_scanner_uses_strong_retry_and_gradual_deshift() -> None:
+    mf = _FakeMF([False, False, True, True, True, True])
+    scanner = redox_common._SCFConvergenceGatedGradientScanner(mf)
+
+    energy, _ = scanner(SimpleNamespace(label="point-1"))
+
+    assert energy == pytest.approx(-1.06)
+    assert mf.energy_scanner.gradient_calls == 1
+    assert [call["level_shift"] for call in mf.energy_scanner.calls] == pytest.approx(
+        [0.0, 0.2, 0.5, 0.2, 0.1, 0.0]
+    )
+    assert mf.energy_scanner.calls[2]["diis_start_cycle"] == 8
+    assert [attempt["purpose"] for attempt in scanner.evaluations[0]["attempts"]] == [
+        "default",
+        "mild_stabilization",
+        "strong_stabilization",
+        "deshift_0p2",
+        "deshift_0p1",
+        "zero_shift_cleanup",
+    ]
 
 
 @pytest.mark.unit
 def test_geometry_scanner_never_evaluates_gradient_when_retry_fails() -> None:
-    mf = _FakeMF([False, False])
+    mf = _FakeMF([False, False, False])
     scanner = redox_common._SCFConvergenceGatedGradientScanner(mf)
 
     with pytest.raises(
@@ -123,14 +169,15 @@ def test_geometry_scanner_never_evaluates_gradient_when_retry_fails() -> None:
 
 @pytest.mark.unit
 def test_geometry_scanner_never_evaluates_gradient_when_cleanup_fails() -> None:
-    mf = _FakeMF([False, True, False])
+    mf = _FakeMF([False, True, True, False])
     scanner = redox_common._SCFConvergenceGatedGradientScanner(mf)
 
     with pytest.raises(redox_common.SCFConvergenceError, match="no nuclear gradient"):
         scanner(SimpleNamespace(label="point-1"))
 
     assert mf.energy_scanner.gradient_calls == 0
-    assert len(scanner.evaluations[0]["attempts"]) == 3
+    assert len(scanner.evaluations[0]["attempts"]) == 4
+    assert scanner.evaluations[0]["attempts"][-1]["purpose"] == "zero_shift_cleanup"
 
 
 @pytest.mark.unit
@@ -139,7 +186,7 @@ def test_run_geometry_optimization_installs_gate_and_reports_diagnostics(
 ) -> None:
     import pyscf.geomopt.geometric_solver as geometric_solver
 
-    mf = _FakeMF([False, True, True])
+    mf = _FakeMF([False, True, True, True])
     optimized_mol = SimpleNamespace(label="optimized")
 
     def fake_kernel(method, **kwargs):
@@ -163,7 +210,7 @@ def test_run_geometry_optimization_installs_gate_and_reports_diagnostics(
     assert info["convergence_thresholds"] == redox_common.GEOMETRIC_CONVERGENCE_THRESHOLDS
     gate = info["scf_convergence_gate"]
     assert gate["geometry_evaluations"] == 1
-    assert gate["scf_retry_attempts"] == 2
+    assert gate["scf_retry_attempts"] == 3
     assert gate["all_returned_gradients_scf_converged"] is True
 
 

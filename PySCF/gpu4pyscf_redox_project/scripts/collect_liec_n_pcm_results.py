@@ -583,9 +583,12 @@ def _run_log_diagnostic(job_root: Path, max_tail_lines: int) -> Dict[str, Any]:
 
 
 def _failure_category(error_type: Any, message: Any, log_tail: Sequence[str]) -> str:
-    text = " ".join(
-        [str(error_type or ""), str(message or ""), *[str(line) for line in log_tail]]
-    ).lower()
+    # Prefer the structured exception over incidental text in the log tail.
+    # A geomeTRIC max-step failure, for example, naturally has many preceding
+    # ``SCF converged`` records; searching the concatenated log first used to
+    # mislabel that geometry failure as ``scf_convergence``.
+    primary = " ".join([str(error_type or ""), str(message or "")]).lower()
+    text = " ".join([primary, *[str(line) for line in log_tail]]).lower()
     if any(
         token in text
         for token in (
@@ -599,20 +602,36 @@ def _failure_category(error_type: Any, message: Any, log_tail: Sequence[str]) ->
         )
     ):
         return "resource_oom_or_kill"
+    if "geometry optimization" in primary or "maxsteps" in primary:
+        return "geometry_optimization"
+    if "not stationary enough" in primary or (
+        "gradient" in primary and ">" in primary
+    ):
+        return "nonstationary_geometry"
+    if any(
+        token in primary
+        for token in (
+            "imaginary-frequency",
+            "negative mode",
+            "strictly positive projected vibrational frequencies",
+        )
+    ):
+        return "imaginary_frequency_gate"
+    if "scfconvergenceerror" in primary or (
+        "scf" in primary and ("converg" in primary or "max_cycle" in primary)
+    ):
+        return "scf_convergence"
+    if "hessian" in primary or "frequency" in primary:
+        return "hessian_or_frequency"
+    if "fragment" in primary or "integrity" in primary:
+        return "fragment_integrity"
+    if "sha256" in primary or "stale" in primary or "mismatch" in primary:
+        return "provenance_or_contract"
+    # The log is only a fallback for an absent/opaque structured error.
     if "scf" in text and ("converg" in text or "max_cycle" in text):
         return "scf_convergence"
-    if "not stationary enough" in text or ("gradient" in text and ">" in text):
-        return "nonstationary_geometry"
-    if "imaginary-frequency" in text or "negative mode" in text:
-        return "imaginary_frequency_gate"
     if "hessian" in text or "frequency" in text:
         return "hessian_or_frequency"
-    if "geometry optimization" in text or "maxsteps" in text:
-        return "geometry_optimization"
-    if "fragment" in text or "integrity" in text:
-        return "fragment_integrity"
-    if "sha256" in text or "stale" in text or "mismatch" in text:
-        return "provenance_or_contract"
     return "other_or_unclassified"
 
 
@@ -638,6 +657,8 @@ def _pipeline_failure_diagnostics(
         "failure_result_json": None,
         "failure_scf_geometry_evaluation": None,
         "failure_scf_attempt_count": 0,
+        "failure_scf_attempts": [],
+        "failure_scf_last_attempt": None,
         "failure_source": None,
         "stage_diagnostics": {},
         "run_log_path": None,
@@ -741,6 +762,8 @@ def _pipeline_failure_diagnostics(
                 else None
             ),
             "failure_scf_attempt_count": int(error.get("scf_attempt_count") or 0),
+            "failure_scf_attempts": list(error.get("scf_attempts") or []),
+            "failure_scf_last_attempt": error.get("scf_last_attempt"),
             "failure_source": source,
         }
     )
@@ -1344,6 +1367,25 @@ def main() -> int:
                 print(f"  message: {message[:1200]}")
             if row.get("failure_result_json"):
                 print(f"  result_json: {row['failure_result_json']}")
+            attempts = row.get("failure_scf_attempts")
+            if isinstance(attempts, list) and attempts:
+                print("  scf_attempts:")
+                for attempt in attempts:
+                    if not isinstance(attempt, Mapping):
+                        continue
+                    fields = [
+                        f"#{attempt.get('attempt')}",
+                        f"purpose={attempt.get('purpose', 'unspecified')}",
+                        f"converged={attempt.get('converged')}",
+                        f"energy={attempt.get('energy_hartree')}",
+                        f"level_shift={attempt.get('level_shift')}",
+                        f"damp={attempt.get('damp')}",
+                        f"max_cycle={attempt.get('max_cycle')}",
+                        f"diis_start_cycle={attempt.get('diis_start_cycle')}",
+                    ]
+                    if attempt.get("cycles") is not None:
+                        fields.append(f"cycles={attempt.get('cycles')}")
+                    print("    " + " ".join(fields))
             print(f"  run_log: {row.get('run_log_path')}")
             if row.get("failure_source") == "run_log":
                 print("  run_log_tail:")

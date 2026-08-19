@@ -1313,71 +1313,166 @@ def run_scf_with_retry(
     *,
     mol: Optional[Any] = None,
 ) -> Tuple[float, Dict[str, Any]]:
-    """Run SCF once, then retry from the current density with mild stabilization.
+    """Run SCF with a staged stabilization/de-shifting ladder.
 
     ``mol`` is used by geometry optimization scanners to reset all geometry-
     dependent SCF/DF/solvent intermediates before the first attempt.  Later
-    attempts operate at that same geometry from the latest density.
+    attempts operate at that same geometry from the latest density.  A
+    stabilized solution is never exposed to callers: after stabilization the
+    level shift and damping are reduced in steps, and the function returns only
+    after a final zero-shift/zero-damping SCF has converged.
     """
     attempts: List[Dict[str, Any]] = []
-    energy = float(mf(mol) if mol is not None else mf.kernel())
-    attempts.append({
-        "attempt": 1,
-        "converged": bool(mf.converged),
-        "energy_hartree": energy,
-        "level_shift": float(getattr(mf, "level_shift", 0.0) or 0.0),
-        "damp": float(getattr(mf, "damp", 0.0) or 0.0),
-        "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
-        "diis_space": int(getattr(mf, "diis_space", 0) or 0),
-    })
-    if mf.converged:
+
+    original_max_cycle = int(getattr(mf, "max_cycle", 0) or 0)
+    original_diis_space = int(getattr(mf, "diis_space", 0) or 0)
+    original_diis_start_cycle = int(
+        getattr(mf, "diis_start_cycle", 1)
+        if getattr(mf, "diis_start_cycle", 1) is not None
+        else 1
+    )
+
+    def _record_attempt(purpose: str, energy_hartree: float) -> None:
+        attempt: Dict[str, Any] = {
+            "attempt": len(attempts) + 1,
+            "purpose": purpose,
+            "converged": bool(getattr(mf, "converged", False)),
+            "energy_hartree": float(energy_hartree),
+            "level_shift": float(getattr(mf, "level_shift", 0.0) or 0.0),
+            "damp": float(getattr(mf, "damp", 0.0) or 0.0),
+            "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
+            "diis_space": int(getattr(mf, "diis_space", 0) or 0),
+            "diis_start_cycle": int(
+                getattr(mf, "diis_start_cycle", 1)
+                if getattr(mf, "diis_start_cycle", 1) is not None
+                else 1
+            ),
+        }
+        cycles = getattr(mf, "cycles", None)
+        if cycles is not None:
+            try:
+                attempt["cycles"] = int(cycles)
+            except (TypeError, ValueError):
+                # Some backend wrappers may expose a non-scalar diagnostic.
+                pass
+        attempts.append(attempt)
+
+    def _kernel_from_latest_density(purpose: str) -> float:
+        dm0 = mf.make_rdm1()
+        value = float(mf.kernel(dm0=dm0))
+        _record_attempt(purpose, value)
+        return value
+
+    def _set_controls(
+        *,
+        level_shift: float,
+        damp: float,
+        max_cycle: int,
+        diis_space: int,
+        diis_start_cycle: int,
+    ) -> None:
+        mf.level_shift = float(level_shift)
+        mf.damp = float(damp)
+        mf.max_cycle = int(max_cycle)
+        mf.diis_space = int(diis_space)
+        mf.diis_start_cycle = int(diis_start_cycle)
+
+    try:
+        energy = float(mf(mol) if mol is not None else mf.kernel())
+        _record_attempt("default", energy)
+
+        initial_is_unshifted = (
+            abs(float(getattr(mf, "level_shift", 0.0) or 0.0)) < 1.0e-15
+            and abs(float(getattr(mf, "damp", 0.0) or 0.0)) < 1.0e-15
+        )
+        if bool(getattr(mf, "converged", False)) and initial_is_unshifted:
+            return energy, {"converged": True, "attempts": attempts}
+
+        stabilized_at = 0.0
+        if not bool(getattr(mf, "converged", False)):
+            _set_controls(
+                level_shift=0.2,
+                damp=0.2,
+                max_cycle=max(original_max_cycle, 150),
+                diis_space=max(original_diis_space, 12),
+                diis_start_cycle=max(original_diis_start_cycle, 4),
+            )
+            energy = _kernel_from_latest_density("mild_stabilization")
+            if bool(getattr(mf, "converged", False)):
+                stabilized_at = 0.2
+            else:
+                _set_controls(
+                    level_shift=0.5,
+                    damp=0.5,
+                    max_cycle=max(original_max_cycle, 300),
+                    diis_space=max(original_diis_space, 16),
+                    diis_start_cycle=max(original_diis_start_cycle, 8),
+                )
+                energy = _kernel_from_latest_density("strong_stabilization")
+                if not bool(getattr(mf, "converged", False)):
+                    raise SCFConvergenceError(
+                        "SCF did not converge after mild and strong stabilization retries.",
+                        attempts,
+                    )
+                stabilized_at = 0.5
+        else:
+            # A caller-supplied shifted default happened to converge.  It still
+            # has to pass through physical, unshifted cleanup before returning.
+            stabilized_at = max(
+                abs(float(getattr(mf, "level_shift", 0.0) or 0.0)),
+                abs(float(getattr(mf, "damp", 0.0) or 0.0)),
+            )
+
+        # Avoid an abrupt 0.5 -> 0.0 or 0.2 -> 0.0 change.  Reusing the latest
+        # converged density at each point makes each step a continuation of the
+        # same stationary solution, while delayed DIIS lets damping act first.
+        deshift_levels: List[float] = []
+        if stabilized_at > 0.2 + 1.0e-15:
+            deshift_levels.append(0.2)
+        if stabilized_at > 0.1 + 1.0e-15:
+            deshift_levels.append(0.1)
+        for level in deshift_levels:
+            _set_controls(
+                level_shift=level,
+                damp=level,
+                max_cycle=max(original_max_cycle, 300),
+                diis_space=max(original_diis_space, 16),
+                diis_start_cycle=max(original_diis_start_cycle, 4 if level >= 0.2 else 2),
+            )
+            label = str(level).replace(".", "p")
+            energy = _kernel_from_latest_density(f"deshift_{label}")
+            if not bool(getattr(mf, "converged", False)):
+                raise SCFConvergenceError(
+                    f"SCF stabilization converged, but de-shifting to {level:.1f} Eh failed.",
+                    attempts,
+                )
+
+        # Level shifting is only a convergence aid.  Leaving it active corrupts
+        # virtual orbital eigenvalues and makes the returned energy correspond
+        # to a modified Fock operator.  The final result must therefore be an
+        # explicitly converged zero-shift, zero-damping calculation.
+        _set_controls(
+            level_shift=0.0,
+            damp=0.0,
+            max_cycle=max(original_max_cycle, 300),
+            diis_space=max(original_diis_space, 16),
+            diis_start_cycle=original_diis_start_cycle,
+        )
+        energy = _kernel_from_latest_density("zero_shift_cleanup")
+        if not bool(getattr(mf, "converged", False)):
+            raise SCFConvergenceError(
+                "SCF stabilization converged, but the required zero-shift cleanup SCF failed.",
+                attempts,
+            )
         return energy, {"converged": True, "attempts": attempts}
-
-    dm0 = mf.make_rdm1()
-    mf.level_shift = 0.2
-    mf.damp = 0.2
-    mf.diis_space = max(int(getattr(mf, "diis_space", 8)), 12)
-    mf.max_cycle = max(int(getattr(mf, "max_cycle", 100)), 150)
-    energy = float(mf.kernel(dm0=dm0))
-    attempts.append({
-        "attempt": 2,
-        "converged": bool(mf.converged),
-        "energy_hartree": energy,
-        "level_shift": 0.2,
-        "damp": 0.2,
-        "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
-        "diis_space": int(getattr(mf, "diis_space", 0) or 0),
-    })
-    if not mf.converged:
-        raise SCFConvergenceError(
-            "SCF did not converge after the stabilized retry.",
-            attempts,
-        )
-
-    # Level shifting is only a convergence aid.  Leaving it active corrupts
-    # the virtual orbital eigenvalues subsequently consumed by the frontier
-    # screen.  Re-diagonalize and converge once more with the physical,
-    # unshifted Fock operator before exposing energies or orbitals downstream.
-    dm_clean = mf.make_rdm1()
-    mf.level_shift = 0.0
-    mf.damp = 0.0
-    energy = float(mf.kernel(dm0=dm_clean))
-    attempts.append({
-        "attempt": 3,
-        "purpose": "unshifted_cleanup_after_stabilized_retry",
-        "converged": bool(mf.converged),
-        "energy_hartree": energy,
-        "level_shift": 0.0,
-        "damp": 0.0,
-        "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
-        "diis_space": int(getattr(mf, "diis_space", 0) or 0),
-    })
-    if not mf.converged:
-        raise SCFConvergenceError(
-            "SCF stabilization converged, but the required unshifted cleanup SCF failed.",
-            attempts,
-        )
-    return energy, {"converged": True, "attempts": attempts}
+    finally:
+        # Do not leak retry-only iteration controls into the next geometry
+        # point.  level_shift/damp deliberately remain physical zeros.
+        mf.level_shift = 0.0
+        mf.damp = 0.0
+        mf.max_cycle = original_max_cycle
+        mf.diis_space = original_diis_space
+        mf.diis_start_cycle = original_diis_start_cycle
 
 
 def spin_square_summary(mf) -> Optional[Dict[str, float]]:

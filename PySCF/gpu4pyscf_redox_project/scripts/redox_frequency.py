@@ -65,6 +65,96 @@ HESSIAN_CAPABILITY_POLICY = {
 }
 
 
+class ImaginaryFrequencyError(RuntimeError):
+    """Structured hard-gate failure for a non-minimum harmonic analysis.
+
+    Stage 5 attaches signature-addressed diagnostic artifacts before raising
+    this exception.  Keeping the diagnostic payload on the exception lets the
+    top-level failure JSON expose the affected electronic state without
+    weakening the strictly-positive-frequency requirement used by RRHO/qRRHO.
+    """
+
+    def __init__(
+        self,
+        *,
+        state_label: str,
+        classification: str,
+        frequencies_cm1: Any,
+        negative_mode_indices: Any,
+        diagnostic_json_path: str,
+        diagnostic_npz_path: str,
+        displaced_seed_xyz: Any,
+    ) -> None:
+        frequencies = [float(value) for value in frequencies_cm1]
+        indices = [int(value) for value in negative_mode_indices]
+        self.diagnostics = {
+            "state_label": str(state_label),
+            "classification": str(classification),
+            "frequencies_cm1": frequencies,
+            "negative_mode_indices": indices,
+            "negative_frequencies_cm1": [frequencies[index] for index in indices],
+            "diagnostic_json_path": str(diagnostic_json_path),
+            "diagnostic_npz_path": str(diagnostic_npz_path),
+            "displaced_seed_xyz": json_safe(displaced_seed_xyz),
+            "negative_mode_abs_or_drop_applied": False,
+        }
+        super().__init__(
+            f"{state_label} failed the imaginary-frequency hard gate "
+            f"({classification}); negative modes are never absolute-valued or "
+            f"dropped before RRHO/qRRHO: frequencies_cm1={frequencies}; "
+            f"diagnostic_json={diagnostic_json_path}"
+        )
+
+
+def normal_mode_displacement_seeds(
+    xyz_angstrom: Any,
+    normalized_mode: Any,
+    max_atom_displacement_angstrom: float = 0.10,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, float]]:
+    """Return +/- Cartesian seeds scaled by the largest atomic displacement.
+
+    ``pyscf.hessian.thermo.harmonic_analysis`` reports Cartesian normal-mode
+    directions.  Their overall normalization is arbitrary for the purpose of
+    generating a geometry seed, so the direction is rescaled such that the
+    atom moving farthest is displaced by the requested distance.  Both signs
+    are required because a normal-mode eigenvector has no physical sign.
+    """
+    coordinates = np.asarray(xyz_angstrom, dtype=float)
+    mode = np.asarray(normalized_mode, dtype=float)
+    if coordinates.ndim != 2 or coordinates.shape[1] != 3:
+        raise ValueError(
+            f"xyz_angstrom must have shape (natm, 3), got {coordinates.shape}"
+        )
+    if mode.shape != coordinates.shape:
+        raise ValueError(
+            "normalized_mode must match xyz_angstrom shape; "
+            f"got {mode.shape} and {coordinates.shape}"
+        )
+    if not np.all(np.isfinite(coordinates)) or not np.all(np.isfinite(mode)):
+        raise ValueError("Normal-mode seed coordinates/direction must be finite")
+    requested = float(max_atom_displacement_angstrom)
+    if not np.isfinite(requested) or requested <= 0.0:
+        raise ValueError("max_atom_displacement_angstrom must be finite and positive")
+    per_atom_norm = np.linalg.norm(mode, axis=1)
+    raw_maximum = float(np.max(per_atom_norm)) if per_atom_norm.size else 0.0
+    if not np.isfinite(raw_maximum) or raw_maximum <= np.finfo(float).eps:
+        raise ValueError("Normal-mode direction has zero or non-finite norm")
+    scale = requested / raw_maximum
+    displacement = mode * scale
+    applied_maximum = float(np.max(np.linalg.norm(displacement, axis=1)))
+    return (
+        coordinates + displacement,
+        coordinates - displacement,
+        displacement,
+        {
+            "requested_max_atom_displacement_angstrom": requested,
+            "raw_max_atom_mode_norm": raw_maximum,
+            "mode_scale_factor": float(scale),
+            "applied_max_atom_displacement_angstrom": applied_maximum,
+        },
+    )
+
+
 def _dispersion_is_active(mf: Any) -> bool:
     """Fail-closed detector for plugin-style SCF dispersion corrections."""
     runtime_disp_value = getattr(mf, "disp", None)
@@ -593,14 +683,21 @@ def json_safe(value: Any) -> Any:
     return value
 
 
-def harmonic_rrho(
+def harmonic_mode_analysis(
     mf: Any,
     hessian: np.ndarray,
     temperature_K: float = BENCH_TEMPERATURE_K,
     pressure_Pa: float = BENCH_PRESSURE_PA,
     frequency_scale_factor: float = BENCH_FREQUENCY_SCALE_FACTOR,
     qrrho_numerical_cutoff_cm1: Optional[float] = None,
-) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+) -> Tuple[Dict[str, Any], np.ndarray, np.ndarray]:
+    """Expose projected harmonic modes before any RRHO positivity gate.
+
+    Negative projected modes are valid *diagnostic* output from the Hessian,
+    even though they are not valid input to RRHO/qRRHO.  The caller therefore
+    gets the complete analysis and scaled frequency arrays first and can save
+    the Hessian/mode evidence needed to repair the upstream geometry.
+    """
     from pyscf.hessian import thermo
 
     if frequency_scale_factor <= 0:
@@ -619,29 +716,9 @@ def harmonic_rrho(
     )
     if not np.all(np.isfinite(scaled_freq_au)) or not np.all(np.isfinite(scaled_freq_cm1)):
         raise RuntimeError("Harmonic analysis returned non-finite frequencies.")
-    if np.any(scaled_freq_cm1 <= 0.0):
-        raise RuntimeError(
-            "RRHO/qRRHO requires strictly positive projected vibrational frequencies; "
-            f"got {scaled_freq_cm1.tolist()}"
-        )
-    rrho = thermo.thermo(
-        mf,
-        scaled_freq_au,
-        temperature=float(temperature_K),
-        pressure=float(pressure_Pa),
-    )
-    cutoff_rrho: Optional[Dict[str, Any]] = None
     included_mask = np.ones(scaled_freq_cm1.shape, dtype=bool)
     if qrrho_numerical_cutoff_cm1 is not None:
         included_mask = scaled_freq_cm1 >= float(qrrho_numerical_cutoff_cm1)
-        cutoff_rrho = json_safe(
-            thermo.thermo(
-                mf,
-                scaled_freq_au[included_mask],
-                temperature=float(temperature_K),
-                pressure=float(pressure_Pa),
-            )
-        )
     safe_analysis = json_safe(analysis)
     safe_analysis["unscaled_freq_au"] = safe_analysis.pop("freq_au")
     safe_analysis["unscaled_freq_wavenumber_cm1"] = safe_analysis.pop("freq_wavenumber")
@@ -656,7 +733,81 @@ def harmonic_rrho(
     safe_analysis["qrrho_numerical_cutoff_cm1"] = qrrho_numerical_cutoff_cm1
     safe_analysis["qrrho_included_mode_indices"] = np.flatnonzero(included_mask).tolist()
     safe_analysis["qrrho_excluded_mode_indices"] = np.flatnonzero(~included_mask).tolist()
-    return safe_analysis, json_safe(rrho), cutoff_rrho
+    return safe_analysis, scaled_freq_au, scaled_freq_cm1
+
+
+def rrho_from_harmonic_frequencies(
+    mf: Any,
+    scaled_freq_au: Any,
+    scaled_freq_cm1: Any,
+    temperature_K: float = BENCH_TEMPERATURE_K,
+    pressure_Pa: float = BENCH_PRESSURE_PA,
+    qrrho_numerical_cutoff_cm1: Optional[float] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Evaluate RRHO only after enforcing strictly positive frequencies."""
+    from pyscf.hessian import thermo
+
+    frequencies_au = np.asarray(scaled_freq_au, dtype=float).reshape(-1)
+    frequencies_cm1 = np.asarray(scaled_freq_cm1, dtype=float).reshape(-1)
+    if frequencies_au.shape != frequencies_cm1.shape:
+        raise ValueError("Atomic-unit and wavenumber frequency arrays must match")
+    if not np.all(np.isfinite(frequencies_au)) or not np.all(
+        np.isfinite(frequencies_cm1)
+    ):
+        raise RuntimeError("RRHO frequency arrays contain non-finite values.")
+    if np.any(frequencies_cm1 <= 0.0):
+        raise RuntimeError(
+            "RRHO/qRRHO requires strictly positive projected vibrational frequencies; "
+            f"got {frequencies_cm1.tolist()}"
+        )
+    if qrrho_numerical_cutoff_cm1 is not None and qrrho_numerical_cutoff_cm1 <= 0:
+        raise ValueError("qRRHO numerical frequency cutoff must be positive")
+    rrho = thermo.thermo(
+        mf,
+        frequencies_au,
+        temperature=float(temperature_K),
+        pressure=float(pressure_Pa),
+    )
+    cutoff_rrho: Optional[Dict[str, Any]] = None
+    if qrrho_numerical_cutoff_cm1 is not None:
+        included_mask = frequencies_cm1 >= float(qrrho_numerical_cutoff_cm1)
+        cutoff_rrho = json_safe(
+            thermo.thermo(
+                mf,
+                frequencies_au[included_mask],
+                temperature=float(temperature_K),
+                pressure=float(pressure_Pa),
+            )
+        )
+    return json_safe(rrho), cutoff_rrho
+
+
+def harmonic_rrho(
+    mf: Any,
+    hessian: np.ndarray,
+    temperature_K: float = BENCH_TEMPERATURE_K,
+    pressure_Pa: float = BENCH_PRESSURE_PA,
+    frequency_scale_factor: float = BENCH_FREQUENCY_SCALE_FACTOR,
+    qrrho_numerical_cutoff_cm1: Optional[float] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Backward-compatible combined harmonic-analysis and RRHO helper."""
+    analysis, scaled_freq_au, scaled_freq_cm1 = harmonic_mode_analysis(
+        mf,
+        hessian,
+        temperature_K=temperature_K,
+        pressure_Pa=pressure_Pa,
+        frequency_scale_factor=frequency_scale_factor,
+        qrrho_numerical_cutoff_cm1=qrrho_numerical_cutoff_cm1,
+    )
+    rrho, cutoff_rrho = rrho_from_harmonic_frequencies(
+        mf,
+        scaled_freq_au,
+        scaled_freq_cm1,
+        temperature_K=temperature_K,
+        pressure_Pa=pressure_Pa,
+        qrrho_numerical_cutoff_cm1=qrrho_numerical_cutoff_cm1,
+    )
+    return analysis, rrho, cutoff_rrho
 
 
 def rotational_data(mol: Any) -> Dict[str, Any]:

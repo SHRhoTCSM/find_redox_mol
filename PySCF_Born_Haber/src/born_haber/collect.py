@@ -88,7 +88,7 @@ def collect_liec_results(project_root,profile_json,reference_csv,*,strict_refere
         electronic_red=conformer_ensemble_free_energy_eV([float(x["states"]["reduced"]["energies"]["born_haber_electronic_composite_eV"]) for x in reduced],[1.0]*len(reduced),temperature)
         electronic_delta=reduction_delta_g_eV(electronic_red,electronic_ox)
         electronic={"oxidized_ensemble_g_eV":electronic_ox,"reduced_ensemble_g_eV":electronic_red,"delta_g_reduction_eV":electronic_delta,"potential_V_vs_Li":absolute_reference_reduction_potential_V(electronic_delta,1,absolute)}
-        rrho_valid=all(x["states"][state]["energies"].get("born_haber_rrho_composite_eV") is not None for x in by_n[n] for state in ("oxidized","reduced"))
+        rrho_valid=all(x["states"]["oxidized"]["energies"].get("born_haber_rrho_composite_eV") is not None for x in oxidized) and all(x["states"]["reduced"]["energies"].get("born_haber_rrho_composite_eV") is not None for x in reduced)
         rrho=None
         if rrho_valid:
             rrho_ox=conformer_ensemble_free_energy_eV([float(x["states"]["oxidized"]["energies"]["born_haber_rrho_composite_eV"]) for x in oxidized],[1.0]*len(oxidized),temperature)

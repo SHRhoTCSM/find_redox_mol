@@ -102,6 +102,26 @@ def test_pipeline_diagnostics_exposes_stage5_failure(tmp_path: Path) -> None:
     assert diagnostic["failure_result_json"] == str(failed.resolve())
 
 
+def test_failure_category_recognizes_rrho_positive_frequency_message() -> None:
+    category = collect._failure_category(
+        "RuntimeError",
+        "RRHO/qRRHO requires strictly positive projected vibrational frequencies",
+        [],
+    )
+
+    assert category == "imaginary_frequency_gate"
+
+
+def test_geometry_maxsteps_is_not_mislabeled_by_incidental_scf_log() -> None:
+    category = collect._failure_category(
+        "RuntimeError",
+        "Geometry optimization did not converge within 100 steps",
+        ["converged SCF energy = -100.0", "SCF cycle 50"],
+    )
+
+    assert category == "geometry_optimization"
+
+
 def test_pipeline_diagnostics_preserves_geometry_scf_context(tmp_path: Path) -> None:
     tag = "LiEC4_conf01"
     for stage in ("stage1", "stage2"):
@@ -137,6 +157,14 @@ def test_pipeline_diagnostics_preserves_geometry_scf_context(tmp_path: Path) -> 
     assert diagnostic["failure_category"] == "scf_convergence"
     assert diagnostic["failure_scf_geometry_evaluation"] == 7
     assert diagnostic["failure_scf_attempt_count"] == 2
+    assert diagnostic["failure_scf_attempts"][-1] == {
+        "attempt": 2,
+        "converged": False,
+    }
+    assert diagnostic["failure_scf_last_attempt"] == {
+        "attempt": 2,
+        "converged": False,
+    }
     assert diagnostic["stage5_status"] == "missing"
     assert diagnostic["stage_diagnostics"]["stage5"]["blocked_by"] == "stage4"
 

@@ -25,7 +25,7 @@ set -euo pipefail
 #   OPT_XC=wb97x-d3bj OPT_BASIS=def2-svpd        # stage1 geometry-optimization level
 #   FINAL_XC=wb97x-d3bj FINAL_BASIS=def2-tzvpd   # stage2+ single-point level (paper-matching basis)
 #   PCM_METHOD=IEF-PCM PCM_EPS=33.6 PCM_LEBEDEV_ORDER=29
-#   MAXSTEPS=100                                  # stage1 geometry optimization step cap
+#   MAXSTEPS=200                                  # stage1/stage4 geometry optimization step cap
 #   DIRECTION=reduction THERMAL_MODEL=both
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
 #   RUN_STAGE3=1                                  # set to 0 to skip the diagnostic vertical stage3 run
@@ -34,6 +34,7 @@ set -euo pipefail
 #   CUDA_COMPAT=/usr/local/cuda-12.8/compat       # set empty to disable; same default as run_redox_pipeline.py
 #   MAX_PARALLEL=1                                 # simultaneous GPU jobs; raise only when resources allow
 #   FORCE=1                                        # default: regenerate inputs and recompute all stages/caches
+#   ONLY_TAGS="LiEC3_conf01_... LiEC4_conf03_..." # exact-tag allowlist; blank runs all jobs
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
@@ -65,7 +66,7 @@ FINAL_BASIS="${FINAL_BASIS:-def2-tzvpd}"
 PCM_METHOD="${PCM_METHOD:-IEF-PCM}"
 PCM_EPS="${PCM_EPS:-33.6}"
 PCM_LEBEDEV_ORDER="${PCM_LEBEDEV_ORDER:-29}"
-MAXSTEPS="${MAXSTEPS:-100}"
+MAXSTEPS="${MAXSTEPS:-200}"
 DIRECTION="${DIRECTION:-reduction}"
 THERMAL_MODEL="${THERMAL_MODEL:-both}"
 REFERENCE_PROFILE_JSON="${REFERENCE_PROFILE_JSON:-profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json}"
@@ -80,10 +81,21 @@ FORCE="${FORCE:-1}" # 0: 기존 계산 skip 1: 기존계산 redo
 # available as an explicit override for multi-GPU/resource-managed hosts, but
 # is unsafe as the default on a single GPU.
 MAX_PARALLEL="${MAX_PARALLEL:-1}" # simultaneous full GPU jobs
+ONLY_TAGS="${ONLY_TAGS:-}"
 
 if ! [[ "${MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_PARALLEL must be a positive integer; got: ${MAX_PARALLEL}" >&2
   exit 2
+fi
+
+ONLY_TAG_LIST=()
+if [[ -n "${ONLY_TAGS}" ]]; then
+  # Deliberately whitespace-split. Generated tags cannot contain whitespace.
+  read -r -a ONLY_TAG_LIST <<<"${ONLY_TAGS}"
+  if [[ "${#ONLY_TAG_LIST[@]}" -eq 0 ]]; then
+    echo "ONLY_TAGS was provided but contained no tags" >&2
+    exit 2
+  fi
 fi
 
 DEFAULT_SOURCE_STAGE1_JSONS=(
@@ -134,7 +146,37 @@ if [[ "${#JOB_ROWS[@]}" -ne "${EXPECTED_JOB_COUNT}" ]]; then
   exit 2
 fi
 
-echo "LiECn run configuration: FORCE=${FORCE} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${EXPECTED_JOB_COUNT}"
+if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
+  ALL_JOB_ROWS=("${JOB_ROWS[@]}")
+  SELECTED_JOB_ROWS=()
+  for row in "${ALL_JOB_ROWS[@]}"; do
+    IFS=$'\t' read -r _n _conformer_index candidate_tag _metadata_json <<<"${row}"
+    for requested_tag in "${ONLY_TAG_LIST[@]}"; do
+      if [[ "${candidate_tag}" == "${requested_tag}" ]]; then
+        SELECTED_JOB_ROWS+=("${row}")
+        break
+      fi
+    done
+  done
+  for requested_tag in "${ONLY_TAG_LIST[@]}"; do
+    found=0
+    for row in "${ALL_JOB_ROWS[@]}"; do
+      IFS=$'\t' read -r _n _conformer_index candidate_tag _metadata_json <<<"${row}"
+      if [[ "${candidate_tag}" == "${requested_tag}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if [[ "${found}" -ne 1 ]]; then
+      echo "ONLY_TAGS contains an unknown exact tag: ${requested_tag}" >&2
+      exit 2
+    fi
+  done
+  JOB_ROWS=("${SELECTED_JOB_ROWS[@]}")
+fi
+
+SELECTED_JOB_COUNT="${#JOB_ROWS[@]}"
+echo "LiECn run configuration: FORCE=${FORCE} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT}"
 
 # Prints nothing; exit 0 if $1 is an existing JSON file with "status":"success".
 stage_output_ok() {
@@ -236,6 +278,7 @@ run_one_conformer() {
         --output-dir "${out}/results_stage4" \
         --device "${DEVICE}" \
         --opt-level low \
+        --maxsteps "${MAXSTEPS}" \
         --xc "${OPT_XC}" --basis "${OPT_BASIS}" \
         --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
         --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
@@ -282,6 +325,6 @@ for pid in "${active_pids[@]}"; do
   wait "${pid}" || status=1
 done
 
-echo "All ${EXPECTED_JOB_COUNT} Li+(EC)n conformer runs finished (exit status ${status})."
+echo "All ${SELECTED_JOB_COUNT} selected Li+(EC)n conformer runs finished (exit status ${status})."
 echo "Per-job logs: ${PROJECT_ROOT}/n*/conformer_*/run.log"
 exit "${status}"

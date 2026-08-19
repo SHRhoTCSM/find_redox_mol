@@ -7,10 +7,10 @@
 각 n과 conformer에 대해 산화 상태 Li+(EC)n(+1, singlet)와 환원 상태 Li(EC)n(0, doublet)를 각각 계산한다.
 
 1. gas `wB97X-D3BJ/def2-SVPD` geometry optimization
-2. 같은 수준의 gas Hessian 및 RRHO
+2. 같은 수준의 gas Hessian; true minimum일 때만 RRHO
 3. 최적화된 동일 geometry에서 `wB97X-D3BJ/def2-TZVPD` gas/IEF-PCM(ε=33.6) single point
 4. conformer별
-   `Gsol = Ehigh,gas + (Ehigh,PCM-Ehigh,gas) + (Glow,RRHO-Elow,gas)`
+   `Gsol = Ehigh,gas + (Ehigh,PCM-Ehigh,gas) + (Glow,RRHO-Elow,gas)` (RRHO minimum gate 통과 시)
 5. 산화종과 환원종의 conformer ensemble을 독립적으로 조립
 6. `ΔGred = GRed,ens - GOx,ens`
 7. `E(vs Li/Li+) = -ΔGred/n - 1.4 V`
@@ -27,6 +27,12 @@ geomeTRIC이 에너지/gradient를 요청하는 모든 geometry에서 다음 순
 - 위 과정이 모두 성공한 뒤에만 nuclear gradient 계산
 
 재시도가 실패하면 그 geometry에서 gradient를 만들지 않고 작업을 즉시 실패 처리한다. 최종 SP, Hessian, population/cube도 수렴 SCF만 소비한다.
+
+## Frequency와 electronic 경로
+
+Li–EC cluster의 매우 낮은 intermolecular mode 때문에 signed frequency가 0 이하일 수 있다. Hessian, signed frequency, normal mode와 reduced mass는 minimum gate보다 먼저 `gas_frequency_data.npz`에 저장한다. 음의 mode를 `abs()`로 바꾸거나 true minimum으로 표시하지 않는다.
+
+Minimum gate가 실패해도 reference가 ZPE/entropy를 생략한 electronic cycle, TZVPD gas/PCM SP와 reduced radical 분석은 계속한다. 이때 RRHO 필드는 `null`, `rrho_thermochemistry_valid=false`이며 summary 상태는 `success_electronic_rrho_incomplete`다. Production RRHO가 필요하면 저장된 가장 낮은 normal mode의 ± 방향으로 재최적화한 뒤 frequency를 다시 계산해야 한다.
 
 ## 입력 conformer
 
@@ -69,13 +75,13 @@ PYTHON_BIN=python bash run_liec_n_pcm.sh /path/to/run_root
 
 ## reference 검증 결과
 
-`collect-liec`은 12개 job의 SCF/geometry/frequency/checksum gate를 먼저 검증한 다음 다음 파일을 만든다.
+`collect-liec`은 12개 job의 electronic SCF/geometry/checksum 및 radical-artifact gate를 먼저 검증한 다음 다음 파일을 만든다. Frequency minimum/RRHO 상태는 독립적으로 보고한다.
 
 - `summary/liec_n_summary.json`
 - `summary/liec_n_potentials.csv`
 - `summary/liec_n_reference_comparison.svg`
 
-비교 대상 C-PCM reference는 n=1..4에 대해 0.58, 0.43, 0.12, 0.04 V vs Li다. reference는 공개 exact geometry가 없고 FeCp+/0 calibration을 사용하므로, 요청된 +1.4 V Li constant 결과와의 비교는 exact reproduction이 아니라 model/calibration sensitivity 확인이다. reference가 ZPE/entropy를 생략했기 때문에 electronic Born–Haber 값을 주 비교량으로 사용하고 RRHO 결과도 함께 기록한다.
+비교 대상 C-PCM reference는 n=1..4에 대해 0.58, 0.43, 0.12, 0.04 V vs Li다. reference는 공개 exact geometry가 없고 FeCp+/0 calibration을 사용하므로, 요청된 +1.4 V Li constant 결과와의 비교는 exact reproduction이 아니라 model/calibration sensitivity 확인이다. reference가 ZPE/entropy를 생략했기 때문에 electronic Born–Haber 값을 주 비교량으로 사용한다. RRHO는 Ox/Red minimum gate가 모두 통과한 n에만 기록한다.
 
 ## 검사 명령
 

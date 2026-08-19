@@ -46,14 +46,18 @@ from redox_common import (
     settings_signature,
     software_versions,
     solvent_runtime_snapshot,
+    write_xyz,
 )
 from redox_frequency import (
     HESSIAN_CAPABILITY_POLICY,
+    ImaginaryFrequencyError,
     analytic_hessian,
     atomic_write_npz,
     center_gradient,
-    harmonic_rrho,
+    harmonic_mode_analysis,
+    normal_mode_displacement_seeds,
     rotational_data,
+    rrho_from_harmonic_frequencies,
     symmetrize_and_validate_hessian,
     thermo_value,
 )
@@ -73,6 +77,7 @@ from redox_thermo import (
 
 STAGE_NAME = "stage5_direct_solution_thermochemistry"
 STATE_STAGE_NAME = "stage5_direct_solution_state_thermochemistry"
+IMAGINARY_DIAGNOSTIC_STAGE_NAME = "stage5_imaginary_frequency_diagnostic"
 THERMAL_PHASES = {"gas", "pcm", "smd"}
 
 
@@ -139,6 +144,183 @@ def _required_mode_count(natm: int, rotor_type: str) -> int:
     if natm <= 1:
         return 0
     return 3 * natm - (5 if rotor_type == "linear" else 6)
+
+
+def _real_mode_array(value: Any, *, label: str) -> np.ndarray:
+    if isinstance(value, Mapping) and "real" in value:
+        imaginary = np.asarray(value.get("imag", []), dtype=float)
+        if imaginary.size and float(np.max(np.abs(imaginary))) > 1.0e-8:
+            raise RuntimeError(f"{label} contains unresolved complex values.")
+        value = value["real"]
+    array = np.asarray(value, dtype=float)
+    if not np.all(np.isfinite(array)):
+        raise RuntimeError(f"{label} contains non-finite values.")
+    return array
+
+
+def _write_imaginary_frequency_diagnostics(
+    *,
+    tag: str,
+    state_label: str,
+    state: Mapping[str, Any],
+    state_identity: Mapping[str, Any],
+    artifact_id: str,
+    state_root: Path,
+    elems: Sequence[str],
+    xyz_angstrom: np.ndarray,
+    geometry_hash: str,
+    method: Mapping[str, Any],
+    method_signature: str,
+    thermal_phase: str,
+    thermal_protocol: Mapping[str, Any],
+    thermal_signature: str,
+    center_energy: float,
+    center_scf: Mapping[str, Any],
+    center_gradient_array: np.ndarray,
+    center_gradient_info: Mapping[str, Any],
+    hessian: np.ndarray,
+    hessian_record: Mapping[str, Any],
+    analysis: Mapping[str, Any],
+    frequencies_cm1: Sequence[float],
+    classification: str,
+    device: str,
+    max_atom_displacement_angstrom: float = 0.10,
+) -> Dict[str, Any]:
+    """Persist non-minimum evidence without touching successful cache files."""
+    frequencies = np.asarray(frequencies_cm1, dtype=float).reshape(-1)
+    negative_indices = np.flatnonzero(frequencies < 0.0)
+    if negative_indices.size == 0:
+        raise ValueError("Imaginary-frequency diagnostics require a negative mode")
+    normalized_modes = _real_mode_array(
+        analysis.get("norm_mode", []), label="normalized harmonic modes"
+    )
+    expected_mode_shape = (frequencies.size, len(elems), 3)
+    if normalized_modes.shape != expected_mode_shape:
+        raise RuntimeError(
+            "Normalized-mode array does not match frequencies/geometry: "
+            f"{normalized_modes.shape} != {expected_mode_shape}"
+        )
+
+    diagnostic_npz_path = state_root / (
+        f"{tag}.{state_label}.imaginary_frequency_diagnostic.npz"
+    )
+    diagnostic_json_path = state_root / (
+        f"{tag}.{state_label}.imaginary_frequency_diagnostic.json"
+    )
+    seed_records = []
+    seed_displacements = []
+    seed_plus_coordinates = []
+    seed_minus_coordinates = []
+    for raw_index in negative_indices:
+        mode_index = int(raw_index)
+        plus_xyz, minus_xyz, displacement, displacement_info = (
+            normal_mode_displacement_seeds(
+                xyz_angstrom,
+                normalized_modes[mode_index],
+                max_atom_displacement_angstrom=max_atom_displacement_angstrom,
+            )
+        )
+        stem = f"{tag}.{state_label}.imaginary_mode_{mode_index:04d}"
+        plus_path = state_root / f"{stem}.plus_0p10A.xyz"
+        minus_path = state_root / f"{stem}.minus_0p10A.xyz"
+        comment_base = (
+            f"diagnostic seed only; {state_label}; mode_index={mode_index}; "
+            f"frequency_cm-1={frequencies[mode_index]:.10f}; "
+            "must be reoptimized in the upstream state-specific stage"
+        )
+        write_xyz(plus_path, elems, plus_xyz, comment=f"{comment_base}; sign=plus")
+        write_xyz(minus_path, elems, minus_xyz, comment=f"{comment_base}; sign=minus")
+        seed_displacements.append(displacement)
+        seed_plus_coordinates.append(plus_xyz)
+        seed_minus_coordinates.append(minus_xyz)
+        seed_records.append(
+            {
+                "mode_index_zero_based": mode_index,
+                "mode_number_one_based": mode_index + 1,
+                "frequency_cm1": float(frequencies[mode_index]),
+                **displacement_info,
+                "plus_xyz_path": str(plus_path.resolve()),
+                "plus_xyz_sha256": file_sha256(plus_path),
+                "minus_xyz_path": str(minus_path.resolve()),
+                "minus_xyz_sha256": file_sha256(minus_path),
+                "purpose": "upstream_reoptimization_seed_only",
+            }
+        )
+
+    arrays = {
+        "hessian_hartree_per_bohr2": np.asarray(hessian, dtype=float),
+        "frequencies_cm1": frequencies,
+        "normalized_modes": normalized_modes,
+        "center_gradient_hartree_per_bohr": np.asarray(
+            center_gradient_array, dtype=float
+        ),
+        "negative_mode_indices": np.asarray(negative_indices, dtype=int),
+        "seed_displacements_angstrom": np.asarray(seed_displacements, dtype=float),
+        "seed_plus_coordinates_angstrom": np.asarray(
+            seed_plus_coordinates, dtype=float
+        ),
+        "seed_minus_coordinates_angstrom": np.asarray(
+            seed_minus_coordinates, dtype=float
+        ),
+    }
+    atomic_write_npz(diagnostic_npz_path, **arrays)
+    diagnostic_npz_sha256 = file_sha256(diagnostic_npz_path)
+
+    analysis_without_modes = dict(analysis)
+    analysis_without_modes.pop("norm_mode", None)
+    diagnostic = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "stage": IMAGINARY_DIAGNOSTIC_STAGE_NAME,
+        "status": "failed_imaginary_frequency_hard_gate",
+        "artifact_id": artifact_id,
+        "artifact_identity": dict(state_identity),
+        "tag": tag,
+        "state_label": state_label,
+        "state": dict(state),
+        "phase": "gas" if thermal_phase == "gas" else "implicit_solution",
+        "thermal_phase": thermal_phase,
+        "geometry_sha256": geometry_hash,
+        "method": dict(method),
+        "method_signature": method_signature,
+        "thermal_protocol": dict(thermal_protocol),
+        "thermal_signature": thermal_signature,
+        "center_electronic_energy_hartree": float(center_energy),
+        "center_scf": dict(center_scf),
+        "center_gradient": dict(center_gradient_info),
+        "hessian": dict(hessian_record),
+        "frequency_analysis_without_normalized_modes": analysis_without_modes,
+        "frequencies_cm1": frequencies.tolist(),
+        "imaginary_frequency_classification": str(classification),
+        "negative_mode_indices": negative_indices.astype(int).tolist(),
+        "negative_frequencies_cm1": frequencies[negative_indices].tolist(),
+        "negative_mode_abs_or_drop_applied": False,
+        "rrho_qrrho_evaluated": False,
+        "diagnostic_array_artifact": {
+            "path": str(diagnostic_npz_path.resolve()),
+            "sha256": diagnostic_npz_sha256,
+            "format": "numpy_npz_compressed",
+            "arrays": {
+                name: {"shape": list(value.shape), "dtype": str(value.dtype)}
+                for name, value in arrays.items()
+            },
+        },
+        "displaced_seed_xyz": seed_records,
+        "recovery_policy": {
+            "stage5_reoptimization_performed": False,
+            "seed_max_atom_displacement_angstrom": float(
+                max_atom_displacement_angstrom
+            ),
+            "required_action": (
+                "Reoptimize both signs in the affected state-specific upstream "
+                "stage, select a true minimum, and recompute all dependent stages."
+            ),
+        },
+        "software_versions": software_versions(),
+        "device": device,
+        "diagnostic_json_path": str(diagnostic_json_path.resolve()),
+    }
+    atomic_write_json(diagnostic_json_path, diagnostic)
+    return diagnostic
 
 
 def _thermal_signature(
@@ -472,7 +654,8 @@ def compute_state_thermochemistry(
         len(elems),
         max_relative_antisymmetry=float(max_hessian_antisymmetry),
     )
-    analysis, rrho, cutoff_rrho = harmonic_rrho(
+    hessian_record = {**hessian_provenance, "symmetry": symmetry}
+    analysis, scaled_freq_au, scaled_freq_cm1 = harmonic_mode_analysis(
         mf,
         hessian,
         temperature_K=float(temperature_K),
@@ -482,14 +665,57 @@ def compute_state_thermochemistry(
             qrrho_settings["numerical_frequency_cutoff_cm1"]
         ),
     )
-    frequencies = _real_frequency_list(analysis["applied_freq_wavenumber_cm1"])
+    frequencies = _real_frequency_list(scaled_freq_cm1)
     imaginary_class = classify_imaginary_frequencies(frequencies)
-    if any(frequency < 0.0 for frequency in frequencies):
-        raise RuntimeError(
-            f"{state_label} failed the imaginary-frequency hard gate "
-            f"({imaginary_class}). Negative modes are never absolute-valued or "
-            f"dropped before RRHO/qRRHO: frequencies_cm1={frequencies}"
+    negative_mode_indices = [
+        index for index, frequency in enumerate(frequencies) if frequency < 0.0
+    ]
+    if negative_mode_indices:
+        diagnostic = _write_imaginary_frequency_diagnostics(
+            tag=tag,
+            state_label=state_label,
+            state=state,
+            state_identity=state_identity,
+            artifact_id=artifact_id,
+            state_root=state_root,
+            elems=elems,
+            xyz_angstrom=xyz,
+            geometry_hash=geometry_hash,
+            method=method,
+            method_signature=method_signature,
+            thermal_phase=thermal_phase,
+            thermal_protocol=thermal_protocol,
+            thermal_signature=thermal_signature,
+            center_energy=center_energy,
+            center_scf=center_scf,
+            center_gradient_array=gradient,
+            center_gradient_info=gradient_info,
+            hessian=hessian,
+            hessian_record=hessian_record,
+            analysis=analysis,
+            frequencies_cm1=frequencies,
+            classification=imaginary_class,
+            device=device,
         )
+        raise ImaginaryFrequencyError(
+            state_label=state_label,
+            classification=imaginary_class,
+            frequencies_cm1=frequencies,
+            negative_mode_indices=negative_mode_indices,
+            diagnostic_json_path=diagnostic["diagnostic_json_path"],
+            diagnostic_npz_path=diagnostic["diagnostic_array_artifact"]["path"],
+            displaced_seed_xyz=diagnostic["displaced_seed_xyz"],
+        )
+    rrho, cutoff_rrho = rrho_from_harmonic_frequencies(
+        mf,
+        scaled_freq_au,
+        scaled_freq_cm1,
+        temperature_K=float(temperature_K),
+        pressure_Pa=float(pressure_Pa),
+        qrrho_numerical_cutoff_cm1=float(
+            qrrho_settings["numerical_frequency_cutoff_cm1"]
+        ),
+    )
     rotation = rotational_data(mf.mol)
     state_isotropic_rotor_inertia = float(
         sum(float(value) for value in rotation["principal_moments_kg_m2"]) / 3.0
@@ -579,7 +805,7 @@ def compute_state_thermochemistry(
         "center_electronic_energy_hartree": float(center_energy),
         "center_scf": center_scf,
         "center_gradient": gradient_info,
-        "hessian": {**hessian_provenance, "symmetry": symmetry},
+        "hessian": hessian_record,
         "frequency_analysis": analysis,
         "frequencies_cm1": frequencies,
         "imaginary_frequency_classification": imaginary_class,
@@ -1057,6 +1283,8 @@ def direct_solution_thermochemistry(
             started_at,
             exc,
         )
+        if isinstance(exc, ImaginaryFrequencyError):
+            failed["error"]["imaginary_frequency"] = dict(exc.diagnostics)
         failed.update(
             {
                 "schema_version": SCHEMA_VERSION_V2,
