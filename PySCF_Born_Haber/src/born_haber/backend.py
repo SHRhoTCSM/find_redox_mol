@@ -15,6 +15,11 @@ class SCFConvergenceError(RuntimeError):
     def __init__(self, message: str, attempts: Sequence[Mapping[str, Any]], *, context: Mapping[str, Any] | None = None) -> None:
         super().__init__(message); self.attempts = [dict(x) for x in attempts]; self.context = dict(context or {})
 
+class GeometryOptimizationError(RuntimeError):
+    """Geometry failure with durable diagnostics for the failure JSON."""
+    def __init__(self, message: str, optimization_info: Mapping[str, Any]) -> None:
+        super().__init__(message); self.optimization_info = dict(optimization_info)
+
 def _numpy() -> Any:
     import numpy as np
     return np
@@ -81,11 +86,63 @@ def read_xyz(path: str | Path) -> tuple[list[str], list[list[float]]]:
             coordinates.append(xyz)
         if any(line.strip() for line in handle): raise ValueError(f"Unexpected records after {natm} atoms")
     return elements, coordinates
+def read_last_xyz_frame(path: str | Path) -> tuple[list[str], list[list[float]]]:
+    """Read the final complete frame from a concatenated XYZ trajectory."""
+    source = Path(path)
+    lines = source.read_text(encoding="utf-8-sig").splitlines()
+    offset = 0
+    last = None
+    while offset < len(lines):
+        if not lines[offset].strip():
+            offset += 1
+            continue
+        try:
+            natm = int(lines[offset].strip())
+        except ValueError as exc:
+            if last is not None:
+                break
+            raise ValueError(f"Invalid trajectory atom count at line {offset + 1}: {source}") from exc
+        stop = offset + natm + 2
+        if natm <= 0 or stop > len(lines):
+            break
+        try:
+            elements = []
+            coordinates = []
+            for line_number, line in enumerate(lines[offset + 2:stop], start=offset + 3):
+                fields = line.split()
+                if len(fields) < 4:
+                    raise ValueError(f"Malformed trajectory atom line {line_number}: {source}")
+                elements.append(fields[0][0].upper() + fields[0][1:].lower())
+                xyz = [float(value) for value in fields[1:4]]
+                if not all(math.isfinite(value) for value in xyz):
+                    raise ValueError(f"Non-finite trajectory coordinate at line {line_number}: {source}")
+                coordinates.append(xyz)
+        except (ValueError, OverflowError):
+            if last is not None and stop == len(lines):
+                break
+            raise
+        last = (elements, coordinates)
+        offset = stop
+    if last is None:
+        raise ValueError(f"No complete XYZ frame: {source}")
+    return last
 def write_xyz(path: str | Path, elements: Sequence[str], coordinates: Any, *, comment: str) -> None:
     target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(f"{len(elements)}\n{comment}\n")
         for element, xyz in zip(elements, to_cpu_array(coordinates)): handle.write(f"{element:<2s} {float(xyz[0]): .12f} {float(xyz[1]): .12f} {float(xyz[2]): .12f}\n")
+def atomic_xyz(path: str | Path, elements: Sequence[str], coordinates: Any, *, comment: str) -> None:
+    """Atomically replace a single-frame XYZ checkpoint."""
+    target = Path(path); target.parent.mkdir(parents=True, exist_ok=True); temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False, suffix=".xyz.tmp", newline="\n") as handle:
+            handle.write(f"{len(elements)}\n{comment}\n")
+            for element, xyz in zip(elements, to_cpu_array(coordinates)):
+                handle.write(f"{element:<2s} {float(xyz[0]): .12f} {float(xyz[1]): .12f} {float(xyz[2]): .12f}\n")
+            temporary = Path(handle.name)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None and temporary.exists(): temporary.unlink()
 def geometry_sha256(elements: Sequence[str], coordinates: Any) -> str:
     np = _numpy(); return canonical_sha256({"elements": list(elements), "coordinates_angstrom": np.round(np.asarray(coordinates, dtype=float), 10).tolist()})
 def software_versions() -> dict[str, Any]:
@@ -142,21 +199,130 @@ class _GatedMethod:
     def nuc_grad_method(self): return _GradientMethod(self._scanner)
     def __getattr__(self, name): return getattr(self._mf, name)
 
-def trajectory_callback(path: str | Path, tag: str):
+def trajectory_callback(path: str | Path, tag: str, *, preserve_existing: bool = False, checkpoint_xyz_path: str | Path | None = None, checkpoint_json_path: str | Path | None = None, checkpoint_metadata: Mapping[str, Any] | None = None):
     target = Path(path); target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists(): target.unlink()
+    checkpoint_xyz = None if checkpoint_xyz_path is None else Path(checkpoint_xyz_path)
+    checkpoint_json = None if checkpoint_json_path is None else Path(checkpoint_json_path)
+    if not preserve_existing:
+        for stale in (target, checkpoint_xyz, checkpoint_json):
+            if stale is not None and stale.exists(): stale.unlink()
     def callback(env):
         mol = env.get("mol")
         if mol is None: return
+        elements = [mol.atom_symbol(i) for i in range(mol.natm)]
+        coordinates = to_cpu_array(mol.atom_coords(unit="Angstrom"))
         with target.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(f"{mol.natm}\n{tag} cycle={getattr(env.get('self'), 'cycle', None)} energy_hartree={env.get('energy')}\n")
-            for i, xyz in enumerate(to_cpu_array(mol.atom_coords(unit="Angstrom"))): handle.write(f"{mol.atom_symbol(i):<2s} {float(xyz[0]): .12f} {float(xyz[1]): .12f} {float(xyz[2]): .12f}\n")
+            handle.write(f"{mol.natm}\n{tag} segment={env.get('geometry_segment')} cycle={getattr(env.get('self'), 'cycle', None)} energy_hartree={env.get('energy')}\n")
+            for element, xyz in zip(elements, coordinates): handle.write(f"{element:<2s} {float(xyz[0]): .12f} {float(xyz[1]): .12f} {float(xyz[2]): .12f}\n")
+        if checkpoint_xyz is not None and checkpoint_json is not None:
+            atomic_xyz(checkpoint_xyz,elements,coordinates,comment=f"{tag}; last SCF-gated geometry")
+            checkpoint_elements,checkpoint_coordinates=read_xyz(checkpoint_xyz)
+            payload=dict(checkpoint_metadata or {})
+            payload.update({"schema_name":"born_haber.geometry_checkpoint","schema_version":"1.0.0","status":"valid","trajectory_path":str(target.resolve()),"checkpoint_xyz_path":str(checkpoint_xyz.resolve()),"checkpoint_xyz_sha256":file_sha256(checkpoint_xyz),"geometry_sha256":geometry_sha256(checkpoint_elements,checkpoint_coordinates),"elements":checkpoint_elements,"energy_hartree":None if env.get("energy") is None else float(env["energy"]),"updated_at_geometry_segment":env.get("geometry_segment"),"updated_at_geometry_cycle":getattr(env.get("self"),"cycle",None)})
+            atomic_json(checkpoint_json,payload)
     return callback
 def run_geometry_optimization(mf, *, maxsteps: int, retry: Mapping[str, Any], callback=None):
+    """Optimize in restartable segments while preserving the per-step SCF gate.
+
+    Large floppy Li(EC)n clusters can exhaust geomeTRIC's default 100 steps even
+    though their energy and gradients are still improving.  A non-converged
+    segment is therefore continued from its final geometry with a fresh
+    optimizer Hessian.  SCF failures are never converted into restarts: they
+    still raise immediately from the gated scanner.
+    """
     from pyscf.geomopt.geometric_solver import kernel
-    scanner = _SCFConvergenceGatedGradientScanner(mf, retry); converged, mol = kernel(_GatedMethod(mf, scanner), assert_convergence=True, callback=callback, maxsteps=int(maxsteps)); info = {"converged": bool(converged), "maxsteps": int(maxsteps), "scf_convergence_gate": scanner.summary()}
-    if not converged or not info["scf_convergence_gate"]["all_returned_gradients_scf_converged"]: raise RuntimeError("Geometry optimization or SCF gradient gate failed")
-    return mol, info
+    segment_steps = int(maxsteps)
+    max_segments = int(retry.get("geometry_continuation_segments", 3))
+    if segment_steps <= 0 or max_segments <= 0:
+        raise ValueError("geometry maxsteps and continuation segments must be positive")
+    segments = []
+    all_evaluations = []
+    total_scf_retries = 0
+    final_mol = mf.mol
+    for segment_index in range(1, max_segments + 1):
+        start_geometry_hash = geometry_sha256(
+            [final_mol.atom_symbol(i) for i in range(final_mol.natm)],
+            final_mol.atom_coords(unit="Angstrom"),
+        )
+        scanner = _SCFConvergenceGatedGradientScanner(mf, retry)
+        segment_callback = callback
+        if callback is not None:
+            def segment_callback(env, index=segment_index):
+                enriched = dict(env); enriched["geometry_segment"] = index; callback(enriched)
+        converged, final_mol = kernel(
+            _GatedMethod(mf, scanner),
+            assert_convergence=True,
+            callback=segment_callback,
+            maxsteps=segment_steps,
+        )
+        summary = scanner.summary()
+        end_geometry_hash = geometry_sha256(
+            [final_mol.atom_symbol(i) for i in range(final_mol.natm)],
+            final_mol.atom_coords(unit="Angstrom"),
+        )
+        last_attempts = summary["evaluations"][-1].get("attempts", []) if summary["evaluations"] else []
+        segment_record = {
+            "segment": segment_index,
+            "converged": bool(converged),
+            "maxsteps": segment_steps,
+            "geometry_evaluations": summary["geometry_evaluations"],
+            "scf_retry_attempts": summary["scf_retry_attempts"],
+            "all_returned_gradients_scf_converged": summary["all_returned_gradients_scf_converged"],
+            "start_geometry_sha256": start_geometry_hash,
+            "end_geometry_sha256": end_geometry_hash,
+            "end_energy_hartree": None if not last_attempts else last_attempts[-1].get("energy_hartree"),
+            "restart_density_source": "initial_mean_field" if segment_index == 1 else "previous_segment_converged_density",
+        }
+        segments.append(segment_record)
+        total_scf_retries += int(summary["scf_retry_attempts"])
+        for evaluation in summary["evaluations"]:
+            item = dict(evaluation)
+            item["segment"] = segment_index
+            item["segment_evaluation"] = item.pop("evaluation")
+            item["evaluation"] = len(all_evaluations) + 1
+            all_evaluations.append(item)
+        combined = {
+            "enabled": True,
+            "geometry_evaluations": len(all_evaluations),
+            "scf_retry_attempts": total_scf_retries,
+            "all_returned_gradients_scf_converged": bool(all_evaluations) and all(
+                item["scf_converged"] and item["gradient_evaluated"] for item in all_evaluations
+            ),
+            "evaluations": all_evaluations,
+        }
+        info = {
+            "converged": bool(converged),
+            "maxsteps": segment_steps,
+            "maxsteps_per_segment": segment_steps,
+            "maximum_segments": max_segments,
+            "total_step_budget": max_segments * segment_steps,
+            "segments_used": segment_index,
+            "total_geometry_evaluations": len(all_evaluations),
+            "segments": segments,
+            "scf_convergence_gate": combined,
+        }
+        if not summary["all_returned_gradients_scf_converged"]:
+            raise GeometryOptimizationError(f"Geometry SCF gradient gate failed in segment {segment_index}",info)
+        if converged:
+            return final_mol, info
+        if segment_index < max_segments:
+            # PySCF's SCF scanner owns the last converged MOs.  Reuse that
+            # scanner so the next segment starts from the prior density rather
+            # than switching a near-degenerate UKS root via a fresh MINAO guess.
+            mf = scanner._energy_scanner
+            del scanner
+            reset = getattr(mf, "reset", None)
+            if callable(reset):
+                reset(final_mol)
+            else:
+                mf.mol = final_mol
+            release_accelerator_memory()
+    raise GeometryOptimizationError(
+        f"Geometry optimization did not converge after {max_segments} segments "
+        f"({max_segments * segment_steps} allowed steps); SCF converged for all "
+        f"{len(all_evaluations)} evaluated gradients",
+        info,
+    )
 
 def make_mol(elements, coordinates, *, charge: int, spin_2s: int, basis: str, log_path: str | Path):
     from pyscf import gto

@@ -4,7 +4,7 @@ import json, math, time, traceback
 from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-from .backend import HARTREE_TO_EV, SCFConvergenceError, atomic_json, canonical_sha256, file_sha256, frequency_and_rrho, geometry_sha256, make_mf, make_mol, read_xyz, release_accelerator_memory, run_geometry_optimization, run_scf_with_retry, software_versions, spin_square_summary, strict_json, trajectory_callback, write_radical_analysis, write_xyz
+from .backend import GeometryOptimizationError, HARTREE_TO_EV, SCFConvergenceError, atomic_json, atomic_xyz, canonical_sha256, file_sha256, frequency_and_rrho, geometry_sha256, make_mf, make_mol, read_last_xyz_frame, read_xyz, release_accelerator_memory, run_geometry_optimization, run_scf_with_retry, software_versions, spin_square_summary, strict_json, trajectory_callback, write_radical_analysis, write_xyz
 
 def validate_liec_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     profile=json.loads(json.dumps(dict(raw)))
@@ -18,6 +18,8 @@ def validate_liec_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     if int(methods["geometry"].get("max_geometry_steps",0))<=0: raise ValueError("max_geometry_steps must be positive")
     retry=profile.get("scf_retry")
     if not isinstance(retry,dict) or retry.get("gate_every_geometry_gradient") is not True or retry.get("require_unshifted_cleanup") is not True: raise ValueError("SCF gate and unshifted cleanup are mandatory")
+    retry.setdefault("geometry_continuation_segments",3)
+    if int(retry["geometry_continuation_segments"])<=0: raise ValueError("geometry_continuation_segments must be positive")
     solution=profile.get("solution",{})
     if str(solution.get("model","")).lower()!="pcm" or str(solution.get("method","")).upper()!="IEF-PCM" or float(solution.get("epsilon",0))!=33.6: raise ValueError("solution must be IEF-PCM epsilon=33.6")
     if float(profile.get("reference_electrode",{}).get("absolute_potential_V",0))!=1.4: raise ValueError("Li/Li+ absolute reference potential must be +1.4 V")
@@ -32,7 +34,14 @@ def validate_liec_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     if any(float(analysis.get(x,0))<=0 for x in ("cube_resolution_bohr","minimum_dominant_fragment_abs_spin","minimum_dominant_fraction_of_abs_spin")) or float(analysis.get("cube_margin_bohr",-1))<0: raise ValueError("invalid radical analysis settings")
     return profile
 def load_liec_profile(path): return validate_liec_profile(strict_json(path))
-def _method_signature(profile): return canonical_sha256({key:profile[key] for key in ("methods","scf_retry","solution","thermochemistry","reference_electrode","radical_analysis")})
+def _method_signature(profile):
+    payload={key:json.loads(json.dumps(profile[key])) for key in ("methods","scf_retry","solution","thermochemistry","reference_electrode","radical_analysis")}
+    # Continuation changes only what happens after an otherwise failed
+    # max-step segment.  Excluding it preserves compatibility with completed
+    # <=100-step conformers; the effective policy is still signed separately
+    # in every geometry checkpoint and recorded in optimization metadata.
+    payload["scf_retry"].pop("geometry_continuation_segments",None)
+    return canonical_sha256(payload)
 def _resolve_xyz(metadata_path,metadata):
     raw=metadata.get("xyz_path")
     if not isinstance(raw,str): raise ValueError("metadata xyz_path missing")
@@ -66,27 +75,80 @@ def _cache(path,signature):
 def _failure(stage,signature,started,exc):
     error={"type":type(exc).__name__,"message":str(exc),"traceback":traceback.format_exc()}
     if isinstance(exc,SCFConvergenceError): error.update({"scf_attempts":exc.attempts,"scf_context":exc.context})
+    if isinstance(exc,GeometryOptimizationError): error["geometry_optimization"]=exc.optimization_info
     return {"schema_name":"born_haber.failure","schema_version":"1.0.0","stage":stage,"status":"failed","input_signature":signature,"wall_time_sec":time.time()-started,"error":error}
 def _single_point(elements,coordinates,state,method,retry,*,device,log_path,pcm):
     mol=make_mol(elements,coordinates,charge=state["charge"],spin_2s=state["spin_2s"],basis=method["basis"],log_path=log_path); mf=make_mf(mol,method,device=device,pcm=pcm); energy,summary=run_scf_with_retry(mf,retry)
     if not summary["converged"] or not bool(mf.converged): raise RuntimeError("single-point SCF escaped convergence gate")
     return mf,energy,summary
 
+def _geometry_checkpoint_signature(*,state_name,state,elements,seed_sha256,geometry_method,retry,device):
+    return canonical_sha256({"state_name":state_name,"state":state,"elements":list(elements),"seed_sha256":seed_sha256,"geometry_method":geometry_method,"scf_retry":retry,"device":device})
+def _load_geometry_checkpoint(metadata_path,xyz_path,expected_signature,elements):
+    if not metadata_path.is_file() or not xyz_path.is_file(): return None
+    try:
+        metadata=strict_json(metadata_path)
+        if metadata.get("status")!="valid" or metadata.get("checkpoint_signature")!=expected_signature: return None
+        if metadata.get("checkpoint_xyz_sha256")!=file_sha256(xyz_path): return None
+        checkpoint_elements,coordinates=read_xyz(xyz_path)
+        if list(checkpoint_elements)!=list(elements): return None
+        if metadata.get("geometry_sha256")!=geometry_sha256(elements,coordinates): return None
+        return metadata,coordinates
+    except Exception:
+        return None
+def _legacy_geometry_failure(previous,state_name,allowed_signatures):
+    if not isinstance(previous,dict) or previous.get("status")!="failed": return False
+    if previous.get("input_signature") not in set(allowed_signatures): return False
+    stage=str(previous.get("stage",""))
+    if stage==f"state:{state_name}:geometry_optimization": return True
+    trace=str(previous.get("error",{}).get("traceback",""))
+    return stage==f"state:{state_name}" and "run_geometry_optimization" in trace
+
 def run_state(*,state_name,state,elements,seed_coordinates,fragments,seed_sha256,profile,output_dir,device,force):
-    root=Path(output_dir)/state_name; root.mkdir(parents=True,exist_ok=True); result_path=root/"state_result.json"; signature=canonical_sha256({"state_name":state_name,"state":state,"seed_sha256":seed_sha256,"profile":_method_signature(profile),"device":device})
+    root=Path(output_dir)/state_name; root.mkdir(parents=True,exist_ok=True); result_path=root/"state_result.json"; signature=canonical_sha256({"state_name":state_name,"state":state,"seed_sha256":seed_sha256,"fragments":fragments,"profile":_method_signature(profile),"device":device})
+    legacy_signature=canonical_sha256({"state_name":state_name,"state":state,"seed_sha256":seed_sha256,"profile":_method_signature(profile),"device":device})
     if not force:
         cached=_cache(result_path,signature)
         if cached is not None: return cached
     started=time.time()
+    phase="initialization";resume={"used":False,"source":"original_input"};checkpoint_context=None
     try:
         geometry=profile["methods"]["geometry"]
         frequency_method=profile["methods"]["frequency"]
         energy_method=profile["methods"]["energy"]
         retry=profile["scf_retry"]
-        mol=make_mol(elements,seed_coordinates,charge=state["charge"],spin_2s=state["spin_2s"],basis=geometry["basis"],log_path=root/"gas_opt.log")
-        mf=make_mf(mol,geometry,device=device,pcm=None)
         trajectory=root/"gas_opt_trajectory.xyz"
-        optimized,opt_info=run_geometry_optimization(mf,maxsteps=geometry["max_geometry_steps"],retry=retry,callback=trajectory_callback(trajectory,state_name))
+        checkpoint_xyz=root/"gas_opt_checkpoint.xyz"
+        checkpoint_json=root/"gas_opt_checkpoint.json"
+        checkpoint_signature=_geometry_checkpoint_signature(state_name=state_name,state=state,elements=elements,seed_sha256=seed_sha256,geometry_method=geometry,retry=retry,device=device)
+        checkpoint_context={"signature":checkpoint_signature,"xyz_path":str(checkpoint_xyz.resolve()),"metadata_path":str(checkpoint_json.resolve())}
+        optimization_seed=seed_coordinates
+        if not force:
+            checkpoint=_load_geometry_checkpoint(checkpoint_json,checkpoint_xyz,checkpoint_signature,elements)
+            if checkpoint is not None:
+                checkpoint_metadata,resumed_coordinates=checkpoint
+                optimization_seed=resumed_coordinates
+                resume={"used":True,"source":"geometry_checkpoint","path":str(checkpoint_xyz.resolve()),"geometry_sha256":checkpoint_metadata["geometry_sha256"],"checkpoint_signature":checkpoint_signature}
+            elif trajectory.is_file() and result_path.is_file():
+                try: previous=strict_json(result_path)
+                except Exception: previous=None
+                if _legacy_geometry_failure(previous,state_name,(signature,legacy_signature)):
+                    resumed_elements,resumed_coordinates=read_last_xyz_frame(trajectory)
+                    if list(resumed_elements)!=list(elements): raise RuntimeError("Trajectory resume element order mismatch")
+                    optimization_seed=resumed_coordinates
+                    atomic_xyz(checkpoint_xyz,elements,resumed_coordinates,comment=f"{state_name}; imported legacy SCF-gated geometry")
+                    checkpoint_elements,checkpoint_coordinates=read_xyz(checkpoint_xyz)
+                    checkpoint_geometry_hash=geometry_sha256(checkpoint_elements,checkpoint_coordinates)
+                    atomic_json(checkpoint_json,{"schema_name":"born_haber.geometry_checkpoint","schema_version":"1.0.0","status":"valid","checkpoint_signature":checkpoint_signature,"state_name":state_name,"seed_sha256":seed_sha256,"device":device,"checkpoint_xyz_path":str(checkpoint_xyz.resolve()),"checkpoint_xyz_sha256":file_sha256(checkpoint_xyz),"geometry_sha256":checkpoint_geometry_hash,"elements":list(elements),"source":"legacy_trajectory","trajectory_path":str(trajectory.resolve())})
+                    resume={"used":True,"source":"legacy_trajectory","path":str(checkpoint_xyz.resolve()),"trajectory_path":str(trajectory.resolve()),"geometry_sha256":checkpoint_geometry_hash,"checkpoint_signature":checkpoint_signature}
+        phase="geometry_setup"
+        mol=make_mol(elements,optimization_seed,charge=state["charge"],spin_2s=state["spin_2s"],basis=geometry["basis"],log_path=root/"gas_opt.log")
+        mf=make_mf(mol,geometry,device=device,pcm=None)
+        checkpoint_metadata={"checkpoint_signature":checkpoint_signature,"state_name":state_name,"seed_sha256":seed_sha256,"device":device}
+        callback=trajectory_callback(trajectory,state_name,preserve_existing=bool(resume["used"]),checkpoint_xyz_path=checkpoint_xyz,checkpoint_json_path=checkpoint_json,checkpoint_metadata=checkpoint_metadata)
+        phase="geometry_optimization"
+        optimized,opt_info=run_geometry_optimization(mf,maxsteps=geometry["max_geometry_steps"],retry=retry,callback=callback)
+        opt_info["resume"]=resume
         coordinates=optimized.atom_coords(unit="Angstrom")
         optimized_path=root/"gas_optimized.xyz"
         write_xyz(optimized_path,elements,coordinates,comment=f"{state_name}; gas optimized SVPD")
@@ -94,15 +156,18 @@ def run_state(*,state_name,state,elements,seed_coordinates,fragments,seed_sha256
         del mf,mol
         release_accelerator_memory()
 
+        phase="frequency_and_thermochemistry"
         freq_mf,low_energy,freq_scf=_single_point(elements,coordinates,state,frequency_method,retry,device=device,log_path=root/"gas_frequency.log",pcm=None)
         frequency=frequency_and_rrho(freq_mf,profile["thermochemistry"],hessian_npz_path=root/"gas_frequency_data.npz")
         del freq_mf
         release_accelerator_memory()
         if abs(frequency["rrho_e_electronic_hartree"]-low_energy)>1e-6: raise RuntimeError("frequency-center E_elec mismatch")
 
+        phase="high_level_gas_single_point"
         gas_mf,gas_energy,gas_scf=_single_point(elements,coordinates,state,energy_method,retry,device=device,log_path=root/"gas_tzvpd_sp.log",pcm=None)
         del gas_mf
         release_accelerator_memory()
+        phase="high_level_pcm_single_point"
         pcm_mf,pcm_energy,pcm_scf=_single_point(elements,coordinates,state,energy_method,retry,device=device,log_path=root/"pcm_tzvpd_sp.log",pcm=profile["solution"])
 
         rrho_total=frequency["rrho_g_total_hartree"]
@@ -110,9 +175,10 @@ def run_state(*,state_name,state,elements,seed_coordinates,fragments,seed_sha256
         solvation=pcm_energy-gas_energy
         electronic=gas_energy+solvation
         rrho=None if thermal is None else electronic+thermal
-        artifact_paths=[optimized_path,trajectory,frequency["hessian"]["npz_path"]]
+        artifact_paths=[optimized_path,trajectory,checkpoint_xyz,checkpoint_json,frequency["hessian"]["npz_path"]]
         radical=None
         if state_name=="reduced":
+            phase="radical_analysis"
             radical=write_radical_analysis(pcm_mf,fragments,root/"radical_analysis",profile["radical_analysis"])
             artifact_paths.extend([radical["lowdin_spin_population"]["path"],radical["somo"]["path"],radical["spin_density_cube"]["path"],radical["visualization"]["fragment_population_svg"],radical["visualization"]["vmd_script"]])
         spin_square=spin_square_summary(pcm_mf)
@@ -123,7 +189,11 @@ def run_state(*,state_name,state,elements,seed_coordinates,fragments,seed_sha256
         result["artifacts"]=_artifacts(artifact_paths)
         atomic_json(result_path,result)
         return strict_json(result_path)
-    except BaseException as exc: atomic_json(result_path,_failure(f"state:{state_name}",signature,started,exc)); raise
+    except BaseException as exc:
+        failure=_failure(f"state:{state_name}:{phase}",signature,started,exc)
+        failure["resume"]=resume
+        if checkpoint_context is not None: failure["geometry_checkpoint"]=checkpoint_context
+        atomic_json(result_path,failure); raise
 
 def run_conformer(metadata_json,profile_json,output_dir,*,device="gpu",force=False):
     started=time.time(); metadata_path=Path(metadata_json).expanduser().resolve(); profile_path=Path(profile_json).expanduser().resolve(); root=Path(output_dir).expanduser().resolve(); root.mkdir(parents=True,exist_ok=True); result_path=root/"conformer_result.json"; metadata=strict_json(metadata_path); profile=load_liec_profile(profile_path); xyz_path=_resolve_xyz(metadata_path,metadata); elements,coordinates=read_xyz(xyz_path); n=_validate_input(metadata,elements); seed_sha=file_sha256(xyz_path); signature=canonical_sha256({"metadata":file_sha256(metadata_path),"xyz":seed_sha,"profile":file_sha256(profile_path),"device":device})

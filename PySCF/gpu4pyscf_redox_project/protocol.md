@@ -252,7 +252,12 @@ The Hessian/thermal execution contract is copied from the locally supplied
 The copied scope does not include the bench code's Sella optimizer; stages 1/4
 retain geomeTRIC. It also does not copy the bench script's permissive behavior
 after failed SCF/optimization or imaginary modes: the canonical lane fails
-closed instead.
+closed instead.  The LiEC runner may launch a new, bounded optimization attempt
+from a provenance-validated geometry checkpoint as described in
+`geometry_retry.md`; this does not relax the rule.  Every individual attempt
+still fails closed, and only a newly converged result is promoted.  A displaced
+imaginary-mode seed is diagnostic input to a future upstream optimization, not
+an accepted minimum or an automatic replacement for the canonical result.
 
 The implemented v2 direct lane is
 

@@ -26,6 +26,10 @@ set -euo pipefail
 #   FINAL_XC=wb97x-d3bj FINAL_BASIS=def2-tzvpd   # stage2+ single-point level (paper-matching basis)
 #   PCM_METHOD=IEF-PCM PCM_EPS=33.6 PCM_LEBEDEV_ORDER=29
 #   MAXSTEPS=200                                  # stage1/stage4 geometry optimization step cap
+#   AUTO_GEOM_RETRY=1 GEOM_RETRY_MAX=2            # bounded retries after a failed attempt
+#   GEOM_CONTINUE_STEPS=50 GEOM_TREND_WINDOW=20   # checkpoint continuation policy
+#   GEOM_RETRY_TRUST=0.05 GEOM_RETRY_TMAX=0.15    # used only when progress stalls
+#   ALLOW_LEGACY_GEOM_RETRY=0                       # explicit unsafe one-time import opt-in
 #   DIRECTION=reduction THERMAL_MODEL=both
 #   RUN_STAGE5=1                                  # set to 0 while debugging electronic roots
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
@@ -68,6 +72,13 @@ PCM_METHOD="${PCM_METHOD:-IEF-PCM}"
 PCM_EPS="${PCM_EPS:-33.6}"
 PCM_LEBEDEV_ORDER="${PCM_LEBEDEV_ORDER:-29}"
 MAXSTEPS="${MAXSTEPS:-200}"
+AUTO_GEOM_RETRY="${AUTO_GEOM_RETRY:-1}"
+GEOM_RETRY_MAX="${GEOM_RETRY_MAX:-2}"
+GEOM_CONTINUE_STEPS="${GEOM_CONTINUE_STEPS:-50}"
+GEOM_TREND_WINDOW="${GEOM_TREND_WINDOW:-20}"
+GEOM_RETRY_TRUST="${GEOM_RETRY_TRUST:-0.05}"
+GEOM_RETRY_TMAX="${GEOM_RETRY_TMAX:-0.15}"
+ALLOW_LEGACY_GEOM_RETRY="${ALLOW_LEGACY_GEOM_RETRY:-0}"
 DIRECTION="${DIRECTION:-reduction}"
 THERMAL_MODEL="${THERMAL_MODEL:-both}"
 RUN_STAGE5="${RUN_STAGE5:-1}"
@@ -89,8 +100,70 @@ if ! [[ "${MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_PARALLEL must be a positive integer; got: ${MAX_PARALLEL}" >&2
   exit 2
 fi
+if [[ "${FORCE}" != "0" && "${FORCE}" != "1" ]]; then
+  echo "FORCE must be 0 or 1; got: ${FORCE}" >&2
+  exit 2
+fi
+if [[ "${AUTO_GEOM_RETRY}" != "0" && "${AUTO_GEOM_RETRY}" != "1" ]]; then
+  echo "AUTO_GEOM_RETRY must be 0 or 1; got: ${AUTO_GEOM_RETRY}" >&2
+  exit 2
+fi
+if [[ "${ALLOW_LEGACY_GEOM_RETRY}" != "0" && "${ALLOW_LEGACY_GEOM_RETRY}" != "1" ]]; then
+  echo "ALLOW_LEGACY_GEOM_RETRY must be 0 or 1; got: ${ALLOW_LEGACY_GEOM_RETRY}" >&2
+  exit 2
+fi
+for integer_setting in MAXSTEPS GEOM_CONTINUE_STEPS GEOM_TREND_WINDOW; do
+  integer_value="${!integer_setting}"
+  if ! [[ "${integer_value}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "${integer_setting} must be a positive integer; got: ${integer_value}" >&2
+    exit 2
+  fi
+done
+if [[ "${GEOM_TREND_WINDOW}" -lt 2 ]]; then
+  echo "GEOM_TREND_WINDOW must be at least 2; got: ${GEOM_TREND_WINDOW}" >&2
+  exit 2
+fi
+if ! [[ "${GEOM_RETRY_MAX}" =~ ^[0-9]+$ ]]; then
+  echo "GEOM_RETRY_MAX must be a non-negative integer; got: ${GEOM_RETRY_MAX}" >&2
+  exit 2
+fi
+if ! "${PYTHON_BIN}" -c '
+import math, sys
+trust, tmax = [float(value) for value in sys.argv[1:]]
+valid = all(math.isfinite(value) and value > 0 for value in (trust, tmax))
+sys.exit(0 if valid and trust <= tmax else 1)
+' "${GEOM_RETRY_TRUST}" "${GEOM_RETRY_TMAX}"; then
+  echo "GEOM_RETRY_TRUST and GEOM_RETRY_TMAX must be finite positive numbers with trust <= tmax" >&2
+  exit 2
+fi
 if [[ "${RUN_STAGE5}" != "0" && "${RUN_STAGE5}" != "1" ]]; then
   echo "RUN_STAGE5 must be 0 or 1; got: ${RUN_STAGE5}" >&2
+  exit 2
+fi
+if [[ "${RUN_STAGE3}" != "0" && "${RUN_STAGE3}" != "1" ]]; then
+  echo "RUN_STAGE3 must be 0 or 1; got: ${RUN_STAGE3}" >&2
+  exit 2
+fi
+if [[ "${RUN_RADICAL_ANALYSIS}" != "0" && "${RUN_RADICAL_ANALYSIS}" != "1" ]]; then
+  echo "RUN_RADICAL_ANALYSIS must be 0 or 1; got: ${RUN_RADICAL_ANALYSIS}" >&2
+  exit 2
+fi
+if [[ "${DIRECTION}" != "reduction" && "${DIRECTION}" != "oxidation" ]]; then
+  echo "DIRECTION must be reduction or oxidation; got: ${DIRECTION}" >&2
+  exit 2
+fi
+if [[ "${THERMAL_MODEL}" != "rrho" && "${THERMAL_MODEL}" != "qrrho" && "${THERMAL_MODEL}" != "both" ]]; then
+  echo "THERMAL_MODEL must be rrho, qrrho, or both; got: ${THERMAL_MODEL}" >&2
+  exit 2
+fi
+
+# A FORCE=1 invocation gets a new generation and therefore cannot consume an
+# older checkpoint.  FORCE=0 may adopt the generation embedded in a strict
+# failed result below.  The value is overrideable only to make behavior tests
+# and audited schedulers deterministic.
+PIPELINE_RUN_ID="${PIPELINE_RUN_ID:-run_$(date -u +%Y%m%dT%H%M%S)_${BASHPID}_${RANDOM}}"
+if ! [[ "${PIPELINE_RUN_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] || [[ "${#PIPELINE_RUN_ID}" -gt 64 ]]; then
+  echo "PIPELINE_RUN_ID must start alphanumeric, then use only [A-Za-z0-9._:-], and be at most 64 characters" >&2
   exit 2
 fi
 
@@ -182,7 +255,7 @@ if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
 fi
 
 SELECTED_JOB_COUNT="${#JOB_ROWS[@]}"
-echo "LiECn run configuration: FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT}"
+echo "LiECn run configuration: FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX}"
 
 # Prints nothing; exit 0 if $1 is an existing JSON file with "status":"success".
 stage_output_ok() {
@@ -198,9 +271,202 @@ sys.exit(0 if data.get("status") == "success" else 1)
 ' "${path}"
 }
 
+# Exit 0 only when a successful stage artifact belongs to this exact prepared
+# input, upstream chain, runtime, and method configuration.  Stage3 and the
+# radical side artifact remain status-only diagnostics by design.
+stage_output_current() {
+  local stage="$1"
+  local result_json="$2"
+  local expected_tag="$3"
+  shift 3
+  "${PYTHON_BIN}" scripts/check_liec_stage_current.py \
+    --stage "${stage}" \
+    --result-json "${result_json}" \
+    --expected-tag "${expected_tag}" \
+    --expected-device "${DEVICE}" \
+    --expected-opt-xc "${OPT_XC}" \
+    --expected-opt-basis "${OPT_BASIS}" \
+    --expected-final-xc "${FINAL_XC}" \
+    --expected-final-basis "${FINAL_BASIS}" \
+    --expected-pcm-method "${PCM_METHOD}" \
+    --expected-pcm-eps "${PCM_EPS}" \
+    --expected-pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
+    --expected-initial-maxsteps "${MAXSTEPS}" \
+    --expected-thermal-model "${THERMAL_MODEL}" \
+    "$@"
+}
+
+# Install a fail-closed status=running marker before every blocking stage.
+# If the process is killed before it can write a result, FORCE=0 will see this
+# marker rather than silently reusing an older success/failure JSON.
+mark_stage_attempt() {
+  local result_json="$1"
+  local history_dir="$2"
+  local stage="$3"
+  local expected_tag="$4"
+  local attempt_id="$5"
+  local direction="${6:-}"
+  local -a direction_args=()
+  if [[ -n "${direction}" ]]; then
+    direction_args+=(--direction "${direction}")
+  fi
+  "${PYTHON_BIN}" scripts/mark_stage_attempt.py \
+    --result-json "${result_json}" \
+    --history-dir "${history_dir}" \
+    --stage "${stage}" \
+    --tag "${expected_tag}" \
+    --run-id "${PIPELINE_RUN_ID}" \
+    --attempt-id "${attempt_id}" \
+    "${direction_args[@]}"
+}
+
+# Set FAILURE_ATTEMPT_ID/FAILURE_GENERATION_ID from a current-format failed
+# geometry result. Empty values identify a legacy/unbound artifact.
+FAILURE_ATTEMPT_ID=""
+FAILURE_GENERATION_ID=""
+read_failure_retry_identity() {
+  local failed_json="$1"
+  local -a values=()
+  FAILURE_ATTEMPT_ID=""
+  FAILURE_GENERATION_ID=""
+  [[ -f "${failed_json}" ]] || return 1
+  mapfile -t values < <("${PYTHON_BIN}" -c '
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if value.get("status") != "failed":
+    raise SystemExit(1)
+print(value.get("geometry_attempt_id") or "")
+print(value.get("retry_generation_id") or "")
+' "${failed_json}") || return 1
+  [[ "${#values[@]}" -eq 2 ]] || return 1
+  FAILURE_ATTEMPT_ID="${values[0]}"
+  FAILURE_GENERATION_ID="${values[1]}"
+  return 0
+}
+
+# Populate GEOM_RESTART_ARGS and GEOM_OPTIMIZER_ARGS from a failed stage.
+# The Python helper archives the failed JSON/trajectory and chooses the lowest
+# energy point in the recent SCF-converged window rather than blindly using the
+# final trial geometry.
+GEOM_RESTART_ARGS=()
+GEOM_OPTIMIZER_ARGS=()
+GEOM_LEGACY_ARGS=()
+GEOM_RETRY_ROUND=0
+GEOM_RETRY_GENERATION_ID=""
+prepare_geometry_retry() {
+  local failed_json="$1"
+  local trajectory_xyz="$2"
+  local checkpoint_dir="$3"
+  local expected_stage="$4"
+  local expected_tag="$5"
+  local expected_direction="${6:-}"
+  local expected_attempt_id="$7"
+  local retry_generation_id="$8"
+  local legacy_migration="${9:-0}"
+  local -a direction_args=()
+  local -a legacy_args=()
+  local checkpoint_force_mode="${FORCE}"
+  if [[ -n "${expected_direction}" ]]; then
+    direction_args+=(--expected-direction "${expected_direction}")
+  fi
+  if [[ "${legacy_migration}" == "1" ]]; then
+    legacy_args+=(--allow-legacy-identity)
+    checkpoint_force_mode=1
+  fi
+  if ! "${PYTHON_BIN}" scripts/prepare_geometry_retry.py \
+    --failed-json "${failed_json}" \
+    --trajectory-xyz "${trajectory_xyz}" \
+    --checkpoint-dir "${checkpoint_dir}" \
+    --expected-stage "${expected_stage}" \
+    --expected-tag "${expected_tag}" \
+    --progress-window "${GEOM_TREND_WINDOW}" \
+    --force-mode "${checkpoint_force_mode}" \
+    --expected-attempt-id "${expected_attempt_id}" \
+    --retry-generation-id "${retry_generation_id}" \
+    --max-retries "${GEOM_RETRY_MAX}" \
+    "${legacy_args[@]}" \
+    "${direction_args[@]}" >/dev/null; then
+    return 1
+  fi
+  local checkpoint_json="${checkpoint_dir}/${expected_tag}.geometry_retry_checkpoint.json"
+  local -a checkpoint_values=()
+  mapfile -t checkpoint_values < <("${PYTHON_BIN}" -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    value = json.load(handle)
+print(value["checkpoint_xyz_path"])
+print(value["optimizer_adjustment"])
+print(value["attempt_checkpoint_json"])
+print(value["retry_round"])
+print(value["retry_generation_id"])
+print("1" if value.get("legacy_identity_import") else "0")
+' "${checkpoint_json}")
+  if [[ "${#checkpoint_values[@]}" -ne 6 ]]; then
+    echo "Invalid geometry retry checkpoint: ${checkpoint_json}" >&2
+    return 1
+  fi
+  GEOM_RESTART_ARGS=(
+    --restart-xyz "${checkpoint_values[0]}"
+    --restart-checkpoint-json "${checkpoint_values[2]}"
+  )
+  GEOM_RETRY_ROUND="${checkpoint_values[3]}"
+  GEOM_RETRY_GENERATION_ID="${checkpoint_values[4]}"
+  GEOM_LEGACY_ARGS=()
+  if [[ "${checkpoint_values[5]}" == "1" ]]; then
+    GEOM_LEGACY_ARGS+=(--allow-legacy-retry-checkpoint)
+  fi
+  GEOM_OPTIMIZER_ARGS=()
+  if [[ "${checkpoint_values[1]}" == "reduced_trust_continuation" ]]; then
+    GEOM_OPTIMIZER_ARGS=(
+      --optimizer-trust "${GEOM_RETRY_TRUST}"
+      --optimizer-tmax "${GEOM_RETRY_TMAX}"
+    )
+  fi
+  echo "geometry retry checkpoint: ${checkpoint_values[2]} round=${GEOM_RETRY_ROUND}/${GEOM_RETRY_MAX} strategy=${checkpoint_values[1]}"
+  return 0
+}
+
+# A successful geometry stage closes any active retry generation for that
+# stage/tag.  The mutable pointer is moved to a retired history directory while
+# immutable per-attempt manifests remain untouched.  This prevents an old
+# completed generation from blocking a later FORCE=0 generation after an input
+# or method change.
+retire_geometry_retry() {
+  local success_json="$1"
+  local checkpoint_dir="$2"
+  local expected_stage="$3"
+  local expected_tag="$4"
+  local expected_direction="${5:-}"
+  local expected_attempt_id="${6:-}"
+  local expected_generation_id="${7:-}"
+  local -a direction_args=()
+  local -a identity_args=()
+  if [[ -n "${expected_direction}" ]]; then
+    direction_args+=(--expected-direction "${expected_direction}")
+  fi
+  if [[ -n "${expected_attempt_id}" ]]; then
+    identity_args+=(--expected-attempt-id "${expected_attempt_id}")
+  fi
+  if [[ -n "${expected_generation_id}" ]]; then
+    identity_args+=(--expected-generation-id "${expected_generation_id}")
+  fi
+  "${PYTHON_BIN}" scripts/retire_geometry_retry.py \
+    --active-checkpoint "${checkpoint_dir}/${expected_tag}.geometry_retry_checkpoint.json" \
+    --success-json "${success_json}" \
+    --retired-dir "${checkpoint_dir}/retired" \
+    --expected-stage "${expected_stage}" \
+    --expected-tag "${expected_tag}" \
+    "${direction_args[@]}" \
+    "${identity_args[@]}" >/dev/null
+}
+
 # --- stage1 -> stage2 -> (stage3 diagnostic) -> stage4 -> stage5, per n -----
-# Re-running this script skips any stage whose expected output JSON already
-# has "status":"success" (set FORCE=1 to always re-run and overwrite).
+# Re-running this script skips a stage only when its success JSON passes the
+# current input/upstream SHA, method, geometry, device, and runtime contract.
+# Set FORCE=1 to start a completely new canonical calculation generation.
 run_one_conformer() {
   local n="$1"
   local conformer_index="$2"
@@ -212,26 +478,125 @@ run_one_conformer() {
   {
     echo "[n=${n} conformer=${conformer_index}] metadata_json=${metadata_json} tag=${tag}"
 
+    local stage1_ran=0
+    local stage2_ran=0
+    local stage4_ran=0
     opt_json="${out}/results_stage1/json/${tag}.opt_q.json"
-    if [[ "${FORCE}" != "1" ]] && stage_output_ok "${opt_json}"; then
+    local stage1_retry_dir="${out}/results_stage1/geometry_retry/${tag}"
+    # Retire a completed old generation before deciding whether its success is
+    # still current.  A method/input change can make the success stale, but its
+    # retry generation is nevertheless complete and must not block a new
+    # FORCE=0 attempt that later needs its own retry.
+    if stage_output_ok "${opt_json}"; then
+      retire_geometry_retry \
+        "${opt_json}" "${stage1_retry_dir}" \
+        stage1_optimize_reference_q "${tag}"
+    fi
+    if [[ "${FORCE}" != "1" ]] && stage_output_current \
+      stage1 "${opt_json}" "${tag}" --metadata-json "${metadata_json}"; then
       echo "[n=${n}] stage1 already succeeded, skipping (${opt_json})"
     else
-      echo "[n=${n}] stage1 optimize_reference_q"
-      "${PYTHON_BIN}" scripts/stage1_optimize_reference_q.py \
-        "${metadata_json}" \
-        --output-dir "${out}/results_stage1" \
-        --device "${DEVICE}" \
-        --maxsteps "${MAXSTEPS}" \
-        --xc "${OPT_XC}" --basis "${OPT_BASIS}" \
-        --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
-        --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}"
+      local stage1_retry_count=0
+      local stage1_steps="${MAXSTEPS}"
+      local stage1_trajectory="${out}/results_stage1/xyz/${tag}.q_opt_trajectory.xyz"
+      local stage1_generation_id="${PIPELINE_RUN_ID}:s1:${n}:${conformer_index}"
+      local stage1_attempt_id="${stage1_generation_id}:a0"
+      local -a stage1_restart_args=()
+      local -a stage1_optimizer_args=()
+      local -a stage1_legacy_args=()
+      # FORCE=0 may import an existing failed trajectory. FORCE=1 deliberately
+      # ignores every old checkpoint for attempt 0.
+      if [[ "${FORCE}" == "0" && "${AUTO_GEOM_RETRY}" == "1" && "${GEOM_RETRY_MAX}" -gt 0 && -f "${opt_json}" ]]; then
+        if read_failure_retry_identity "${opt_json}"; then
+          local prior_stage1_attempt_id="${FAILURE_ATTEMPT_ID}"
+          local prior_stage1_generation_id="${FAILURE_GENERATION_ID}"
+          local stage1_legacy_migration=0
+          if [[ -z "${prior_stage1_attempt_id}" || -z "${prior_stage1_generation_id}" ]]; then
+            if [[ "${ALLOW_LEGACY_GEOM_RETRY}" == "1" ]]; then
+              prior_stage1_attempt_id="${stage1_generation_id}:legacy"
+              prior_stage1_generation_id="${stage1_generation_id}"
+              stage1_legacy_migration=1
+            else
+              echo "[n=${n}] stage1 prior failure is legacy/unbound; restarting from the prepared initial geometry"
+            fi
+          fi
+          if [[ -n "${prior_stage1_attempt_id}" && -n "${prior_stage1_generation_id}" ]]; then
+            if prepare_geometry_retry \
+              "${opt_json}" "${stage1_trajectory}" "${stage1_retry_dir}" \
+              stage1_optimize_reference_q "${tag}" "" \
+              "${prior_stage1_attempt_id}" "${prior_stage1_generation_id}" \
+              "${stage1_legacy_migration}"; then
+              stage1_restart_args=("${GEOM_RESTART_ARGS[@]}")
+              stage1_optimizer_args=("${GEOM_OPTIMIZER_ARGS[@]}")
+              stage1_legacy_args=("${GEOM_LEGACY_ARGS[@]}")
+              stage1_steps="${GEOM_CONTINUE_STEPS}"
+              stage1_retry_count="${GEOM_RETRY_ROUND}"
+              stage1_generation_id="${GEOM_RETRY_GENERATION_ID}"
+              stage1_attempt_id="${stage1_generation_id}:a${stage1_retry_count}"
+              echo "[n=${n}] stage1 resuming prior failed geometry"
+            else
+              echo "[n=${n}] current-format stage1 failure could not be resumed safely; use FORCE=1 to start a new generation" >&2
+              return 1
+            fi
+          fi
+        fi
+      fi
+      while true; do
+        echo "[n=${n}] stage1 optimize_reference_q attempt=$((stage1_retry_count + 1)) maxsteps=${stage1_steps}"
+        mark_stage_attempt \
+          "${opt_json}" "${out}/pipeline/attempt_history/stage1" \
+          stage1_optimize_reference_q "${tag}" "${stage1_attempt_id}"
+        if "${PYTHON_BIN}" scripts/stage1_optimize_reference_q.py \
+          "${metadata_json}" \
+          --output-dir "${out}/results_stage1" \
+          --device "${DEVICE}" \
+          --maxsteps "${stage1_steps}" \
+          --protocol-initial-maxsteps "${MAXSTEPS}" \
+          --xc "${OPT_XC}" --basis "${OPT_BASIS}" \
+          --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
+          --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
+          --geometry-attempt-id "${stage1_attempt_id}" \
+          --retry-generation-id "${stage1_generation_id}" \
+          "${stage1_restart_args[@]}" \
+          "${stage1_optimizer_args[@]}" \
+          "${stage1_legacy_args[@]}"; then
+          retire_geometry_retry \
+            "${opt_json}" "${stage1_retry_dir}" \
+            stage1_optimize_reference_q "${tag}" "" \
+            "${stage1_attempt_id}" "${stage1_generation_id}"
+          stage1_ran=1
+          break
+        fi
+        if [[ "${AUTO_GEOM_RETRY}" != "1" || "${stage1_retry_count}" -ge "${GEOM_RETRY_MAX}" ]]; then
+          echo "[n=${n}] stage1 retry budget exhausted or failure is not auto-retryable" >&2
+          return 1
+        fi
+        if ! prepare_geometry_retry \
+          "${opt_json}" "${stage1_trajectory}" "${stage1_retry_dir}" \
+          stage1_optimize_reference_q "${tag}" "" \
+          "${stage1_attempt_id}" "${stage1_generation_id}" 0; then
+          echo "[n=${n}] stage1 failure is not eligible for geometry retry" >&2
+          return 1
+        fi
+        stage1_restart_args=("${GEOM_RESTART_ARGS[@]}")
+        stage1_optimizer_args=("${GEOM_OPTIMIZER_ARGS[@]}")
+        stage1_legacy_args=("${GEOM_LEGACY_ARGS[@]}")
+        stage1_steps="${GEOM_CONTINUE_STEPS}"
+        stage1_retry_count="${GEOM_RETRY_ROUND}"
+        stage1_generation_id="${GEOM_RETRY_GENERATION_ID}"
+        stage1_attempt_id="${stage1_generation_id}:a${stage1_retry_count}"
+      done
     fi
 
     frontier_json="${out}/results_stage2/json/${tag}.frontier_q.json"
-    if [[ "${FORCE}" != "1" ]] && stage_output_ok "${frontier_json}"; then
+    if [[ "${FORCE}" != "1" && "${stage1_ran}" -eq 0 ]] && stage_output_current \
+      stage2 "${frontier_json}" "${tag}" --stage1-json "${opt_json}"; then
       echo "[n=${n}] stage2 already succeeded, skipping (${frontier_json})"
     else
       echo "[n=${n}] stage2 frontier_screen_q"
+      mark_stage_attempt \
+        "${frontier_json}" "${out}/pipeline/attempt_history/stage2" \
+        stage2_frontier_screen_q "${tag}" "${PIPELINE_RUN_ID}:s2:${n}:${conformer_index}"
       "${PYTHON_BIN}" scripts/stage2_frontier_screen_q.py \
         "${opt_json}" \
         --output-dir "${out}/results_stage2" \
@@ -239,11 +604,12 @@ run_one_conformer() {
         --xc "${FINAL_XC}" --basis "${FINAL_BASIS}" \
         --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
         --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}"
+      stage2_ran=1
     fi
 
     if [[ "${RUN_STAGE3}" == "1" ]]; then
       stage3_json="${out}/results_stage3/${DIRECTION}/json/${tag}.fixed_geometry_${DIRECTION}.json"
-      if [[ "${FORCE}" != "1" ]] && stage_output_ok "${stage3_json}"; then
+      if [[ "${FORCE}" != "1" && "${stage2_ran}" -eq 0 ]] && stage_output_ok "${stage3_json}"; then
         echo "[n=${n}] stage3 already succeeded, skipping (${stage3_json})"
       else
         echo "[n=${n}] stage3 fixed_geometry_redox (diagnostic vertical value, non-blocking)"
@@ -261,6 +627,7 @@ run_one_conformer() {
     adiabatic_json="${out}/results_stage4/${DIRECTION}/json/${tag}.adiabatic_${DIRECTION}.json"
     radical_root="${out}/results_stage4/${DIRECTION}/radical_analysis"
     radical_json="${radical_root}/json/${tag}.radical_analysis.json"
+    local stage4_retry_dir="${out}/results_stage4/${DIRECTION}/geometry_retry/${tag}"
     local -a radical_stage4_args=()
     if [[ "${RUN_RADICAL_ANALYSIS}" == "1" ]]; then
       radical_stage4_args+=(
@@ -272,30 +639,120 @@ run_one_conformer() {
         --radical-localization-margin "${RADICAL_LOCALIZATION_MARGIN}"
       )
     fi
-    if [[ "${FORCE}" != "1" ]] \
-      && stage_output_ok "${adiabatic_json}" \
+    if stage_output_ok "${adiabatic_json}"; then
+      retire_geometry_retry \
+        "${adiabatic_json}" "${stage4_retry_dir}" \
+        stage4_adiabatic_relaxation "${tag}" "${DIRECTION}"
+    fi
+    if [[ "${FORCE}" != "1" && "${stage2_ran}" -eq 0 ]] \
+      && stage_output_current stage4 "${adiabatic_json}" "${tag}" \
+        --expected-direction "${DIRECTION}" --stage2-json "${frontier_json}" \
       && { [[ "${RUN_RADICAL_ANALYSIS}" != "1" ]] || stage_output_ok "${radical_json}"; }; then
       echo "[n=${n}] stage4 already succeeded, skipping (${adiabatic_json})"
     else
-      echo "[n=${n}] stage4 adiabatic_relaxation (${DIRECTION})"
-      "${PYTHON_BIN}" scripts/stage4_adiabatic_relaxation.py \
-        "${frontier_json}" \
-        --direction "${DIRECTION}" \
-        --output-dir "${out}/results_stage4" \
-        --device "${DEVICE}" \
-        --opt-level low \
-        --maxsteps "${MAXSTEPS}" \
-        --xc "${OPT_XC}" --basis "${OPT_BASIS}" \
-        --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
-        --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
-        "${radical_stage4_args[@]}"
+      local stage4_retry_count=0
+      local stage4_steps="${MAXSTEPS}"
+      local stage4_trajectory="${out}/results_stage4/${DIRECTION}/xyz/${tag}.${DIRECTION}_relaxed_trajectory.xyz"
+      local stage4_generation_id="${PIPELINE_RUN_ID}:s4:${DIRECTION}:${n}:${conformer_index}"
+      local stage4_attempt_id="${stage4_generation_id}:a0"
+      local -a stage4_restart_args=()
+      local -a stage4_optimizer_args=()
+      local -a stage4_legacy_args=()
+      if [[ "${FORCE}" == "0" && "${stage2_ran}" -eq 0 && "${AUTO_GEOM_RETRY}" == "1" && "${GEOM_RETRY_MAX}" -gt 0 && -f "${adiabatic_json}" ]]; then
+        if read_failure_retry_identity "${adiabatic_json}"; then
+          local prior_stage4_attempt_id="${FAILURE_ATTEMPT_ID}"
+          local prior_stage4_generation_id="${FAILURE_GENERATION_ID}"
+          local stage4_legacy_migration=0
+          if [[ -z "${prior_stage4_attempt_id}" || -z "${prior_stage4_generation_id}" ]]; then
+            if [[ "${ALLOW_LEGACY_GEOM_RETRY}" == "1" ]]; then
+              prior_stage4_attempt_id="${stage4_generation_id}:legacy"
+              prior_stage4_generation_id="${stage4_generation_id}"
+              stage4_legacy_migration=1
+            else
+              echo "[n=${n}] stage4 prior failure is legacy/unbound; restarting from the current stage2 geometry"
+            fi
+          fi
+          if [[ -n "${prior_stage4_attempt_id}" && -n "${prior_stage4_generation_id}" ]]; then
+            if prepare_geometry_retry \
+              "${adiabatic_json}" "${stage4_trajectory}" "${stage4_retry_dir}" \
+              stage4_adiabatic_relaxation "${tag}" "${DIRECTION}" \
+              "${prior_stage4_attempt_id}" "${prior_stage4_generation_id}" \
+              "${stage4_legacy_migration}"; then
+              stage4_restart_args=("${GEOM_RESTART_ARGS[@]}")
+              stage4_optimizer_args=("${GEOM_OPTIMIZER_ARGS[@]}")
+              stage4_legacy_args=("${GEOM_LEGACY_ARGS[@]}")
+              stage4_steps="${GEOM_CONTINUE_STEPS}"
+              stage4_retry_count="${GEOM_RETRY_ROUND}"
+              stage4_generation_id="${GEOM_RETRY_GENERATION_ID}"
+              stage4_attempt_id="${stage4_generation_id}:a${stage4_retry_count}"
+              echo "[n=${n}] stage4 resuming prior failed geometry"
+            else
+              echo "[n=${n}] current-format stage4 failure could not be resumed safely; use FORCE=1 to start a new generation" >&2
+              return 1
+            fi
+          fi
+        fi
+      fi
+      while true; do
+        echo "[n=${n}] stage4 adiabatic_relaxation (${DIRECTION}) attempt=$((stage4_retry_count + 1)) maxsteps=${stage4_steps}"
+        mark_stage_attempt \
+          "${adiabatic_json}" "${out}/pipeline/attempt_history/stage4_${DIRECTION}" \
+          stage4_adiabatic_relaxation "${tag}" "${stage4_attempt_id}" "${DIRECTION}"
+        if "${PYTHON_BIN}" scripts/stage4_adiabatic_relaxation.py \
+          "${frontier_json}" \
+          --direction "${DIRECTION}" \
+          --output-dir "${out}/results_stage4" \
+          --device "${DEVICE}" \
+          --opt-level low \
+          --maxsteps "${stage4_steps}" \
+          --protocol-initial-maxsteps "${MAXSTEPS}" \
+          --xc "${OPT_XC}" --basis "${OPT_BASIS}" \
+          --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
+          --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
+          --geometry-attempt-id "${stage4_attempt_id}" \
+          --retry-generation-id "${stage4_generation_id}" \
+          "${radical_stage4_args[@]}" \
+          "${stage4_restart_args[@]}" \
+          "${stage4_optimizer_args[@]}" \
+          "${stage4_legacy_args[@]}"; then
+          retire_geometry_retry \
+            "${adiabatic_json}" "${stage4_retry_dir}" \
+            stage4_adiabatic_relaxation "${tag}" "${DIRECTION}" \
+            "${stage4_attempt_id}" "${stage4_generation_id}"
+          stage4_ran=1
+          break
+        fi
+        if [[ "${AUTO_GEOM_RETRY}" != "1" || "${stage4_retry_count}" -ge "${GEOM_RETRY_MAX}" ]]; then
+          echo "[n=${n}] stage4 retry budget exhausted or failure is not auto-retryable" >&2
+          return 1
+        fi
+        if ! prepare_geometry_retry \
+          "${adiabatic_json}" "${stage4_trajectory}" "${stage4_retry_dir}" \
+          stage4_adiabatic_relaxation "${tag}" "${DIRECTION}" \
+          "${stage4_attempt_id}" "${stage4_generation_id}" 0; then
+          echo "[n=${n}] stage4 failure is not eligible for geometry retry" >&2
+          return 1
+        fi
+        stage4_restart_args=("${GEOM_RESTART_ARGS[@]}")
+        stage4_optimizer_args=("${GEOM_OPTIMIZER_ARGS[@]}")
+        stage4_legacy_args=("${GEOM_LEGACY_ARGS[@]}")
+        stage4_steps="${GEOM_CONTINUE_STEPS}"
+        stage4_retry_count="${GEOM_RETRY_ROUND}"
+        stage4_generation_id="${GEOM_RETRY_GENERATION_ID}"
+        stage4_attempt_id="${stage4_generation_id}:a${stage4_retry_count}"
+      done
     fi
 
     if [[ "${RUN_STAGE5}" != "1" ]]; then
       echo "[n=${n}] stage5 skipped (RUN_STAGE5=${RUN_STAGE5}; electronic-root debugging mode)"
     else
       stage5_json="${out}/results_stage5/${DIRECTION}/json/${tag}.direct_solution_${DIRECTION}.json"
-      if [[ "${FORCE}" != "1" ]] && stage_output_ok "${stage5_json}"; then
+      if [[ "${FORCE}" != "1" && "${stage2_ran}" -eq 0 && "${stage4_ran}" -eq 0 ]] \
+        && stage_output_current stage5 "${stage5_json}" "${tag}" \
+          --expected-direction "${DIRECTION}" \
+          --stage2-json "${frontier_json}" \
+          --stage4-json "${adiabatic_json}" \
+          --reference-profile-json "${REFERENCE_PROFILE_JSON}"; then
         echo "[n=${n}] stage5 already succeeded, skipping (${stage5_json})"
       else
         echo "[n=${n}] stage5 direct_solution_thermochemistry"
@@ -304,6 +761,10 @@ run_one_conformer() {
           # Stage 5 has state-level caches below its top-level output JSON.
           stage5_force_args+=(--force-state-recompute)
         fi
+        mark_stage_attempt \
+          "${stage5_json}" "${out}/pipeline/attempt_history/stage5_${DIRECTION}" \
+          stage5_direct_solution_thermochemistry "${tag}" \
+          "${PIPELINE_RUN_ID}:s5:${DIRECTION}:${n}:${conformer_index}" "${DIRECTION}"
         "${PYTHON_BIN}" scripts/stage5_direct_solution_thermochemistry.py \
           "${frontier_json}" "${adiabatic_json}" \
           --reference-profile-json "${REFERENCE_PROFILE_JSON}" \

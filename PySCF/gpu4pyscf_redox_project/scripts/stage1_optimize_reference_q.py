@@ -15,6 +15,8 @@ from typing import Any, Dict, Optional
 import numpy as np
 
 from redox_common import (
+    GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION,
+    GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION,
     OPT_SETTINGS,
     SCHEMA_VERSION,
     append_catalog_entry,
@@ -23,12 +25,14 @@ from redox_common import (
     default_stage_output_dir,
     file_sha256,
     fragment_integrity_report,
+    geometry_retry_method_signature,
     geometry_sha256,
     load_json,
     make_mf,
     make_trajectory_callback,
     normalize_metadata,
     prepare_result_layout,
+    read_xyz,
     resolved_method_settings,
     result_failure,
     run_geometry_optimization,
@@ -51,6 +55,14 @@ def optimize_reference_q(
     save_trajectory: bool = True,
     xc: Optional[str] = None,
     basis: Optional[str] = None,
+    restart_xyz: Optional[str] = None,
+    restart_checkpoint_json: Optional[str] = None,
+    optimizer_trust: Optional[float] = None,
+    optimizer_tmax: Optional[float] = None,
+    protocol_initial_maxsteps: Optional[int] = None,
+    geometry_attempt_id: Optional[str] = None,
+    retry_generation_id: Optional[str] = None,
+    allow_legacy_retry_checkpoint: bool = False,
 ) -> Dict[str, Any]:
     started_at = time.time()
     raw_metadata = load_json(metadata_json)
@@ -72,13 +84,152 @@ def optimize_reference_q(
     if basis is not None:
         settings["basis"] = str(basis)
 
+    retry_start: Optional[Dict[str, Any]] = None
+    retry_identity: Optional[Dict[str, Any]] = None
     try:
         elems = list(normalized["elements"])
         xyz = np.asarray(normalized["xyz_angstrom"], dtype=float)
         reference_state = normalized["states"]["reference_q"]
+        method_settings = dict(settings)
+        if protocol_initial_maxsteps is not None:
+            method_settings["max_geometry_steps"] = int(protocol_initial_maxsteps)
+        method = resolved_method_settings(
+            method_settings,
+            solvent_model=solvent_model,
+            solvent_eps=solvent_eps,
+            pcm_method=pcm_method,
+            pcm_eps=pcm_eps,
+            pcm_lebedev_order=pcm_lebedev_order,
+        )
+        retry_identity = {
+            "schema_version": GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION,
+            "input_metadata_sha256": file_sha256(metadata_json),
+            "input_xyz_sha256": file_sha256(normalized["xyz_path"]),
+            "initial_geometry_sha256": geometry_sha256(elems, xyz),
+            "charge": int(reference_state["charge"]),
+            "spin": int(reference_state["spin"]),
+            "physical_method_signature": geometry_retry_method_signature(method),
+            "device": device,
+            "software_versions": software_versions(),
+        }
+        start_elems = list(elems)
+        start_xyz = np.asarray(xyz, dtype=float)
+        if (restart_xyz is None) != (restart_checkpoint_json is None):
+            raise ValueError(
+                "--restart-xyz and --restart-checkpoint-json must be provided together"
+            )
+        if restart_xyz is not None and restart_checkpoint_json is not None:
+            checkpoint = load_json(restart_checkpoint_json)
+            restart_path = Path(restart_xyz).expanduser().resolve()
+            checkpoint_path = Path(restart_checkpoint_json).expanduser().resolve()
+            attempt_checkpoint = checkpoint.get("attempt_checkpoint_json")
+            if (
+                attempt_checkpoint
+                and Path(str(attempt_checkpoint)).expanduser().resolve()
+                != checkpoint_path
+            ):
+                raise RuntimeError(
+                    "Pass the immutable attempt checkpoint, not the mutable active pointer"
+                )
+            if not allow_legacy_retry_checkpoint:
+                if (
+                    checkpoint.get("schema_version")
+                    != GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION
+                ):
+                    raise RuntimeError(
+                        "Geometry retry checkpoint schema is not current"
+                    )
+                if not attempt_checkpoint:
+                    raise RuntimeError(
+                        "Geometry retry requires an immutable attempt checkpoint"
+                    )
+                if checkpoint.get("compatibility_strength") != "strict_physical_identity":
+                    raise RuntimeError(
+                        "Legacy geometry retry checkpoint identity is disabled by default"
+                    )
+                if not geometry_attempt_id or not retry_generation_id:
+                    raise RuntimeError(
+                        "Strict geometry retry requires attempt and generation IDs"
+                    )
+            if checkpoint.get("status") != "ready":
+                raise RuntimeError("Geometry retry checkpoint is not ready")
+            if checkpoint.get("source_stage") != "stage1_optimize_reference_q":
+                raise RuntimeError("Geometry retry checkpoint stage mismatch")
+            if checkpoint.get("tag") != tag:
+                raise RuntimeError("Geometry retry checkpoint tag mismatch")
+            if Path(str(checkpoint.get("checkpoint_xyz_path", ""))).resolve() != restart_path:
+                raise RuntimeError("Geometry retry checkpoint XYZ path mismatch")
+            if file_sha256(restart_path) != checkpoint.get("checkpoint_xyz_sha256"):
+                raise RuntimeError("Geometry retry checkpoint XYZ hash mismatch")
+            if file_sha256(metadata_json) != checkpoint.get("source_input_sha256"):
+                raise RuntimeError("Geometry retry checkpoint input hash mismatch")
+            stored_identity = checkpoint.get("geometry_retry_identity")
+            stored_identity_is_current = (
+                isinstance(stored_identity, dict)
+                and stored_identity.get("schema_version")
+                == GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION
+            )
+            if not stored_identity_is_current and not allow_legacy_retry_checkpoint:
+                raise RuntimeError("Geometry retry checkpoint has no physical identity")
+            if stored_identity_is_current and stored_identity != retry_identity:
+                raise RuntimeError("Geometry retry checkpoint physical identity mismatch")
+            checkpoint_generation = checkpoint.get("retry_generation_id")
+            if (
+                checkpoint_generation is not None
+                and retry_generation_id != checkpoint_generation
+            ):
+                raise RuntimeError("Geometry retry checkpoint generation mismatch")
+            if checkpoint_generation is None and not allow_legacy_retry_checkpoint:
+                raise RuntimeError("Geometry retry checkpoint has no generation identity")
+            start_elems, restart_coords = read_xyz(restart_path)
+            start_xyz = np.asarray(restart_coords, dtype=float)
+            if list(start_elems) != elems or start_xyz.shape != xyz.shape:
+                raise RuntimeError("Geometry retry checkpoint atom ordering mismatch")
+            retry_start = {
+                "source": "validated_failed_geometry_checkpoint",
+                "restart_xyz_path": str(restart_path),
+                "restart_xyz_sha256": file_sha256(restart_path),
+                "checkpoint_json_path": str(checkpoint_path),
+                "checkpoint_json_sha256": file_sha256(checkpoint_path),
+                "retry_round": checkpoint.get("retry_round"),
+                "retry_generation_id": retry_generation_id,
+                "geometry_attempt_id": geometry_attempt_id,
+                "compatibility_strength": checkpoint.get("compatibility_strength"),
+                "legacy_checkpoint_import": not stored_identity_is_current,
+                "failure_kind": checkpoint.get("failure_kind"),
+                "current_attempt_maxsteps": int(settings["max_geometry_steps"]),
+                "protocol_initial_maxsteps": int(
+                    protocol_initial_maxsteps
+                    if protocol_initial_maxsteps is not None
+                    else settings["max_geometry_steps"]
+                ),
+                "optimizer_state_restored": False,
+                "electronic_density_restored": False,
+            }
+        else:
+            retry_start = {
+                "source": "prepared_initial_geometry",
+                "restart_xyz_path": None,
+                "restart_xyz_sha256": None,
+                "checkpoint_json_path": None,
+                "checkpoint_json_sha256": None,
+                "retry_round": 0,
+                "retry_generation_id": retry_generation_id,
+                "geometry_attempt_id": geometry_attempt_id,
+                "compatibility_strength": "canonical_initial_geometry",
+                "legacy_checkpoint_import": False,
+                "current_attempt_maxsteps": int(settings["max_geometry_steps"]),
+                "protocol_initial_maxsteps": int(
+                    protocol_initial_maxsteps
+                    if protocol_initial_maxsteps is not None
+                    else settings["max_geometry_steps"]
+                ),
+                "optimizer_state_restored": False,
+                "electronic_density_restored": False,
+            }
         mol = build_mol(
-            elems,
-            xyz,
+            start_elems,
+            start_xyz,
             charge=int(reference_state["charge"]),
             spin=int(reference_state["spin"]),
             basis=str(settings["basis"]),
@@ -95,21 +246,24 @@ def optimize_reference_q(
             pcm_lebedev_order=pcm_lebedev_order,
         )
         trajectory_callback = (
-            make_trajectory_callback(trajectory_xyz_path, tag) if save_trajectory else None
+            make_trajectory_callback(
+                trajectory_xyz_path, tag, geometry_attempt_id=geometry_attempt_id
+            )
+            if save_trajectory
+            else None
         )
         mol_opt, geometry_optimization_info = run_geometry_optimization(
             mf,
             maxsteps=int(settings["max_geometry_steps"]),
             callback=trajectory_callback,
-        )
-
-        method = resolved_method_settings(
-            settings,
-            solvent_model=solvent_model,
-            solvent_eps=solvent_eps,
-            pcm_method=pcm_method,
-            pcm_eps=pcm_eps,
-            pcm_lebedev_order=pcm_lebedev_order,
+            optimizer_options={
+                key: value
+                for key, value in {
+                    "trust": optimizer_trust,
+                    "tmax": optimizer_tmax,
+                }.items()
+                if value is not None
+            },
         )
 
         elems_opt = [mol_opt.atom_symbol(i) for i in range(mol_opt.natm)]
@@ -131,6 +285,8 @@ def optimize_reference_q(
             "stage": "stage1_optimize_reference_q",
             "tag": tag,
             "status": "success",
+            "geometry_attempt_id": geometry_attempt_id,
+            "retry_generation_id": retry_generation_id,
             "input_metadata_json": str(Path(metadata_json).resolve()),
             "input_metadata_sha256": file_sha256(metadata_json),
             "input_xyz_path": normalized["xyz_path"],
@@ -145,6 +301,7 @@ def optimize_reference_q(
             ),
             "geometry_sha256": geom_hash,
             "geometry_optimization": geometry_optimization_info,
+            "geometry_optimization_start": retry_start,
             "integrity": integrity,
             "elements": elems_opt,
             "method": method,
@@ -164,6 +321,12 @@ def optimize_reference_q(
             "stage1_optimize_reference_q", tag, str(Path(metadata_json).resolve()), started_at, exc
         )
         failed["output_json_path"] = str(json_path.resolve())
+        if retry_start is not None:
+            failed["geometry_optimization_start"] = retry_start
+        if retry_identity is not None:
+            failed["geometry_retry_identity"] = retry_identity
+        failed["geometry_attempt_id"] = geometry_attempt_id
+        failed["retry_generation_id"] = retry_generation_id
         atomic_write_json(json_path, failed)
         append_catalog_entry(output_dir, failed, json_path)
         raise
@@ -182,6 +345,42 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", choices=["gpu", "cpu"], default="gpu")
     parser.add_argument("--solvent-eps", type=float, default=None)
     parser.add_argument("--maxsteps", type=int, default=None)
+    parser.add_argument(
+        "--restart-xyz",
+        default=None,
+        help="Validated retry seed XYZ selected from a prior failed optimization.",
+    )
+    parser.add_argument(
+        "--restart-checkpoint-json",
+        default=None,
+        help="Checkpoint manifest authenticating --restart-xyz.",
+    )
+    parser.add_argument("--optimizer-trust", type=float, default=None)
+    parser.add_argument("--optimizer-tmax", type=float, default=None)
+    parser.add_argument(
+        "--geometry-attempt-id",
+        default=None,
+        help="Unique ID for binding failure/trajectory artifacts to this invocation.",
+    )
+    parser.add_argument(
+        "--retry-generation-id",
+        default=None,
+        help="Stable ID shared by all attempts in one bounded retry generation.",
+    )
+    parser.add_argument(
+        "--allow-legacy-retry-checkpoint",
+        action="store_true",
+        help="Explicitly admit a legacy checkpoint without strict identity fields.",
+    )
+    parser.add_argument(
+        "--protocol-initial-maxsteps",
+        type=int,
+        default=None,
+        help=(
+            "Canonical attempt-0 step cap recorded in method provenance when the "
+            "current invocation is a shorter continuation chunk."
+        ),
+    )
     parser.add_argument(
         "--xc",
         default=None,
@@ -241,6 +440,14 @@ def main() -> None:
         save_trajectory=not args.no_trajectory,
         xc=args.xc,
         basis=args.basis,
+        restart_xyz=args.restart_xyz,
+        restart_checkpoint_json=args.restart_checkpoint_json,
+        optimizer_trust=args.optimizer_trust,
+        optimizer_tmax=args.optimizer_tmax,
+        protocol_initial_maxsteps=args.protocol_initial_maxsteps,
+        geometry_attempt_id=args.geometry_attempt_id,
+        retry_generation_id=args.retry_generation_id,
+        allow_legacy_retry_checkpoint=args.allow_legacy_retry_checkpoint,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

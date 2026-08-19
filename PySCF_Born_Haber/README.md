@@ -28,6 +28,10 @@ geomeTRIC이 에너지/gradient를 요청하는 모든 geometry에서 다음 순
 
 재시도가 실패하면 그 geometry에서 gradient를 만들지 않고 작업을 즉시 실패 처리한다. 최종 SP, Hessian, population/cube도 수렴 SCF만 소비한다.
 
+geomeTRIC이 한 구간의 100 step을 모두 사용했지만 SCF-gated gradient가 계속 정상인 경우에는 실패 geometry에서 새 optimizer Hessian으로 이어서 계산한다. 기본 최대 3구간(총 300 step)이며, 이전 구간의 수렴 density를 다음 구간의 SCF initial guess로 넘긴다. 각 구간과 누적 SCF gate 기록은 `state_result.json`에 남고, 300 step 소진 시에도 구조화된 실패 정보로 보존된다. SCF 미수렴은 continuation 대상으로 바꾸지 않고 즉시 실패한다.
+
+각 수렴 gradient 뒤에는 `gas_opt_checkpoint.xyz/json`을 원자적으로 갱신한다. 동일 geometry method/state/seed의 이전 geometry 실패가 있으면 thermochemistry 설정 변경과 무관하게 이 checkpoint에서 재개하고, 첫 재개 gradient 전에 다시 실패하더라도 기존 checkpoint를 삭제하지 않는다. 중간에 끊긴 trajectory의 마지막 불완전 frame은 버리고 직전 완전 frame을 복구한다.
+
 ## Frequency와 electronic 경로
 
 Li–EC cluster의 매우 낮은 intermolecular mode 때문에 signed frequency가 0 이하일 수 있다. Hessian, signed frequency, normal mode와 reduced mass는 minimum gate보다 먼저 `gas_frequency_data.npz`에 저장한다. 음의 mode를 `abs()`로 바꾸거나 true minimum으로 표시하지 않는다.

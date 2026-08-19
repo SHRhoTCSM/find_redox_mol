@@ -196,22 +196,75 @@ def test_run_geometry_optimization_installs_gate_and_reports_diagnostics(
         assert kwargs["convergence_gmax"] == pytest.approx(4.5e-4)
         assert kwargs["convergence_drms"] == pytest.approx(1.2e-3)
         assert kwargs["convergence_dmax"] == pytest.approx(1.8e-3)
+        assert kwargs["trust"] == pytest.approx(0.05)
+        assert kwargs["tmax"] == pytest.approx(0.15)
         scanner = method.nuc_grad_method().as_scanner()
         scanner(SimpleNamespace(label="point-1"))
         return True, optimized_mol
 
     monkeypatch.setattr(geometric_solver, "kernel", fake_kernel)
 
-    mol, info = redox_common.run_geometry_optimization(mf, maxsteps=12)
+    mol, info = redox_common.run_geometry_optimization(
+        mf,
+        maxsteps=12,
+        optimizer_options={"trust": 0.05, "tmax": 0.15},
+    )
 
     assert mol is optimized_mol
     assert info["converged"] is True
     assert info["maxsteps"] == 12
     assert info["convergence_thresholds"] == redox_common.GEOMETRIC_CONVERGENCE_THRESHOLDS
+    assert info["optimizer_options"] == {"trust": 0.05, "tmax": 0.15}
     gate = info["scf_convergence_gate"]
     assert gate["geometry_evaluations"] == 1
     assert gate["scf_retry_attempts"] == 3
     assert gate["all_returned_gradients_scf_converged"] is True
+
+
+@pytest.mark.unit
+def test_trajectory_metrics_use_atom_norm_grms_and_gmax(tmp_path) -> None:
+    class FakeMol:
+        natm = 2
+
+        @staticmethod
+        def atom_symbol(index: int) -> str:
+            return ["Li", "O"][index]
+
+        @staticmethod
+        def atom_coords(unit: str):
+            assert unit == "Angstrom"
+            return np.zeros((2, 3))
+
+    trajectory = tmp_path / "trajectory.xyz"
+    callback = redox_common.make_trajectory_callback(
+        trajectory, "fixture", geometry_attempt_id="attempt-7"
+    )
+    callback(
+        {
+            "mol": FakeMol(),
+            "energy": np.float64(-10.0),
+            "gradients": np.asarray([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        }
+    )
+
+    comment = trajectory.read_text(encoding="utf-8").splitlines()[1]
+    assert "energy_Ha=-10.0000000000" in comment
+    assert f"gradient_rms_au={2.0**-0.5:.10e}" in comment
+    assert "gradient_max_au=1.0000000000e+00" in comment
+    assert "gradient_metric=atom_norm" in comment
+    assert "geometry_attempt_id=attempt-7" in comment
+
+
+@pytest.mark.unit
+def test_geometry_optimizer_rejects_initial_trust_above_tmax() -> None:
+    mf = _FakeMF([True])
+
+    with pytest.raises(ValueError, match="less than or equal"):
+        redox_common.run_geometry_optimization(
+            mf,
+            maxsteps=12,
+            optimizer_options={"trust": 0.2, "tmax": 0.1},
+        )
 
 
 @pytest.mark.unit

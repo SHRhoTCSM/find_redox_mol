@@ -23,6 +23,12 @@ SCHEMA_VERSION = 1
 SCHEMA_VERSION_V2 = 2
 HARTREE2EV = 27.211386245988
 
+# A geometry-retry identity is deliberately versioned independently from the
+# result schema.  Old failed JSON files may contain a partial identity, but
+# they do not authenticate the raw/reference geometry or the retry protocol.
+GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION = 2
+GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION = 2
+
 # EC SMD descriptors: [n, n25, alpha, beta, gamma, epsilon, phi, psi]
 EC_SMD_DESCRIPTORS = [1.415, 1.415, 0.0, 0.735, 20.2, 18.5, 0.0, 0.0]
 EC_SMD_PLACEHOLDER_NAME = "acetonitrile"
@@ -177,7 +183,11 @@ def append_xyz_frame(
             )
 
 
-def make_trajectory_callback(trajectory_path: os.PathLike[str] | str, tag: str):
+def make_trajectory_callback(
+    trajectory_path: os.PathLike[str] | str,
+    tag: str,
+    geometry_attempt_id: Optional[str] = None,
+):
     """geomeTRIC ``optimize(..., callback=...)`` 에 넘길 콜백을 생성한다.
 
     ``pyscf.geomopt.geometric_solver.PySCFEngine.calc_new`` 는 매 스텝마다
@@ -200,10 +210,52 @@ def make_trajectory_callback(trajectory_path: os.PathLike[str] | str, tag: str):
         engine = envs.get("self")
         cycle = getattr(engine, "cycle", None)
         energy = envs.get("energy")
+        # PySCF's geomeTRIC adapter currently exposes ``gradients`` from
+        # ``PySCFEngine.calc_new``.  Keep this defensive because older PySCF
+        # releases and test doubles may use ``gradient`` or omit it entirely.
+        raw_gradient = envs.get("gradients", envs.get("gradient"))
         elems = [mol.atom_symbol(i) for i in range(mol.natm)]
         xyz = np.asarray(mol.atom_coords(unit="Angstrom"), dtype=float)
-        energy_str = f"{energy:.10f}" if isinstance(energy, (int, float)) else "n/a"
-        comment = f"{tag} opt cycle={cycle} energy_Ha={energy_str}"
+        energy_str = "n/a"
+        try:
+            energy_array = np.asarray(to_cpu_array(energy), dtype=float).reshape(-1)
+            if energy_array.size == 1 and np.isfinite(energy_array[0]):
+                energy_str = f"{float(energy_array[0]):.10f}"
+        except Exception:
+            # The retry selector fails closed when no finite energy was
+            # recorded, so an unrecognized callback representation is safer
+            # than serializing a misleading value.
+            energy_str = "n/a"
+        gradient_fields = ""
+        if raw_gradient is not None:
+            try:
+                gradient = np.asarray(to_cpu_array(raw_gradient), dtype=float)
+                gradient = gradient.reshape(-1, 3)
+                if (
+                    gradient.shape[0] == int(mol.natm)
+                    and gradient.size
+                    and np.all(np.isfinite(gradient))
+                ):
+                    atom_norms = np.linalg.norm(gradient, axis=1)
+                    gradient_fields = (
+                        " gradient_metric=atom_norm"
+                        f" gradient_rms_au={float(np.sqrt(np.mean(atom_norms**2))):.10e}"
+                        f" gradient_max_au={float(np.max(atom_norms)):.10e}"
+                    )
+            except Exception:
+                # Trajectory logging must never turn a valid optimization point
+                # into a failed calculation merely because a backend changed the
+                # callback-local gradient representation.
+                gradient_fields = ""
+        attempt_field = (
+            f" geometry_attempt_id={geometry_attempt_id}"
+            if geometry_attempt_id
+            else ""
+        )
+        comment = (
+            f"{tag} opt cycle={cycle} energy_Ha={energy_str}{gradient_fields}"
+            f"{attempt_field}"
+        )
         append_xyz_frame(target, elems, xyz, comment=comment)
 
     return _callback
@@ -373,6 +425,7 @@ def run_geometry_optimization(
     mf,
     maxsteps: int,
     callback: Optional[Any] = None,
+    optimizer_options: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Run a geomeTRIC geometry optimization and require explicit convergence.
 
@@ -385,6 +438,27 @@ def run_geometry_optimization(
 
     scf_gate = _SCFConvergenceGatedGradientScanner(mf)
     gated_method = _SCFConvergenceGatedMethod(mf, scf_gate)
+    extra_options = dict(optimizer_options or {})
+    unsupported = set(extra_options) - {"trust", "tmax"}
+    if unsupported:
+        raise ValueError(
+            "Unsupported geometry optimizer option(s): "
+            + ", ".join(sorted(str(value) for value in unsupported))
+        )
+    for key, value in extra_options.items():
+        numeric = float(value)
+        if not np.isfinite(numeric) or numeric <= 0.0:
+            raise ValueError(f"Geometry optimizer option {key!r} must be positive")
+        extra_options[key] = numeric
+    if (
+        "trust" in extra_options
+        and "tmax" in extra_options
+        and extra_options["trust"] > extra_options["tmax"]
+    ):
+        raise ValueError(
+            "Geometry optimizer option 'trust' must be less than or equal to 'tmax'"
+        )
+
     converged, mol = geometric_kernel(
         gated_method,
         # Backstop the explicit gate against future scanner/API changes.
@@ -392,11 +466,13 @@ def run_geometry_optimization(
         callback=callback,
         maxsteps=int(maxsteps),
         **GEOMETRIC_CONVERGENCE_THRESHOLDS,
+        **extra_options,
     )
     info = {
         "converged": bool(converged),
         "maxsteps": int(maxsteps),
         "convergence_thresholds": dict(GEOMETRIC_CONVERGENCE_THRESHOLDS),
+        "optimizer_options": extra_options,
         "scf_convergence_gate": scf_gate.summary(),
     }
     if not converged:
@@ -405,6 +481,24 @@ def run_geometry_optimization(
             "(geomeTRIC reported converged=False)."
         )
     return mol, info
+
+
+def geometry_retry_method_signature(method: Mapping[str, Any]) -> str:
+    """Hash the physical geometry Hamiltonian, excluding retry controls.
+
+    A continuation is allowed to change the step cap and optimizer trust radius
+    without pretending that the XC/basis/solvent Hamiltonian changed.
+    """
+    excluded = {
+        "max_geometry_steps",
+        "geometry_retry_max",
+        "geometry_continue_steps",
+        "geometry_trend_window",
+        "optimizer_trust",
+        "optimizer_tmax",
+    }
+    physical = {key: value for key, value in method.items() if key not in excluded}
+    return settings_signature(physical)
 
 
 def file_sha256(path: os.PathLike[str] | str) -> str:

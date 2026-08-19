@@ -8,7 +8,9 @@
 > meta-Löwdin cross-check spin/SOMO, spin-density cube 및 radical-fragment 분석을 남긴다. `FORCE=1`이
 > 기본이며 stage5의 state cache도 강제로 재계산한다. Li/Li+ 절대 기준전위는
 > 코드 식 `E(vs Li)=-ΔG-E_abs(Li)`에 맞는 **+1.4 V**이다. 예전 -1.4 V는
-> 결과를 정확히 +2.8 V 과대 이동시킨 부호 오류였다.
+> 결과를 정확히 +2.8 V 과대 이동시킨 부호 오류였다. Geometry optimization
+> 실패의 현재 자동 복구 계약과 `FORCE=0/1` 의미는 `geometry_retry.md`를
+> 따른다.
 
 ## 0. 결론 요약
 
@@ -158,10 +160,15 @@ Ered(vs Li/Li+) = Eref(FeCp+/0) + Ecalc(FeCp+/0) - E_calc(species) + Γ
 | `scripts/prepare_liec_n_conformers.py` | 세 stage-1 JSON과 `input_xyz_path`/hash/state/fragment 계약을 검증하고, Li–carbonyl-O 거리 기준으로 n=1..4의 self-contained metadata/XYZ 12쌍 생성 |
 | `scripts/redox_common.py` | 모든 geometry point에서 SCF retry+unshifted cleanup이 수렴한 뒤에만 gradient 계산; geomeTRIC threshold를 명시적으로 고정·기록 |
 | `scripts/radical_analysis.py` | 최종 수렴 `mf_sp`를 재사용해 primary standard Löwdin 및 meta-Löwdin cross-check spin/SOMO population, spin-density/SOMO cube, SVG/PyMOL 시각화 및 generic radical-fragment 판정 |
-| `run_liec_n_pcm.sh` | n=1..4×3 conformer의 stage1→2→(3 진단)→4→5 실행. `FORCE=1`, stage5 state-cache 강제 재계산, GPU 동시작업 기본 1개 |
+| `run_liec_n_pcm.sh` | n=1..4×3 conformer의 stage1→2→(3 진단)→4→5 실행. `FORCE=1`은 initial geometry부터 새 세대, `FORCE=0`은 strict SHA/identity 검증 후 resume, stage5 state-cache 강제 재계산, GPU 동시작업 기본 1개 |
 | `scripts/collect_liec_n_pcm_results.py` | 12개 결과와 누락을 모두 표시하고, Q와 Q−1의 sampled minimum을 각각 독립 선택. Table 4에는 electronic-only 값만 비교하며, 각 conformer의 radical 분류·우세 fragment·standard/meta-Löwdin agreement·SVG/PyMOL/cube 경로도 같이 수집 |
 
 **설계 근거 요약**
+- stage1/stage4의 max-step 또는 geometry-point SCF 실패는
+  `geometry_retry.md`의 bounded checkpoint 정책으로만 재시도한다. `FORCE=0`은
+  검증 가능한 실패 checkpoint에서 이어가고, `FORCE=1`은 prepared initial
+  geometry에서 새로 시작한다. OOM·provenance 오류·임의 예외는 자동 geometry
+  retry 대상으로 승격하지 않는다.
 - `run_redox_pipeline_v2.py`/`test_v2.sh`는 `max_geometry_steps=200`을 내부 검증에서 기대(코드 확인: `expected_stage4_method["max_geometry_steps"]=200`)해서 100으로 바꿀 방법이 없음 → **stage1~5 스크립트를 직접 호출**하는 방식으로 전환(사용자가 원래 요청한 5개 스크립트 그대로 사용).
 - stage4(adiabatic relaxation)는 stage3가 아니라 **stage2의 frontier_json을 입력으로 받음** — stage3(fixed-geometry vertical)와 stage4(adiabatic)는 서로 독립된 분기이고, stage5(최종 열화학)는 frontier_json + stage4의 adiabatic_json만 필요. 따라서 stage3는 진단용으로만 돌리고 실패해도 파이프라인을 막지 않음.
 - `validation_test_ami.py prepare`는 소스가 정확히 Li1C15H20O15(51원자)여야 한다는 내부 검증(`EXPECTED_FULL_FORMULA`, 라인 439)이 있어 n=4 구조로는 호출 불가 — n=5 소스(미수렴 좌표라도 무방, prepare는 DFT를 안 돌리고 원자 그룹만 재배열)로만 호출 가능. n=4는 prepare를 거치지 않고 실측 성공 구조를 그대로 사용.
