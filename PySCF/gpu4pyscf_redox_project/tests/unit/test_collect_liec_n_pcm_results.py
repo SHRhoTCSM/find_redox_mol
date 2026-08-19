@@ -46,6 +46,123 @@ def _write_result(path: Path, tag: str) -> None:
     path.write_text(json.dumps({"tag": tag, "status": "success"}), encoding="utf-8")
 
 
+def _write_stage_result(
+    job_root: Path,
+    stage: str,
+    tag: str,
+    *,
+    status: str = "success",
+    direction: str = "reduction",
+    error: dict | None = None,
+) -> Path:
+    paths = collect._blocking_stage_paths(job_root, tag, direction)
+    path, recorded_stage = paths[stage]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 2,
+        "stage": recorded_stage,
+        "tag": tag,
+        "status": status,
+    }
+    if stage in ("stage4", "stage5"):
+        payload["direction"] = direction
+    if error is not None:
+        payload["error"] = error
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_pipeline_diagnostics_exposes_stage5_failure(tmp_path: Path) -> None:
+    tag = "LiEC2_conf01"
+    for stage in ("stage1", "stage2", "stage4"):
+        _write_stage_result(tmp_path, stage, tag)
+    failed = _write_stage_result(
+        tmp_path,
+        "stage5",
+        tag,
+        status="failed",
+        error={
+            "type": "RuntimeError",
+            "message": "target failed the imaginary-frequency hard gate",
+            "traceback": "line1\nline2",
+        },
+    )
+    (tmp_path / "run.log").write_text(
+        "[n=2] stage5 direct_solution_thermochemistry\nRuntimeError\n",
+        encoding="utf-8",
+    )
+
+    diagnostic = collect._pipeline_failure_diagnostics(
+        tmp_path, tag, "reduction", "failed"
+    )
+
+    assert diagnostic["failure_stage"] == "stage5"
+    assert diagnostic["failure_category"] == "imaginary_frequency_gate"
+    assert diagnostic["failure_error_message"].startswith("target failed")
+    assert diagnostic["failure_result_json"] == str(failed.resolve())
+
+
+def test_pipeline_diagnostics_preserves_geometry_scf_context(tmp_path: Path) -> None:
+    tag = "LiEC4_conf01"
+    for stage in ("stage1", "stage2"):
+        _write_stage_result(tmp_path, stage, tag)
+    _write_stage_result(
+        tmp_path,
+        "stage4",
+        tag,
+        status="failed",
+        error={
+            "type": "SCFConvergenceError",
+            "message": "Geometry-point SCF failed after robust retry",
+            "scf_context": {
+                "geometry_evaluation": 7,
+                "gradient_evaluated": False,
+            },
+            "scf_attempts": [
+                {"attempt": 1, "converged": False},
+                {"attempt": 2, "converged": False},
+            ],
+        },
+    )
+    (tmp_path / "run.log").write_text(
+        "[n=4] stage4 adiabatic_relaxation (reduction)\nTraceback\n",
+        encoding="utf-8",
+    )
+
+    diagnostic = collect._pipeline_failure_diagnostics(
+        tmp_path, tag, "reduction", "no_stage5_result"
+    )
+
+    assert diagnostic["failure_stage"] == "stage4"
+    assert diagnostic["failure_category"] == "scf_convergence"
+    assert diagnostic["failure_scf_geometry_evaluation"] == 7
+    assert diagnostic["failure_scf_attempt_count"] == 2
+    assert diagnostic["stage5_status"] == "missing"
+    assert diagnostic["stage_diagnostics"]["stage5"]["blocked_by"] == "stage4"
+
+
+def test_pipeline_diagnostics_uses_log_when_stage_artifact_is_missing(
+    tmp_path: Path,
+) -> None:
+    tag = "LiEC3_conf03"
+    for stage in ("stage1", "stage2"):
+        _write_stage_result(tmp_path, stage, tag)
+    (tmp_path / "run.log").write_text(
+        "[n=3] stage4 adiabatic_relaxation (reduction)\n"
+        "torch.cuda.OutOfMemoryError: CUDA out of memory\n",
+        encoding="utf-8",
+    )
+
+    diagnostic = collect._pipeline_failure_diagnostics(
+        tmp_path, tag, "reduction", "no_stage5_result", log_tail_lines=8
+    )
+
+    assert diagnostic["failure_stage"] == "stage4"
+    assert diagnostic["failure_source"] == "run_log"
+    assert diagnostic["failure_category"] == "resource_oom_or_kill"
+    assert "OutOfMemoryError" in diagnostic["failure_error_message"]
+
+
 def test_finds_all_multiconformer_results_and_legacy_layout(tmp_path: Path) -> None:
     for index in range(1, 4):
         tag = f"LiEC2_conf{index:02d}"
@@ -162,6 +279,8 @@ def test_sampled_state_minima_selects_charge_states_independently() -> None:
     assert summary["expected_conformer_count"] == 3
     assert summary["status"] == "partial_success"
     assert summary["warning"] == "sampled_minimum_not_guaranteed"
+    assert summary["electronic_reference_selected_tag"] == "conf02"
+    assert summary["electronic_target_selected_tag"] == "conf01"
 
 
 def test_sampled_state_minima_accepts_single_thermal_model() -> None:

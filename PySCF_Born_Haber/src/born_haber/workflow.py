@@ -4,7 +4,7 @@ import json, math, time, traceback
 from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-from .backend import HARTREE_TO_EV, SCFConvergenceError, atomic_json, canonical_sha256, file_sha256, frequency_and_rrho, geometry_sha256, make_mf, make_mol, read_xyz, run_geometry_optimization, run_scf_with_retry, software_versions, spin_square_summary, strict_json, trajectory_callback, write_radical_analysis, write_xyz
+from .backend import HARTREE_TO_EV, SCFConvergenceError, atomic_json, canonical_sha256, file_sha256, frequency_and_rrho, geometry_sha256, make_mf, make_mol, read_xyz, release_accelerator_memory, run_geometry_optimization, run_scf_with_retry, software_versions, spin_square_summary, strict_json, trajectory_callback, write_radical_analysis, write_xyz
 
 def validate_liec_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     profile=json.loads(json.dumps(dict(raw)))
@@ -25,6 +25,9 @@ def validate_liec_profile(raw: Mapping[str, Any]) -> dict[str, Any]:
     for field in ("temperature_K","pressure_Pa","frequency_scale_factor","maximum_gradient_component_hartree_per_bohr"):
         if not math.isfinite(float(thermo.get(field,0))) or float(thermo.get(field,0))<=0: raise ValueError(f"invalid thermochemistry.{field}")
     if thermo.get("primary_model")!="rrho" or float(thermo.get("reaction_standard_state_correction_eV",math.nan))!=0: raise ValueError("RRHO and zero one-cluster standard-state correction required")
+    policies={"fail_on_any_nonpositive_projected_mode","record_nonminimum_and_continue_electronic"}
+    if thermo.get("imaginary_frequency_policy") not in policies: raise ValueError("unsupported imaginary-frequency policy")
+    if thermo.get("imaginary_frequency_policy")=="record_nonminimum_and_continue_electronic" and thermo.get("allow_electronic_cycle_when_rrho_invalid") is not True: raise ValueError("electronic continuation must be explicit")
     analysis=profile.get("radical_analysis",{})
     if any(float(analysis.get(x,0))<=0 for x in ("cube_resolution_bohr","minimum_dominant_fragment_abs_spin","minimum_dominant_fraction_of_abs_spin")) or float(analysis.get("cube_margin_bohr",-1))<0: raise ValueError("invalid radical analysis settings")
     return profile
@@ -76,15 +79,50 @@ def run_state(*,state_name,state,elements,seed_coordinates,fragments,seed_sha256
         if cached is not None: return cached
     started=time.time()
     try:
-        geometry=profile["methods"]["geometry"]; frequency_method=profile["methods"]["frequency"]; energy_method=profile["methods"]["energy"]; retry=profile["scf_retry"]
-        mol=make_mol(elements,seed_coordinates,charge=state["charge"],spin_2s=state["spin_2s"],basis=geometry["basis"],log_path=root/"gas_opt.log"); mf=make_mf(mol,geometry,device=device,pcm=None); trajectory=root/"gas_opt_trajectory.xyz"; optimized,opt_info=run_geometry_optimization(mf,maxsteps=geometry["max_geometry_steps"],retry=retry,callback=trajectory_callback(trajectory,state_name)); coordinates=optimized.atom_coords(unit="Angstrom"); optimized_path=root/"gas_optimized.xyz"; write_xyz(optimized_path,elements,coordinates,comment=f"{state_name}; gas optimized SVPD"); geometry_hash=geometry_sha256(elements,coordinates)
-        freq_mf,low_energy,freq_scf=_single_point(elements,coordinates,state,frequency_method,retry,device=device,log_path=root/"gas_frequency.log",pcm=None); frequency=frequency_and_rrho(freq_mf,profile["thermochemistry"],hessian_npz_path=root/"gas_frequency_data.npz")
-        if abs(frequency["rrho_e_electronic_hartree"]-low_energy)>1e-6: raise RuntimeError("RRHO E_elec mismatch")
-        gas_mf,gas_energy,gas_scf=_single_point(elements,coordinates,state,energy_method,retry,device=device,log_path=root/"gas_tzvpd_sp.log",pcm=None); pcm_mf,pcm_energy,pcm_scf=_single_point(elements,coordinates,state,energy_method,retry,device=device,log_path=root/"pcm_tzvpd_sp.log",pcm=profile["solution"]); del gas_mf
-        thermal=frequency["rrho_g_total_hartree"]-low_energy; solvation=pcm_energy-gas_energy; electronic=gas_energy+solvation; rrho=electronic+thermal; artifact_paths=[optimized_path,trajectory,frequency["hessian"]["npz_path"]]; radical=None
+        geometry=profile["methods"]["geometry"]
+        frequency_method=profile["methods"]["frequency"]
+        energy_method=profile["methods"]["energy"]
+        retry=profile["scf_retry"]
+        mol=make_mol(elements,seed_coordinates,charge=state["charge"],spin_2s=state["spin_2s"],basis=geometry["basis"],log_path=root/"gas_opt.log")
+        mf=make_mf(mol,geometry,device=device,pcm=None)
+        trajectory=root/"gas_opt_trajectory.xyz"
+        optimized,opt_info=run_geometry_optimization(mf,maxsteps=geometry["max_geometry_steps"],retry=retry,callback=trajectory_callback(trajectory,state_name))
+        coordinates=optimized.atom_coords(unit="Angstrom")
+        optimized_path=root/"gas_optimized.xyz"
+        write_xyz(optimized_path,elements,coordinates,comment=f"{state_name}; gas optimized SVPD")
+        geometry_hash=geometry_sha256(elements,coordinates)
+        del mf,mol
+        release_accelerator_memory()
+
+        freq_mf,low_energy,freq_scf=_single_point(elements,coordinates,state,frequency_method,retry,device=device,log_path=root/"gas_frequency.log",pcm=None)
+        frequency=frequency_and_rrho(freq_mf,profile["thermochemistry"],hessian_npz_path=root/"gas_frequency_data.npz")
+        del freq_mf
+        release_accelerator_memory()
+        if abs(frequency["rrho_e_electronic_hartree"]-low_energy)>1e-6: raise RuntimeError("frequency-center E_elec mismatch")
+
+        gas_mf,gas_energy,gas_scf=_single_point(elements,coordinates,state,energy_method,retry,device=device,log_path=root/"gas_tzvpd_sp.log",pcm=None)
+        del gas_mf
+        release_accelerator_memory()
+        pcm_mf,pcm_energy,pcm_scf=_single_point(elements,coordinates,state,energy_method,retry,device=device,log_path=root/"pcm_tzvpd_sp.log",pcm=profile["solution"])
+
+        rrho_total=frequency["rrho_g_total_hartree"]
+        thermal=None if rrho_total is None else rrho_total-low_energy
+        solvation=pcm_energy-gas_energy
+        electronic=gas_energy+solvation
+        rrho=None if thermal is None else electronic+thermal
+        artifact_paths=[optimized_path,trajectory,frequency["hessian"]["npz_path"]]
+        radical=None
         if state_name=="reduced":
-            radical=write_radical_analysis(pcm_mf,fragments,root/"radical_analysis",profile["radical_analysis"]); artifact_paths.extend([radical["lowdin_spin_population"]["path"],radical["somo"]["path"],radical["spin_density_cube"]["path"],radical["visualization"]["fragment_population_svg"],radical["visualization"]["vmd_script"]])
-        result={"schema_name":"born_haber.state_result","schema_version":"1.0.0","status":"success","state_name":state_name,"state":dict(state),"input_signature":signature,"optimized_geometry":{"path":str(optimized_path.resolve()),"sha256":file_sha256(optimized_path),"geometry_sha256":geometry_hash,"elements":list(elements),"coordinates_angstrom":coordinates},"optimization":opt_info,"method_contract":{"geometry":geometry,"frequency":frequency_method,"energy":energy_method,"solution":profile["solution"],"gas_and_pcm_sp_geometry_sha256":geometry_hash,"same_geometry_gas_pcm":True},"scf":{"frequency_center":freq_scf,"high_level_gas":gas_scf,"high_level_pcm":pcm_scf,"all_converged":True},"frequency_and_thermochemistry":frequency,"energies":{"low_level_gas_electronic_hartree":low_energy,"low_level_rrho_g_total_hartree":frequency["rrho_g_total_hartree"],"thermal_correction_g_minus_e_hartree":thermal,"high_level_gas_electronic_hartree":gas_energy,"high_level_pcm_electronic_hartree":pcm_energy,"solvation_delta_e_hartree":solvation,"born_haber_electronic_composite_hartree":electronic,"born_haber_rrho_composite_hartree":rrho,"born_haber_electronic_composite_eV":electronic*HARTREE_TO_EV,"born_haber_rrho_composite_eV":rrho*HARTREE_TO_EV,"assembly_equation":"E_high_gas + (E_high_PCM-E_high_gas) + (G_low_RRHO-E_low_gas)"},"spin_square":spin_square_summary(pcm_mf),"radical_analysis":radical,"quality":{"optimization_converged":True,"every_geometry_gradient_scf_gated":True,"all_terminal_scfs_converged":True,"imaginary_frequency_count":0,"same_geometry_high_level_gas_pcm":True},"software_versions":software_versions(),"wall_time_sec":time.time()-started}; result["artifacts"]=_artifacts(artifact_paths); atomic_json(result_path,result); return strict_json(result_path)
+            radical=write_radical_analysis(pcm_mf,fragments,root/"radical_analysis",profile["radical_analysis"])
+            artifact_paths.extend([radical["lowdin_spin_population"]["path"],radical["somo"]["path"],radical["spin_density_cube"]["path"],radical["visualization"]["fragment_population_svg"],radical["visualization"]["vmd_script"]])
+        spin_square=spin_square_summary(pcm_mf)
+        del pcm_mf
+        release_accelerator_memory()
+        minimum=bool(frequency["minimum_gate_passed"])
+        result={"schema_name":"born_haber.state_result","schema_version":"1.1.0","status":"success","state_name":state_name,"state":dict(state),"input_signature":signature,"optimized_geometry":{"path":str(optimized_path.resolve()),"sha256":file_sha256(optimized_path),"geometry_sha256":geometry_hash,"elements":list(elements),"coordinates_angstrom":coordinates},"optimization":opt_info,"method_contract":{"geometry":geometry,"frequency":frequency_method,"energy":energy_method,"solution":profile["solution"],"gas_and_pcm_sp_geometry_sha256":geometry_hash,"same_geometry_gas_pcm":True},"scf":{"frequency_center":freq_scf,"high_level_gas":gas_scf,"high_level_pcm":pcm_scf,"all_converged":True},"frequency_and_thermochemistry":frequency,"energies":{"low_level_gas_electronic_hartree":low_energy,"low_level_rrho_g_total_hartree":rrho_total,"thermal_correction_g_minus_e_hartree":thermal,"high_level_gas_electronic_hartree":gas_energy,"high_level_pcm_electronic_hartree":pcm_energy,"solvation_delta_e_hartree":solvation,"born_haber_electronic_composite_hartree":electronic,"born_haber_rrho_composite_hartree":rrho,"born_haber_electronic_composite_eV":electronic*HARTREE_TO_EV,"born_haber_rrho_composite_eV":None if rrho is None else rrho*HARTREE_TO_EV,"assembly_equation_electronic":"E_high_PCM at the gas-optimized geometry","assembly_equation_rrho":"E_high_PCM + (G_low_RRHO-E_low_gas), only when the minimum gate passes"},"spin_square":spin_square,"radical_analysis":radical,"quality":{"optimization_converged":True,"every_geometry_gradient_scf_gated":True,"all_terminal_scfs_converged":True,"electronic_cycle_complete":True,"stationary_point_is_minimum":minimum,"rrho_thermochemistry_valid":minimum,"imaginary_frequency_count":int(frequency["imaginary_frequency_count"]),"same_geometry_high_level_gas_pcm":True},"software_versions":software_versions(),"wall_time_sec":time.time()-started}
+        result["artifacts"]=_artifacts(artifact_paths)
+        atomic_json(result_path,result)
+        return strict_json(result_path)
     except BaseException as exc: atomic_json(result_path,_failure(f"state:{state_name}",signature,started,exc)); raise
 
 def run_conformer(metadata_json,profile_json,output_dir,*,device="gpu",force=False):
@@ -93,9 +131,11 @@ def run_conformer(metadata_json,profile_json,output_dir,*,device="gpu",force=Fal
         cached=_cache(result_path,signature)
         if cached is not None:return cached
     try:
-        states={name:run_state(state_name=name,state=profile["states"][name],elements=elements,seed_coordinates=coordinates,fragments=metadata["fragments"],seed_sha256=seed_sha,profile=profile,output_dir=root,device=device,force=force) for name in ("oxidized","reduced")}; quality={"all_states_success":all(x["status"]=="success" for x in states.values()),"all_scfs_converged":all(x["scf"]["all_converged"] for x in states.values()),"all_geometry_gradients_scf_gated":all(x["quality"]["every_geometry_gradient_scf_gated"] for x in states.values()),"all_stationary_points_are_minima":all(x["quality"]["imaginary_frequency_count"]==0 for x in states.values()),"reduced_radical_analysis_complete":states["reduced"]["radical_analysis"] is not None}
-        if not all(quality.values()):raise RuntimeError(f"quality gates failed: {quality}")
-        result={"schema_name":"born_haber.conformer_result","schema_version":"1.0.0","status":"success","tag":metadata["tag"],"n":n,"conformer_index":int(metadata.get("structure_provenance",{}).get("conformer_index",0)),"input_signature":signature,"inputs":{"metadata_json":str(metadata_path),"metadata_sha256":file_sha256(metadata_path),"seed_xyz":str(xyz_path),"seed_xyz_sha256":seed_sha,"profile_json":str(profile_path),"profile_sha256":file_sha256(profile_path)},"profile_signature":_method_signature(profile),"states":states,"quality":quality,"wall_time_sec":time.time()-started}
+        states={name:run_state(state_name=name,state=profile["states"][name],elements=elements,seed_coordinates=coordinates,fragments=metadata["fragments"],seed_sha256=seed_sha,profile=profile,output_dir=root,device=device,force=force) for name in ("oxidized","reduced")}
+        quality={"all_states_success":all(x["status"]=="success" for x in states.values()),"all_scfs_converged":all(x["scf"]["all_converged"] for x in states.values()),"all_geometry_gradients_scf_gated":all(x["quality"]["every_geometry_gradient_scf_gated"] for x in states.values()),"electronic_cycle_complete":all(x["quality"]["electronic_cycle_complete"] for x in states.values()),"all_stationary_points_are_minima":all(x["quality"]["stationary_point_is_minimum"] for x in states.values()),"all_rrho_thermochemistry_valid":all(x["quality"]["rrho_thermochemistry_valid"] for x in states.values()),"reduced_radical_analysis_complete":states["reduced"]["radical_analysis"] is not None}
+        required=("all_states_success","all_scfs_converged","all_geometry_gradients_scf_gated","electronic_cycle_complete","reduced_radical_analysis_complete")
+        if not all(quality[key] for key in required):raise RuntimeError(f"electronic quality gates failed: {quality}")
+        result={"schema_name":"born_haber.conformer_result","schema_version":"1.1.0","status":"success","tag":metadata["tag"],"n":n,"conformer_index":int(metadata.get("structure_provenance",{}).get("conformer_index",0)),"input_signature":signature,"inputs":{"metadata_json":str(metadata_path),"metadata_sha256":file_sha256(metadata_path),"seed_xyz":str(xyz_path),"seed_xyz_sha256":seed_sha,"profile_json":str(profile_path),"profile_sha256":file_sha256(profile_path)},"profile_signature":_method_signature(profile),"states":states,"quality":quality,"wall_time_sec":time.time()-started}
         conformer_artifacts=[root/"oxidized"/"state_result.json",root/"reduced"/"state_result.json"]
         conformer_artifacts.extend(item["path"] for state_result in states.values() for item in state_result["artifacts"])
         result["artifacts"]=_artifacts(conformer_artifacts); atomic_json(result_path,result); return strict_json(result_path)

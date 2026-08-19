@@ -30,6 +30,7 @@ import hashlib
 import json
 import re
 import sys
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -41,6 +42,7 @@ BENCHMARK_CASE_ID_BY_N = {
     4: "pcm_smd_liec4_cpcm",
 }
 HARTREE_TO_EV = 27.211386245988
+BLOCKING_STAGE_ORDER = ("stage1", "stage2", "stage4", "stage5")
 
 
 def _load_benchmark_rows(benchmark_csv: Path) -> Dict[str, Dict[str, str]]:
@@ -420,6 +422,338 @@ def _job_root_for_result(
     return (project_root / f"n{n}").resolve() if (project_root / f"n{n}").is_dir() else None
 
 
+def _blocking_stage_paths(
+    job_root: Path, tag: str, direction: str
+) -> Dict[str, Tuple[Path, str]]:
+    """Return deterministic blocking-stage artifact paths and schema stages."""
+    return {
+        "stage1": (
+            job_root / "results_stage1" / "json" / f"{tag}.opt_q.json",
+            "stage1_optimize_reference_q",
+        ),
+        "stage2": (
+            job_root / "results_stage2" / "json" / f"{tag}.frontier_q.json",
+            "stage2_frontier_screen_q",
+        ),
+        "stage4": (
+            job_root
+            / "results_stage4"
+            / direction
+            / "json"
+            / f"{tag}.adiabatic_{direction}.json",
+            "stage4_adiabatic_relaxation",
+        ),
+        "stage5": (
+            job_root
+            / "results_stage5"
+            / direction
+            / "json"
+            / f"{tag}.direct_solution_{direction}.json",
+            "stage5_direct_solution_thermochemistry",
+        ),
+    }
+
+
+def _text_tail(value: Any, max_lines: int) -> list[str]:
+    if not isinstance(value, str) or not value:
+        return []
+    return value.splitlines()[-max(1, int(max_lines)) :]
+
+
+def _stage_artifact_diagnostic(
+    stage_label: str,
+    path: Path,
+    expected_stage: str,
+    tag: str,
+    direction: str,
+    *,
+    traceback_tail_lines: int = 20,
+) -> Dict[str, Any]:
+    """Load one result fail-soft so diagnostics never crash the collector."""
+    result: Dict[str, Any] = {
+        "stage_label": stage_label,
+        "path": str(path.resolve()),
+        "exists": path.is_file(),
+        "artifact_status": "missing",
+    }
+    if not path.is_file():
+        return result
+    try:
+        payload = _load_json(path)
+    except Exception as exc:
+        result.update(
+            {
+                "artifact_status": "unreadable_json",
+                "error": {"type": type(exc).__name__, "message": str(exc)},
+            }
+        )
+        return result
+    if not isinstance(payload, dict):
+        result.update(
+            {
+                "artifact_status": "invalid_json_root",
+                "error": {
+                    "type": "InvalidArtifact",
+                    "message": "Result JSON root is not an object.",
+                },
+            }
+        )
+        return result
+
+    artifact_status = str(payload.get("status", "unknown"))
+    result.update(
+        {
+            "artifact_status": artifact_status,
+            "recorded_stage": payload.get("stage"),
+            "recorded_tag": payload.get("tag"),
+            "schema_version": payload.get("schema_version"),
+            "wall_time_sec": payload.get("wall_time_sec"),
+        }
+    )
+    contract_errors = []
+    if payload.get("stage") != expected_stage:
+        contract_errors.append(
+            f"stage={payload.get('stage')!r}, expected {expected_stage!r}"
+        )
+    if payload.get("tag") != tag:
+        contract_errors.append(f"tag={payload.get('tag')!r}, expected {tag!r}")
+    if stage_label in ("stage4", "stage5") and payload.get("direction") not in (
+        None,
+        direction,
+    ):
+        contract_errors.append(
+            f"direction={payload.get('direction')!r}, expected {direction!r}"
+        )
+    if contract_errors:
+        result["contract_errors"] = contract_errors
+
+    error = payload.get("error")
+    if isinstance(error, dict):
+        attempts = error.get("scf_attempts")
+        attempts = attempts if isinstance(attempts, list) else []
+        result["error"] = {
+            "type": error.get("type"),
+            "message": error.get("message"),
+            "traceback_tail": _text_tail(
+                error.get("traceback"), traceback_tail_lines
+            ),
+            "scf_context": (
+                dict(error["scf_context"])
+                if isinstance(error.get("scf_context"), dict)
+                else None
+            ),
+            "scf_attempt_count": len(attempts),
+            "scf_attempts": attempts,
+            "scf_last_attempt": attempts[-1] if attempts else None,
+        }
+    return result
+
+
+def _run_log_diagnostic(job_root: Path, max_tail_lines: int) -> Dict[str, Any]:
+    """Scan a per-job log with bounded memory and retain its last stage/tail."""
+    path = job_root / "run.log"
+    result: Dict[str, Any] = {
+        "path": str(path.resolve()),
+        "exists": path.is_file(),
+        "completed": False,
+        "last_blocking_stage": None,
+        "last_stage_marker": None,
+        "tail": [],
+    }
+    if not path.is_file():
+        return result
+    tail: deque[str] = deque(maxlen=max(1, int(max_tail_lines)))
+    marker_pattern = re.compile(r"\]\s+(stage[1245])(?:\s|$)")
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            line = raw_line.rstrip("\r\n")
+            # Bound pathological single log records as well as line count.
+            tail.append(line[-4096:])
+            marker = marker_pattern.search(line)
+            if marker:
+                result["last_blocking_stage"] = marker.group(1)
+                result["last_stage_marker"] = line[-4096:]
+            if re.search(r"\]\s+done\s*$", line):
+                result["completed"] = True
+    result["tail"] = list(tail)
+    result["last_nonempty_line"] = next(
+        (line for line in reversed(tail) if line.strip()), None
+    )
+    return result
+
+
+def _failure_category(error_type: Any, message: Any, log_tail: Sequence[str]) -> str:
+    text = " ".join(
+        [str(error_type or ""), str(message or ""), *[str(line) for line in log_tail]]
+    ).lower()
+    if any(
+        token in text
+        for token in (
+            "out of memory",
+            "outofmemory",
+            "cuda_error_out_of_memory",
+            "cublas_status_alloc_failed",
+            "oom-kill",
+            "sigkill",
+            "killed",
+        )
+    ):
+        return "resource_oom_or_kill"
+    if "scf" in text and ("converg" in text or "max_cycle" in text):
+        return "scf_convergence"
+    if "not stationary enough" in text or ("gradient" in text and ">" in text):
+        return "nonstationary_geometry"
+    if "imaginary-frequency" in text or "negative mode" in text:
+        return "imaginary_frequency_gate"
+    if "hessian" in text or "frequency" in text:
+        return "hessian_or_frequency"
+    if "geometry optimization" in text or "maxsteps" in text:
+        return "geometry_optimization"
+    if "fragment" in text or "integrity" in text:
+        return "fragment_integrity"
+    if "sha256" in text or "stale" in text or "mismatch" in text:
+        return "provenance_or_contract"
+    return "other_or_unclassified"
+
+
+def _pipeline_failure_diagnostics(
+    job_root: Optional[Path],
+    tag: Optional[str],
+    direction: str,
+    collector_status: str,
+    *,
+    log_tail_lines: int = 24,
+) -> Dict[str, Any]:
+    """Expose the first blocking stage and evidence for failed/incomplete jobs."""
+    empty: Dict[str, Any] = {
+        "stage1_status": "not_locatable",
+        "stage2_status": "not_locatable",
+        "stage4_status": "not_locatable",
+        "stage5_status": "not_locatable",
+        "failure_stage": None,
+        "failure_kind": None,
+        "failure_category": None,
+        "failure_error_type": None,
+        "failure_error_message": None,
+        "failure_result_json": None,
+        "failure_scf_geometry_evaluation": None,
+        "failure_scf_attempt_count": 0,
+        "failure_source": None,
+        "stage_diagnostics": {},
+        "run_log_path": None,
+        "run_log_completed": False,
+        "run_log_tail": [],
+    }
+    if job_root is None or not tag:
+        return empty
+
+    stage_diagnostics = {
+        stage: _stage_artifact_diagnostic(
+            stage,
+            path,
+            expected_stage,
+            tag,
+            direction,
+        )
+        for stage, (path, expected_stage) in _blocking_stage_paths(
+            job_root, tag, direction
+        ).items()
+    }
+    log = _run_log_diagnostic(job_root, log_tail_lines)
+    result = dict(empty)
+    result.update(
+        {
+            f"{stage}_status": stage_diagnostics[stage]["artifact_status"]
+            for stage in BLOCKING_STAGE_ORDER
+        }
+    )
+    result.update(
+        {
+            "stage_diagnostics": stage_diagnostics,
+            "run_log_path": log["path"],
+            "run_log_completed": log["completed"],
+            "run_log_last_blocking_stage": log["last_blocking_stage"],
+            "run_log_last_stage_marker": log["last_stage_marker"],
+            "run_log_tail": log["tail"],
+        }
+    )
+
+    selected_stage: Optional[str] = None
+    last_log_stage = log.get("last_blocking_stage")
+    if isinstance(last_log_stage, str):
+        last_status = stage_diagnostics[last_log_stage]["artifact_status"]
+        if last_status in ("failed", "unreadable_json", "invalid_json_root"):
+            selected_stage = last_log_stage
+        elif last_status == "missing" and not log.get("completed"):
+            selected_stage = last_log_stage
+
+    if selected_stage is None and collector_status != "success":
+        for stage in BLOCKING_STAGE_ORDER:
+            status = stage_diagnostics[stage]["artifact_status"]
+            if status in ("failed", "unreadable_json", "invalid_json_root"):
+                selected_stage = stage
+                break
+            if status == "missing":
+                selected_stage = stage
+                break
+
+    if selected_stage is None:
+        return result
+
+    selected = stage_diagnostics[selected_stage]
+    selected_status = selected["artifact_status"]
+    error = selected.get("error") if isinstance(selected.get("error"), dict) else {}
+    if selected_status == "failed":
+        kind = "reported_failure"
+        source = "stage_result_json"
+        error_type = error.get("type")
+        message = error.get("message")
+    elif selected_status in ("unreadable_json", "invalid_json_root"):
+        kind = "unreadable_result_json"
+        source = "stage_result_json"
+        error_type = error.get("type")
+        message = error.get("message")
+    else:
+        kind = "missing_result_after_stage_started_or_upstream_block"
+        source = "run_log" if log.get("exists") else "artifact_scan"
+        error_type = "MissingStageArtifact"
+        message = log.get("last_nonempty_line") or (
+            f"Expected {selected_stage} result JSON is missing. Inspect run.log for "
+            "an uncaught exception, SIGKILL/OOM, or an upstream-stage stop."
+        )
+
+    scf_context = error.get("scf_context")
+    result.update(
+        {
+            "failure_stage": selected_stage,
+            "failure_kind": kind,
+            "failure_category": _failure_category(
+                error_type, message, log.get("tail", [])
+            ),
+            "failure_error_type": error_type,
+            "failure_error_message": message,
+            "failure_result_json": (
+                selected["path"] if selected.get("exists") else None
+            ),
+            "failure_scf_geometry_evaluation": (
+                scf_context.get("geometry_evaluation")
+                if isinstance(scf_context, dict)
+                else None
+            ),
+            "failure_scf_attempt_count": int(error.get("scf_attempt_count") or 0),
+            "failure_source": source,
+        }
+    )
+    blocker_seen = False
+    for stage in BLOCKING_STAGE_ORDER:
+        if stage == selected_stage:
+            blocker_seen = True
+            continue
+        if blocker_seen and stage_diagnostics[stage]["artifact_status"] == "missing":
+            stage_diagnostics[stage]["blocked_by"] = selected_stage
+    return result
+
+
 def _radical_analysis_fields(
     job_root: Optional[Path], tag: Optional[str], direction: str
 ) -> Dict[str, Any]:
@@ -454,7 +788,14 @@ def _radical_analysis_fields(
         return fields
 
     stage4_path = _stage4_json_path(job_root, tag, direction)
-    stage4_data = _load_json(stage4_path) if stage4_path else None
+    try:
+        stage4_data = _load_json(stage4_path) if stage4_path else None
+    except Exception as exc:
+        fields["radical_analysis_status"] = "stage4_unreadable"
+        fields["radical_assignment_reason"] = (
+            f"Cannot read stage-4 JSON: {type(exc).__name__}: {exc}"
+        )
+        return fields
     if stage4_data is not None:
         if stage4_data.get("status") != "success":
             fields["radical_analysis_status"] = "stage4_failed"
@@ -491,7 +832,15 @@ def _radical_analysis_fields(
             fields["radical_analysis_status"] = "not_available_legacy"
         return fields
 
-    analysis = _load_json(radical_path)
+    try:
+        analysis = _load_json(radical_path)
+    except Exception as exc:
+        fields["radical_analysis_status"] = "unreadable_artifact"
+        fields["radical_assignment_reason"] = (
+            f"Cannot read radical-analysis JSON: {type(exc).__name__}: {exc}"
+        )
+        fields["radical_analysis_json"] = str(radical_path)
+        return fields
     if analysis.get("schema_version") != 2:
         raise ValueError(
             f"Radical-analysis schema_version must be 2, got "
@@ -776,6 +1125,12 @@ def _sampled_state_minima(
         "contract": contract,
         "models": models,
         "computed_V_vs_Li_electronic": models["electronic"]["electrode_potential_V"],
+        "electronic_reference_selected_tag": models["electronic"][
+            "reference_selected_tag"
+        ],
+        "electronic_target_selected_tag": models["electronic"][
+            "target_selected_tag"
+        ],
     }
     for thermal_model in ("rrho", "qrrho"):
         if thermal_model in models:
@@ -806,6 +1161,12 @@ def main() -> int:
     )
     parser.add_argument("--direction", default="reduction")
     parser.add_argument("--n-values", type=int, nargs="+", default=[1, 2, 3, 4])
+    parser.add_argument(
+        "--diagnostic-log-tail-lines",
+        type=int,
+        default=24,
+        help="Bounded per-job run.log tail stored in output JSON (default: 24 lines).",
+    )
     parser.add_argument("--output-json", default=None, help="Optional path to also dump the table as JSON")
     args = parser.parse_args()
 
@@ -840,16 +1201,31 @@ def main() -> int:
                 "tag": expected_tag,
                 "case_id": BENCHMARK_CASE_ID_BY_N.get(n),
             }
+            job_root = _job_root_for_result(
+                project_root, n, expected_job, stage5_json
+            )
 
             if stage5_json is None:
                 row["status"] = "no_stage5_result"
             else:
-                data = _load_json(stage5_json)
+                try:
+                    data = _load_json(stage5_json)
+                except Exception as exc:
+                    data = {}
+                    row["status"] = "invalid_stage5_json"
+                    row["stale_upstream_reason"] = (
+                        f"Cannot read stage-5 JSON: {type(exc).__name__}: {exc}"
+                    )
                 actual_tag = data.get("tag")
                 row["tag"] = expected_tag or actual_tag
-                row["status"] = data.get("status", "unknown")
+                if row.get("status") != "invalid_stage5_json":
+                    row["status"] = data.get("status", "unknown")
                 row["stage5_json"] = str(stage5_json)
-                if expected_tag is not None and actual_tag != expected_tag:
+                if (
+                    row.get("status") != "invalid_stage5_json"
+                    and expected_tag is not None
+                    and actual_tag != expected_tag
+                ):
                     row["status"] = "stale_upstream"
                     row["stale_upstream_reason"] = (
                         f"Stage-5 JSON tag {actual_tag!r} does not match manifest tag "
@@ -895,8 +1271,14 @@ def main() -> int:
                     )
                     successful_by_n.setdefault(n, []).append((str(row["tag"]), data))
 
-            job_root = _job_root_for_result(
-                project_root, n, expected_job, stage5_json
+            row.update(
+                _pipeline_failure_diagnostics(
+                    job_root,
+                    row.get("tag"),
+                    args.direction,
+                    str(row.get("status")),
+                    log_tail_lines=args.diagnostic_log_tail_lines,
+                )
             )
             row.update(
                 _radical_analysis_fields(job_root, row.get("tag"), args.direction)
@@ -941,6 +1323,33 @@ def main() -> int:
     for row in table:
         print(" | ".join(str(row.get(key, "")).ljust(widths[key]) for key in header))
 
+    failure_rows = [row for row in table if row.get("status") != "success"]
+    if failure_rows:
+        print("\nFailure diagnostics (blocking stages only; stage3 is non-fatal):")
+        for row in failure_rows:
+            print(
+                f"- n={row.get('n')} {row.get('conformer')} {row.get('tag')}: "
+                f"stage={row.get('failure_stage')} category={row.get('failure_category')} "
+                f"type={row.get('failure_error_type')} source={row.get('failure_source')}"
+            )
+            print(
+                "  stage_statuses: "
+                + " ".join(
+                    f"{stage}={row.get(f'{stage}_status')}"
+                    for stage in BLOCKING_STAGE_ORDER
+                )
+            )
+            if row.get("failure_error_message"):
+                message = " ".join(str(row["failure_error_message"]).split())
+                print(f"  message: {message[:1200]}")
+            if row.get("failure_result_json"):
+                print(f"  result_json: {row['failure_result_json']}")
+            print(f"  run_log: {row.get('run_log_path')}")
+            if row.get("failure_source") == "run_log":
+                print("  run_log_tail:")
+                for line in row.get("run_log_tail", [])[-12:]:
+                    print(f"    {line}")
+
     all_successful = [item for n in sorted(successful_by_n) for item in successful_by_n[n]]
     collection_contract = (
         _validated_common_contract(0, all_successful) if all_successful else None
@@ -964,6 +1373,8 @@ def main() -> int:
         "successful_conformer_count",
         "expected_conformer_count",
         "computed_V_vs_Li_electronic",
+        "electronic_reference_selected_tag",
+        "electronic_target_selected_tag",
         "computed_V_vs_Li_rrho",
         "computed_V_vs_Li_qrrho",
         "paper_V_vs_Li_electronic_CPCM_Table4",

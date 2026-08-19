@@ -18,15 +18,15 @@ def _fingerprint_rms(left,right):
 def _geometry(result,state):
     geometry=result["states"][state]["optimized_geometry"]; elements=list(geometry.get("elements") or []); coordinates=geometry.get("coordinates_angstrom")
     return (elements,coordinates) if elements and isinstance(coordinates,list) else read_xyz(geometry["path"])
-def _deduplicate(conformers,state,profile):
-    settings=profile["conformers"]; distance=float(settings["dedup_distance_fingerprint_rms_angstrom"]); energy_tolerance=float(settings["dedup_energy_tolerance_eV"]); ordered=sorted(conformers,key=lambda x:float(x["states"][state]["energies"]["born_haber_rrho_composite_eV"])); retained=[]; excluded=[]
+def _deduplicate(conformers,state,profile,energy_key="born_haber_electronic_composite_eV"):
+    settings=profile["conformers"]; distance=float(settings["dedup_distance_fingerprint_rms_angstrom"]); energy_tolerance=float(settings["dedup_energy_tolerance_eV"]); ordered=sorted(conformers,key=lambda x:float(x["states"][state]["energies"][energy_key])); retained=[]; excluded=[]
     for candidate in ordered:
-        elements,coordinates=_geometry(candidate,state); fingerprint=_pair_distance_fingerprint(elements,coordinates); energy=float(candidate["states"][state]["energies"]["born_haber_rrho_composite_eV"]); duplicate=None
+        elements,coordinates=_geometry(candidate,state); fingerprint=_pair_distance_fingerprint(elements,coordinates); energy=float(candidate["states"][state]["energies"][energy_key]); duplicate=None
         for previous,previous_fingerprint in retained:
-            delta=abs(energy-float(previous["states"][state]["energies"]["born_haber_rrho_composite_eV"])); rms=_fingerprint_rms(fingerprint,previous_fingerprint)
+            delta=abs(energy-float(previous["states"][state]["energies"][energy_key])); rms=_fingerprint_rms(fingerprint,previous_fingerprint)
             if rms<=distance and delta<=energy_tolerance: duplicate=(previous,rms,delta); break
         if duplicate is None: retained.append((candidate,fingerprint))
-        else: excluded.append({"tag":candidate["tag"],"reason":"duplicate_optimized_geometry_and_energy","duplicate_of":duplicate[0]["tag"],"distance_fingerprint_rms_angstrom":duplicate[1],"delta_rrho_energy_eV":duplicate[2]})
+        else: excluded.append({"tag":candidate["tag"],"reason":"duplicate_optimized_geometry_and_energy","duplicate_of":duplicate[0]["tag"],"distance_fingerprint_rms_angstrom":duplicate[1],"delta_energy_eV":duplicate[2],"energy_key":energy_key})
     return [x for x,_ in retained],excluded
 def _references(path):
     result={}
@@ -36,11 +36,13 @@ def _references(path):
     return result
 def _validate(result,expected):
     if result.get("status")!="success" or result.get("tag")!=expected["tag"] or int(result.get("n",0))!=int(expected["n"]):raise RuntimeError(f"failed/mismatched result {expected['tag']}")
-    if not all(bool(x) for x in result["quality"].values()):raise RuntimeError(f"quality failure {expected['tag']}")
+    required_result=("all_states_success","all_scfs_converged","all_geometry_gradients_scf_gated","electronic_cycle_complete","reduced_radical_analysis_complete")
+    if not all(bool(result["quality"].get(key)) for key in required_result):raise RuntimeError(f"electronic quality failure {expected['tag']}")
     for state in ("oxidized","reduced"):
         quality=result["states"][state]["quality"]
-        required=("optimization_converged","every_geometry_gradient_scf_gated","all_terminal_scfs_converged","same_geometry_high_level_gas_pcm")
-        if not all(bool(quality.get(key)) for key in required) or int(quality.get("imaginary_frequency_count",-1))!=0:raise RuntimeError(f"state quality failure {expected['tag']} {state}")
+        required=("optimization_converged","every_geometry_gradient_scf_gated","all_terminal_scfs_converged","electronic_cycle_complete","same_geometry_high_level_gas_pcm")
+        electronic=result["states"][state]["energies"].get("born_haber_electronic_composite_eV")
+        if not all(bool(quality.get(key)) for key in required) or electronic is None or not math.isfinite(float(electronic)):raise RuntimeError(f"state electronic quality failure {expected['tag']} {state}")
     radical=result["states"]["reduced"].get("radical_analysis")
     for section in ("lowdin_spin_population","somo","spin_density_cube"):
         artifact=radical[section] if radical else {}; path=Path(str(artifact.get("path","")))
@@ -52,9 +54,11 @@ def _write_csv(path,rows):
         writer=csv.DictWriter(handle,fieldnames=FIELDS);writer.writeheader()
         for row in rows:writer.writerow({key:row[key] for key in FIELDS})
 def _write_svg(path,rows):
-    width,height=860,520;left,right,top,bottom=80,30,50,70;values=[float(row[key]) for row in rows for key in ("potential_electronic_V_vs_Li","potential_rrho_V_vs_Li","reference_potential_V_vs_Li")];minimum=math.floor((min(values)-.2)*2)/2;maximum=math.ceil((max(values)+.2)*2)/2
+    width,height=860,520;left,right,top,bottom=80,30,50,70;series=[("potential_electronic_V_vs_Li","#2563eb","Born-Haber electronic"),("reference_potential_V_vs_Li","#dc2626","C-PCM reference")]
+    if all(row.get("potential_rrho_V_vs_Li") is not None for row in rows):series.insert(1,("potential_rrho_V_vs_Li","#16a34a","Born-Haber RRHO"))
+    values=[float(row[key]) for row in rows for key,_,_ in series];minimum=math.floor((min(values)-.2)*2)/2;maximum=math.ceil((max(values)+.2)*2)/2
     if maximum<=minimum:maximum=minimum+1
-    x=lambda n:left+(n-1)*(width-left-right)/3;y=lambda value:top+(maximum-value)*(height-top-bottom)/(maximum-minimum);series=[("potential_electronic_V_vs_Li","#2563eb","Born-Haber electronic"),("potential_rrho_V_vs_Li","#16a34a","Born-Haber RRHO"),("reference_potential_V_vs_Li","#dc2626","C-PCM reference")];lines=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">','<rect width="100%" height="100%" fill="white"/>','<text x="80" y="28">Li+(EC)n reduction potential comparison</text>']
+    x=lambda n:left+(n-1)*(width-left-right)/3;y=lambda value:top+(maximum-value)*(height-top-bottom)/(maximum-minimum);lines=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">','<rect width="100%" height="100%" fill="white"/>','<text x="80" y="28">Li+(EC)n reduction potential comparison</text>']
     for tick in range(6):
         value=minimum+tick*(maximum-minimum)/5;ypos=y(value);lines.extend([f'<line x1="{left}" y1="{ypos:.2f}" x2="{width-right}" y2="{ypos:.2f}" stroke="#ddd"/>',f'<text x="8" y="{ypos+5:.2f}">{value:.2f} V</text>'])
     for n in range(1,5):lines.append(f'<text x="{x(n)-12:.2f}" y="{height-35}">n={n}</text>')
@@ -77,10 +81,24 @@ def collect_liec_results(project_root,profile_json,reference_csv,*,strict_refere
     if signatures!={_method_signature(profile)}:raise RuntimeError("result profile does not match the requested profile")
     rows=[];ensembles={};radicals=[];absolute=float(profile["reference_electrode"]["absolute_potential_V"])
     for n in range(1,5):
-        oxidized,excluded_ox=_deduplicate(by_n[n],"oxidized",profile);reduced,excluded_red=_deduplicate(by_n[n],"reduced",profile);models={}
-        for model,key in (("electronic","born_haber_electronic_composite_eV"),("rrho","born_haber_rrho_composite_eV")):
-            temperature=float(profile["thermochemistry"]["temperature_K"]);ox=conformer_ensemble_free_energy_eV([float(x["states"]["oxidized"]["energies"][key]) for x in oxidized],[1.0]*len(oxidized),temperature);red=conformer_ensemble_free_energy_eV([float(x["states"]["reduced"]["energies"][key]) for x in reduced],[1.0]*len(reduced),temperature);delta=reduction_delta_g_eV(red,ox);models[model]={"oxidized_ensemble_g_eV":ox,"reduced_ensemble_g_eV":red,"delta_g_reduction_eV":delta,"potential_V_vs_Li":absolute_reference_reduction_potential_V(delta,1,absolute)}
-        reference=references[n];row={"n":n,"input_conformer_count":3,"oxidized_unique_conformer_count":len(oxidized),"reduced_unique_conformer_count":len(reduced),"delta_g_electronic_eV":models["electronic"]["delta_g_reduction_eV"],"potential_electronic_V_vs_Li":models["electronic"]["potential_V_vs_Li"],"delta_g_rrho_eV":models["rrho"]["delta_g_reduction_eV"],"potential_rrho_V_vs_Li":models["rrho"]["potential_V_vs_Li"],"reference_potential_V_vs_Li":reference["reference_potential_V_vs_Li"],"electronic_minus_reference_V":models["electronic"]["potential_V_vs_Li"]-reference["reference_potential_V_vs_Li"],"rrho_minus_reference_V":models["rrho"]["potential_V_vs_Li"]-reference["reference_potential_V_vs_Li"]};rows.append(row);ensembles[str(n)]={"models":models,"excluded_oxidized":excluded_ox,"excluded_reduced":excluded_red,"reference":reference}
+        oxidized,excluded_ox=_deduplicate(by_n[n],"oxidized",profile)
+        reduced,excluded_red=_deduplicate(by_n[n],"reduced",profile)
+        temperature=float(profile["thermochemistry"]["temperature_K"])
+        electronic_ox=conformer_ensemble_free_energy_eV([float(x["states"]["oxidized"]["energies"]["born_haber_electronic_composite_eV"]) for x in oxidized],[1.0]*len(oxidized),temperature)
+        electronic_red=conformer_ensemble_free_energy_eV([float(x["states"]["reduced"]["energies"]["born_haber_electronic_composite_eV"]) for x in reduced],[1.0]*len(reduced),temperature)
+        electronic_delta=reduction_delta_g_eV(electronic_red,electronic_ox)
+        electronic={"oxidized_ensemble_g_eV":electronic_ox,"reduced_ensemble_g_eV":electronic_red,"delta_g_reduction_eV":electronic_delta,"potential_V_vs_Li":absolute_reference_reduction_potential_V(electronic_delta,1,absolute)}
+        rrho_valid=all(x["states"][state]["energies"].get("born_haber_rrho_composite_eV") is not None for x in by_n[n] for state in ("oxidized","reduced"))
+        rrho=None
+        if rrho_valid:
+            rrho_ox=conformer_ensemble_free_energy_eV([float(x["states"]["oxidized"]["energies"]["born_haber_rrho_composite_eV"]) for x in oxidized],[1.0]*len(oxidized),temperature)
+            rrho_red=conformer_ensemble_free_energy_eV([float(x["states"]["reduced"]["energies"]["born_haber_rrho_composite_eV"]) for x in reduced],[1.0]*len(reduced),temperature)
+            rrho_delta=reduction_delta_g_eV(rrho_red,rrho_ox)
+            rrho={"oxidized_ensemble_g_eV":rrho_ox,"reduced_ensemble_g_eV":rrho_red,"delta_g_reduction_eV":rrho_delta,"potential_V_vs_Li":absolute_reference_reduction_potential_V(rrho_delta,1,absolute)}
+        models={"electronic":electronic,"rrho":rrho}
+        reference=references[n]
+        row={"n":n,"input_conformer_count":3,"oxidized_unique_conformer_count":len(oxidized),"reduced_unique_conformer_count":len(reduced),"delta_g_electronic_eV":electronic["delta_g_reduction_eV"],"potential_electronic_V_vs_Li":electronic["potential_V_vs_Li"],"delta_g_rrho_eV":None if rrho is None else rrho["delta_g_reduction_eV"],"potential_rrho_V_vs_Li":None if rrho is None else rrho["potential_V_vs_Li"],"reference_potential_V_vs_Li":reference["reference_potential_V_vs_Li"],"electronic_minus_reference_V":electronic["potential_V_vs_Li"]-reference["reference_potential_V_vs_Li"],"rrho_minus_reference_V":None if rrho is None else rrho["potential_V_vs_Li"]-reference["reference_potential_V_vs_Li"]}
+        rows.append(row);ensembles[str(n)]={"models":models,"rrho_status":"valid" if rrho_valid else "unavailable_nonminimum","excluded_oxidized":excluded_ox,"excluded_reduced":excluded_red,"reference":reference}
         for result in by_n[n]:
             radical=result["states"]["reduced"]["radical_analysis"];radicals.append({"n":n,"tag":result["tag"],"radical_fragment":radical["lowdin_spin_population"]["radical_fragment"],"lowdin_spin_population_path":radical["lowdin_spin_population"]["path"],"somo_cube_path":radical["somo"]["path"],"spin_density_cube_path":radical["spin_density_cube"]["path"]})
     output=root/"summary";output.mkdir(parents=True,exist_ok=True);csv_path=output/"liec_n_potentials.csv";svg_path=output/"liec_n_reference_comparison.svg";_write_csv(csv_path,rows);_write_svg(svg_path,rows);failures=[]
@@ -92,4 +110,7 @@ def collect_liec_results(project_root,profile_json,reference_csv,*,strict_refere
         delta=row["delta_g_electronic_eV"];correct=absolute_reference_reduction_potential_V(delta,1,1.4);old=absolute_reference_reduction_potential_V(delta,1,-1.4)
         if abs(old-correct-2.8)>1e-12:raise AssertionError("Li sign regression failed")
         sign.append({"n":row["n"],"correct_plus_1p4_V":correct,"old_minus_1p4_V":old,"old_minus_correct_V":old-correct})
-    summary={"schema_name":"born_haber.liec_summary","schema_version":"1.0.0","status":"success" if not failures else "reference_tolerance_failed","calculation_quality":{"expected_jobs":12,"successful_jobs":12,"all_hard_scientific_gates_passed":True,"single_profile_signature":next(iter(signatures))},"reference_comparison_scope":{"level":"model_sensitivity_not_exact_reproduction","primary_comparison_quantity":"electronic Born-Haber potential (reference omits ZPE/entropy)","caveats":["Public reference structures are unavailable.","Reference calibration differs from requested +1.4 V Li convention.","Comparison is diagnostic unless strict tolerance is supplied."],"strict_tolerance_V":strict_reference_tolerance_V,"strict_failures":failures},"reference_electrode":profile["reference_electrode"],"li_reference_sign_regression":sign,"rows":rows,"ensembles":ensembles,"radical_assignments":radicals,"files":{"csv":str(csv_path.resolve()),"csv_sha256":file_sha256(csv_path),"comparison_svg":str(svg_path.resolve()),"comparison_svg_sha256":file_sha256(svg_path)}};summary_path=output/"liec_n_summary.json";atomic_json(summary_path,summary);return strict_json(summary_path)
+    all_minima=all(result["quality"].get("all_stationary_points_are_minima") is True for values in by_n.values() for result in values)
+    all_rrho=all(result["quality"].get("all_rrho_thermochemistry_valid") is True for values in by_n.values() for result in values)
+    status="reference_tolerance_failed" if failures else ("success" if all_rrho else "success_electronic_rrho_incomplete")
+    summary={"schema_name":"born_haber.liec_summary","schema_version":"1.1.0","status":status,"calculation_quality":{"expected_jobs":12,"successful_electronic_jobs":12,"electronic_reference_cycle_complete":True,"all_stationary_points_are_minima":all_minima,"all_rrho_thermochemistry_valid":all_rrho,"all_hard_scientific_gates_passed":all_minima and all_rrho,"single_profile_signature":next(iter(signatures))},"reference_comparison_scope":{"level":"model_sensitivity_not_exact_reproduction","primary_comparison_quantity":"electronic Born-Haber potential (reference omits ZPE/entropy)","caveats":["Public reference structures are unavailable.","Reference calibration differs from requested +1.4 V Li convention.","Comparison is diagnostic unless strict tolerance is supplied.","RRHO values are omitted for any n whose retained states include a nonminimum."],"strict_tolerance_V":strict_reference_tolerance_V,"strict_failures":failures},"reference_electrode":profile["reference_electrode"],"li_reference_sign_regression":sign,"rows":rows,"ensembles":ensembles,"radical_assignments":radicals,"files":{"csv":str(csv_path.resolve()),"csv_sha256":file_sha256(csv_path),"comparison_svg":str(svg_path.resolve()),"comparison_svg_sha256":file_sha256(svg_path)}};summary_path=output/"liec_n_summary.json";atomic_json(summary_path,summary);return strict_json(summary_path)

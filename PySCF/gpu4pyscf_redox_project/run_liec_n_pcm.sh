@@ -76,7 +76,10 @@ CUBE_MARGIN_BOHR="${CUBE_MARGIN_BOHR:-5.0}"
 RADICAL_LOCALIZATION_THRESHOLD="${RADICAL_LOCALIZATION_THRESHOLD:-0.55}"
 RADICAL_LOCALIZATION_MARGIN="${RADICAL_LOCALIZATION_MARGIN:-0.15}"
 FORCE="${FORCE:-1}" # 0: 기존 계산 skip 1: 기존계산 redo
-MAX_PARALLEL="${MAX_PARALLEL:-6}" # 동시 실행 job 개수
+# One geometry/Hessian job can occupy most of a GPU.  A larger value remains
+# available as an explicit override for multi-GPU/resource-managed hosts, but
+# is unsafe as the default on a single GPU.
+MAX_PARALLEL="${MAX_PARALLEL:-1}" # simultaneous full GPU jobs
 
 if ! [[ "${MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_PARALLEL must be a positive integer; got: ${MAX_PARALLEL}" >&2
@@ -130,6 +133,8 @@ if [[ "${#JOB_ROWS[@]}" -ne "${EXPECTED_JOB_COUNT}" ]]; then
   echo "Prepared manifest must contain exactly ${EXPECTED_JOB_COUNT} jobs; got ${#JOB_ROWS[@]}" >&2
   exit 2
 fi
+
+echo "LiECn run configuration: FORCE=${FORCE} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${EXPECTED_JOB_COUNT}"
 
 # Prints nothing; exit 0 if $1 is an existing JSON file with "status":"success".
 stage_output_ok() {

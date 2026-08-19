@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="${1:-${SCRIPT_DIR}/runs/liec_n_pcm}"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 DEVICE="${DEVICE:-gpu}"
-MAX_PARALLEL="${MAX_PARALLEL:-3}"
+MAX_PARALLEL="${MAX_PARALLEL:-1}"
 FORCE="${FORCE:-0}"
 PROFILE_JSON="${PROFILE_JSON:-${SCRIPT_DIR}/profiles/liec_pcm_33p6.json}"
 REFERENCE_CSV="${REFERENCE_CSV:-${SCRIPT_DIR}/validation_data/pure_ec_cpcm_reference.csv}"
@@ -34,7 +34,7 @@ for j in sorted(data["jobs"],key=lambda x:(x["n"],x["conformer_index"])): print(
 [[ "${#JOBS[@]}" -eq 12 ]] || { echo "Manifest must contain 12 jobs" >&2; exit 2; }
 run_one() {
  local n="$1" index="$2" tag="$3" metadata="$4"; local out="${PROJECT_ROOT}/n${n}/conformer_$(printf '%02d' "${index}")"; local -a force_args=(); [[ "${FORCE}" == 1 ]] && force_args+=(--force); mkdir -p "${out}"
- { echo "tag=${tag} n=${n} conformer=${index}"; "${PYTHON_BIN}" -m born_haber.cli run-conformer "${metadata}" --profile "${PROFILE_JSON}" --output-dir "${out}" --device "${DEVICE}" "${force_args[@]}"; } >"${out}/run.log" 2>&1
+ { echo "tag=${tag} n=${n} conformer=${index}"; echo "device=${DEVICE} max_parallel=${MAX_PARALLEL} cuda_visible_devices=${CUDA_VISIBLE_DEVICES:-unset}"; "${PYTHON_BIN}" -m born_haber.cli run-conformer "${metadata}" --profile "${PROFILE_JSON}" --output-dir "${out}" --device "${DEVICE}" "${force_args[@]}"; } >"${out}/run.log" 2>&1
 }
 status=0; pids=()
 for row in "${JOBS[@]}"; do IFS=$'\t' read -r n index tag metadata <<<"${row}"; run_one "${n}" "${index}" "${tag}" "${metadata}" & pids+=("$!"); if [[ "${#pids[@]}" -ge "${MAX_PARALLEL}" ]]; then wait "${pids[0]}" || status=1; pids=("${pids[@]:1}"); fi; done

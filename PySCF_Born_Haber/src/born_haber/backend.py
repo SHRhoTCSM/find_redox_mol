@@ -5,7 +5,7 @@ machine without the quantum backend. Geometry gradients are hard-gated by SCF
 convergence at every geometry evaluation.
 """
 from __future__ import annotations
-import hashlib, html, importlib.metadata, json, math, os, tempfile
+import gc, hashlib, html, importlib.metadata, json, math, os, tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -21,6 +21,20 @@ def _numpy() -> Any:
 def to_cpu_array(value: Any) -> Any:
     if hasattr(value, "get"): value = value.get()
     return _numpy().asarray(value)
+def release_accelerator_memory() -> None:
+    """Release unreachable CPU/GPU objects between large calculation phases."""
+    gc.collect()
+    try:
+        import cupy as cp
+    except ImportError:
+        return
+    try:
+        cp.cuda.Stream.null.synchronize()
+        cp.get_default_memory_pool().free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+    except Exception:
+        # CPU execution and partially initialized CUDA runtimes must remain usable.
+        return
 def json_safe(value: Any) -> Any:
     if isinstance(value, Mapping): return {str(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)): return [json_safe(v) for v in value]
@@ -174,22 +188,98 @@ def thermo_value(record, key):
     return float(value)
 def frequency_and_rrho(mf, thermochemistry, *, hessian_npz_path):
     np = _numpy()
-    if not bool(mf.converged): raise RuntimeError("Frequency center SCF unconverged")
-    gradient = np.asarray(to_cpu_array(mf.nuc_grad_method().kernel()), dtype=float); maximum = float(np.max(np.abs(gradient))); threshold = float(thermochemistry["maximum_gradient_component_hartree_per_bohr"])
-    if gradient.shape != (mf.mol.natm,3) or not np.all(np.isfinite(gradient)) or maximum > threshold: raise RuntimeError(f"Stationarity gradient gate failed: {maximum:.6e} > {threshold:.6e}")
+    if not bool(mf.converged):
+        raise RuntimeError("Frequency center SCF unconverged")
+    gradient = np.asarray(to_cpu_array(mf.nuc_grad_method().kernel()), dtype=float)
+    maximum = float(np.max(np.abs(gradient)))
+    threshold = float(thermochemistry["maximum_gradient_component_hartree_per_bohr"])
+    if gradient.shape != (mf.mol.natm, 3) or not np.all(np.isfinite(gradient)) or maximum > threshold:
+        raise RuntimeError(f"Stationarity gradient gate failed: {maximum:.6e} > {threshold:.6e}")
     hobj = mf.Hessian()
-    if hasattr(hobj, "auxbasis_response"): hobj.auxbasis_response = 2
-    hessian = _as_hessian4(hobj.kernel(), mf.mol.natm); flat = hessian.transpose(0,2,1,3).reshape(3*mf.mol.natm,3*mf.mol.natm); norm = float(np.linalg.norm(flat)); asym = float(np.linalg.norm(flat-flat.T))/max(norm,np.finfo(float).eps)
-    if not np.isfinite(asym) or asym > 1e-6: raise RuntimeError(f"Hessian antisymmetry too large: {asym}")
-    flat = 0.5*(flat+flat.T); hessian = flat.reshape(mf.mol.natm,3,mf.mol.natm,3).transpose(0,2,1,3)
+    if hasattr(hobj, "auxbasis_response"):
+        hobj.auxbasis_response = 2
+    hessian = _as_hessian4(hobj.kernel(), mf.mol.natm)
+    flat = hessian.transpose(0, 2, 1, 3).reshape(3 * mf.mol.natm, 3 * mf.mol.natm)
+    norm = float(np.linalg.norm(flat))
+    asym = float(np.linalg.norm(flat - flat.T)) / max(norm, np.finfo(float).eps)
+    if not np.isfinite(asym) or asym > 1e-6:
+        raise RuntimeError(f"Hessian antisymmetry too large: {asym}")
+    flat = 0.5 * (flat + flat.T)
+    hessian = flat.reshape(mf.mol.natm, 3, mf.mol.natm, 3).transpose(0, 2, 1, 3)
     from pyscf.hessian import thermo
-    analysis = thermo.harmonic_analysis(mf.mol, hessian, imaginary_freq=False); scale = float(thermochemistry["frequency_scale_factor"]); freq_au = _numpy().asarray(analysis["freq_au"],dtype=float)*scale; freq_cm = _numpy().asarray(analysis["freq_wavenumber"],dtype=float)*scale
-    if not np.all(np.isfinite(freq_cm)) or np.any(freq_cm <= 0): raise RuntimeError(f"Imaginary/non-positive frequency gate failed: {freq_cm.tolist()}")
-    rrho = thermo.thermo(mf, freq_au, temperature=float(thermochemistry["temperature_K"]), pressure=float(thermochemistry["pressure_Pa"])); target = Path(hessian_npz_path); target.parent.mkdir(parents=True,exist_ok=True); temporary = Path(str(target)+".tmp.npz")
-    try: np.savez_compressed(temporary,hessian_hartree_per_bohr2=hessian,gradient_hartree_per_bohr=gradient,frequencies_au=freq_au,frequencies_cm1=freq_cm); os.replace(temporary,target)
+    analysis = thermo.harmonic_analysis(mf.mol, hessian, imaginary_freq=False)
+    scale = float(thermochemistry["frequency_scale_factor"])
+    freq_au = np.asarray(analysis["freq_au"], dtype=float) * scale
+    freq_cm = np.asarray(analysis["freq_wavenumber"], dtype=float) * scale
+    normal_modes = np.asarray(analysis["norm_mode"], dtype=float)
+    reduced_masses = np.asarray(analysis["reduced_mass"], dtype=float)
+    force_constants = np.asarray(analysis["force_const_au"], dtype=float)
+
+    # Persist the signed spectrum and modes before applying the minimum gate.
+    # This makes a failed structure mode-followable without recomputing its Hessian.
+    target = Path(hessian_npz_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(str(target) + ".tmp.npz")
+    try:
+        np.savez_compressed(
+            temporary,
+            hessian_hartree_per_bohr2=hessian,
+            gradient_hartree_per_bohr=gradient,
+            frequencies_au=freq_au,
+            frequencies_cm1=freq_cm,
+            normal_modes=normal_modes,
+            reduced_masses_amu=reduced_masses,
+            force_constants_au=force_constants,
+        )
+        os.replace(temporary, target)
     finally:
-        if temporary.exists(): temporary.unlink()
-    return {"center_gradient":{"max_abs_component_hartree_per_bohr":maximum,"hard_threshold_hartree_per_bohr":threshold},"hessian":{"class":f"{type(hobj).__module__}.{type(hobj).__name__}","auxbasis_response":getattr(hobj,"auxbasis_response",None),"relative_antisymmetry_before_symmetrization":asym,"npz_path":str(target.resolve()),"npz_sha256":file_sha256(target)},"frequencies_cm1":freq_cm.tolist(),"frequency_count":int(freq_cm.size),"imaginary_frequency_count":0,"rrho":json_safe(rrho),"rrho_g_total_hartree":thermo_value(rrho,"G_tot"),"rrho_e_electronic_hartree":thermo_value(rrho,"E_elec")}
+        if temporary.exists():
+            temporary.unlink()
+
+    if not np.all(np.isfinite(freq_cm)):
+        raise RuntimeError(f"Non-finite frequency analysis: {freq_cm.tolist()}")
+    nonpositive = freq_cm[freq_cm <= 0]
+    minimum = int(nonpositive.size) == 0
+    record = {
+        "center_gradient": {
+            "max_abs_component_hartree_per_bohr": maximum,
+            "hard_threshold_hartree_per_bohr": threshold,
+        },
+        "hessian": {
+            "class": f"{type(hobj).__module__}.{type(hobj).__name__}",
+            "auxbasis_response": getattr(hobj, "auxbasis_response", None),
+            "relative_antisymmetry_before_symmetrization": asym,
+            "npz_path": str(target.resolve()),
+            "npz_sha256": file_sha256(target),
+            "contains_normal_modes": True,
+        },
+        "frequencies_cm1": freq_cm.tolist(),
+        "frequency_count": int(freq_cm.size),
+        "imaginary_frequency_count": int(nonpositive.size),
+        "nonpositive_frequencies_cm1": nonpositive.tolist(),
+        "minimum_gate_passed": minimum,
+        "thermochemistry_status": "valid_rrho" if minimum else "unavailable_nonminimum",
+        "rrho": None,
+        "rrho_g_total_hartree": None,
+        "rrho_e_electronic_hartree": float(mf.e_tot),
+    }
+    if not minimum:
+        policy = str(thermochemistry.get("imaginary_frequency_policy", ""))
+        if policy == "record_nonminimum_and_continue_electronic":
+            return record
+        raise RuntimeError(f"Imaginary/non-positive frequency gate failed: {freq_cm.tolist()}")
+    rrho = thermo.thermo(
+        mf,
+        freq_au,
+        temperature=float(thermochemistry["temperature_K"]),
+        pressure=float(thermochemistry["pressure_Pa"]),
+    )
+    record.update({
+        "rrho": json_safe(rrho),
+        "rrho_g_total_hartree": thermo_value(rrho, "G_tot"),
+        "rrho_e_electronic_hartree": thermo_value(rrho, "E_elec"),
+    })
+    return record
 
 def lowdin_spin_populations(mf, fragments, *, minimum_abs_spin: float, minimum_fraction: float):
     np = _numpy(); density=np.asarray(to_cpu_array(mf.make_rdm1()))
