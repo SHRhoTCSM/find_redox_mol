@@ -84,24 +84,50 @@ class ImaginaryFrequencyError(RuntimeError):
         diagnostic_json_path: str,
         diagnostic_npz_path: str,
         displaced_seed_xyz: Any,
+        nonpositive_mode_indices: Any = None,
+        gate_reason: Optional[str] = None,
     ) -> None:
         frequencies = [float(value) for value in frequencies_cm1]
         indices = [int(value) for value in negative_mode_indices]
+        nonpositive_indices = (
+            [index for index, value in enumerate(frequencies) if value <= 0.0]
+            if nonpositive_mode_indices is None
+            else [int(value) for value in nonpositive_mode_indices]
+        )
+        zero_indices = [
+            index for index in nonpositive_indices if frequencies[index] == 0.0
+        ]
+        reason = str(
+            gate_reason
+            or (
+                "negative_projected_vibrational_frequency"
+                if indices
+                else "zero_projected_vibrational_frequency"
+            )
+        )
         self.diagnostics = {
             "state_label": str(state_label),
             "classification": str(classification),
+            "gate_reason": reason,
             "frequencies_cm1": frequencies,
+            "nonpositive_mode_indices": nonpositive_indices,
+            "nonpositive_frequencies_cm1": [
+                frequencies[index] for index in nonpositive_indices
+            ],
             "negative_mode_indices": indices,
             "negative_frequencies_cm1": [frequencies[index] for index in indices],
+            "zero_mode_indices": zero_indices,
             "diagnostic_json_path": str(diagnostic_json_path),
             "diagnostic_npz_path": str(diagnostic_npz_path),
             "displaced_seed_xyz": json_safe(displaced_seed_xyz),
+            "nonpositive_mode_abs_or_drop_applied": False,
             "negative_mode_abs_or_drop_applied": False,
         }
         super().__init__(
-            f"{state_label} failed the imaginary-frequency hard gate "
-            f"({classification}); negative modes are never absolute-valued or "
-            f"dropped before RRHO/qRRHO: frequencies_cm1={frequencies}; "
+            f"{state_label} failed the non-positive-frequency hard gate "
+            f"({classification}; reason={reason}); non-positive modes are never "
+            f"absolute-valued or dropped before RRHO/qRRHO: "
+            f"frequencies_cm1={frequencies}; "
             f"diagnostic_json={diagnostic_json_path}"
         )
 

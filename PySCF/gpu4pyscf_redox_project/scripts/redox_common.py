@@ -1424,8 +1424,9 @@ def run_scf_with_retry(
             )
 
         # Avoid an abrupt 0.5 -> 0.0 or 0.2 -> 0.0 change.  Reusing the latest
-        # converged density at each point makes each step a continuation of the
-        # same stationary solution, while delayed DIIS lets damping act first.
+        # converged density promotes a smooth numerical continuation, while
+        # delayed DIIS lets damping act first.  It does not guarantee electronic
+        # root identity; localization/state-overlap diagnostics remain separate.
         deshift_levels: List[float] = []
         if stabilized_at > 0.2 + 1.0e-15:
             deshift_levels.append(0.2)

@@ -82,9 +82,24 @@ def test_pipeline_diagnostics_exposes_stage5_failure(tmp_path: Path) -> None:
         tag,
         status="failed",
         error={
-            "type": "RuntimeError",
+            "type": "ImaginaryFrequencyError",
             "message": "target failed the imaginary-frequency hard gate",
             "traceback": "line1\nline2",
+            "imaginary_frequency": {
+                "state_label": "reduction_q_minus_1",
+                "classification": "fail_not_minimum",
+                "gate_reason": "negative_projected_vibrational_frequency",
+                "negative_frequencies_cm1": [-68.9],
+                "diagnostic_json_path": "/tmp/frequency.json",
+                "diagnostic_npz_path": "/tmp/frequency.npz",
+                "displaced_seed_xyz": [
+                    {
+                        "mode_number_one_based": 1,
+                        "plus_xyz_path": "/tmp/plus.xyz",
+                        "minus_xyz_path": "/tmp/minus.xyz",
+                    }
+                ],
+            },
         },
     )
     (tmp_path / "run.log").write_text(
@@ -100,6 +115,31 @@ def test_pipeline_diagnostics_exposes_stage5_failure(tmp_path: Path) -> None:
     assert diagnostic["failure_category"] == "imaginary_frequency_gate"
     assert diagnostic["failure_error_message"].startswith("target failed")
     assert diagnostic["failure_result_json"] == str(failed.resolve())
+    assert diagnostic["failure_state_label"] == "reduction_q_minus_1"
+    assert diagnostic["failure_min_frequency_cm1"] == -68.9
+    assert diagnostic["failure_imaginary_frequency_classification"] == (
+        "fail_not_minimum"
+    )
+    assert diagnostic["failure_frequency_gate_reason"] == (
+        "negative_projected_vibrational_frequency"
+    )
+    assert diagnostic["failure_frequency_diagnostic_json"] == "/tmp/frequency.json"
+    assert diagnostic["failure_displaced_seed_xyz"][0]["plus_xyz_path"] == (
+        "/tmp/plus.xyz"
+    )
+
+    malformed = json.loads(failed.read_text(encoding="utf-8"))
+    malformed["error"]["imaginary_frequency"]["nonpositive_frequencies_cm1"] = [
+        "not-a-number",
+        10**400,
+    ]
+    malformed["error"]["imaginary_frequency"]["displaced_seed_xyz"] = 7
+    failed.write_text(json.dumps(malformed), encoding="utf-8")
+    diagnostic = collect._pipeline_failure_diagnostics(
+        tmp_path, tag, "reduction", "failed"
+    )
+    assert diagnostic["failure_min_frequency_cm1"] is None
+    assert diagnostic["failure_displaced_seed_xyz"] == []
 
 
 def test_failure_category_recognizes_rrho_positive_frequency_message() -> None:
@@ -110,6 +150,13 @@ def test_failure_category_recognizes_rrho_positive_frequency_message() -> None:
     )
 
     assert category == "imaginary_frequency_gate"
+
+    structured_category = collect._failure_category(
+        "ImaginaryFrequencyError",
+        "reference_q failed the non-positive-frequency hard gate",
+        [],
+    )
+    assert structured_category == "imaginary_frequency_gate"
 
 
 def test_geometry_maxsteps_is_not_mislabeled_by_incidental_scf_log() -> None:

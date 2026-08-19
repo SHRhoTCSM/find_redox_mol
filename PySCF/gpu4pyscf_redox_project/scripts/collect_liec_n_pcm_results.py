@@ -28,6 +28,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import re
 import sys
 from collections import deque
@@ -460,6 +461,23 @@ def _text_tail(value: Any, max_lines: int) -> list[str]:
     return value.splitlines()[-max(1, int(max_lines)) :]
 
 
+def _finite_numeric_list(value: Any) -> list[float]:
+    """Convert a JSON list to finite floats without breaking fail-soft collection."""
+    if not isinstance(value, list):
+        return []
+    converted = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            continue
+        try:
+            number = float(item)
+        except (OverflowError, TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            converted.append(number)
+    return converted
+
+
 def _stage_artifact_diagnostic(
     stage_label: str,
     path: Path,
@@ -545,6 +563,11 @@ def _stage_artifact_diagnostic(
             "scf_attempt_count": len(attempts),
             "scf_attempts": attempts,
             "scf_last_attempt": attempts[-1] if attempts else None,
+            "imaginary_frequency": (
+                dict(error["imaginary_frequency"])
+                if isinstance(error.get("imaginary_frequency"), dict)
+                else None
+            ),
         }
     return result
 
@@ -612,7 +635,9 @@ def _failure_category(error_type: Any, message: Any, log_tail: Sequence[str]) ->
         token in primary
         for token in (
             "imaginary-frequency",
+            "imaginaryfrequencyerror",
             "negative mode",
+            "non-positive-frequency hard gate",
             "strictly positive projected vibrational frequencies",
         )
     ):
@@ -659,6 +684,13 @@ def _pipeline_failure_diagnostics(
         "failure_scf_attempt_count": 0,
         "failure_scf_attempts": [],
         "failure_scf_last_attempt": None,
+        "failure_state_label": None,
+        "failure_min_frequency_cm1": None,
+        "failure_imaginary_frequency_classification": None,
+        "failure_frequency_gate_reason": None,
+        "failure_frequency_diagnostic_json": None,
+        "failure_frequency_diagnostic_npz": None,
+        "failure_displaced_seed_xyz": [],
         "failure_source": None,
         "stage_diagnostics": {},
         "run_log_path": None,
@@ -744,6 +776,22 @@ def _pipeline_failure_diagnostics(
         )
 
     scf_context = error.get("scf_context")
+    frequency = (
+        error.get("imaginary_frequency")
+        if isinstance(error.get("imaginary_frequency"), dict)
+        else {}
+    )
+    nonpositive_frequencies = frequency.get("nonpositive_frequencies_cm1")
+    if not isinstance(nonpositive_frequencies, list):
+        nonpositive_frequencies = frequency.get("negative_frequencies_cm1")
+    if not isinstance(nonpositive_frequencies, list):
+        nonpositive_frequencies = []
+    numeric_nonpositive_frequencies = _finite_numeric_list(
+        nonpositive_frequencies
+    )
+    displaced_seed_xyz = frequency.get("displaced_seed_xyz")
+    if not isinstance(displaced_seed_xyz, list):
+        displaced_seed_xyz = []
     result.update(
         {
             "failure_stage": selected_stage,
@@ -764,6 +812,23 @@ def _pipeline_failure_diagnostics(
             "failure_scf_attempt_count": int(error.get("scf_attempt_count") or 0),
             "failure_scf_attempts": list(error.get("scf_attempts") or []),
             "failure_scf_last_attempt": error.get("scf_last_attempt"),
+            "failure_state_label": frequency.get("state_label"),
+            "failure_min_frequency_cm1": (
+                min(numeric_nonpositive_frequencies)
+                if numeric_nonpositive_frequencies
+                else None
+            ),
+            "failure_imaginary_frequency_classification": frequency.get(
+                "classification"
+            ),
+            "failure_frequency_gate_reason": frequency.get("gate_reason"),
+            "failure_frequency_diagnostic_json": frequency.get(
+                "diagnostic_json_path"
+            ),
+            "failure_frequency_diagnostic_npz": frequency.get(
+                "diagnostic_npz_path"
+            ),
+            "failure_displaced_seed_xyz": list(displaced_seed_xyz),
             "failure_source": source,
         }
     )
@@ -1367,6 +1432,32 @@ def main() -> int:
                 print(f"  message: {message[:1200]}")
             if row.get("failure_result_json"):
                 print(f"  result_json: {row['failure_result_json']}")
+            if row.get("failure_state_label"):
+                print(
+                    "  frequency_gate: "
+                    f"state={row.get('failure_state_label')} "
+                    f"minimum_cm-1={row.get('failure_min_frequency_cm1')} "
+                    "classification="
+                    f"{row.get('failure_imaginary_frequency_classification')} "
+                    f"reason={row.get('failure_frequency_gate_reason')}"
+                )
+                print(
+                    "  frequency_diagnostic_json: "
+                    f"{row.get('failure_frequency_diagnostic_json')}"
+                )
+                print(
+                    "  frequency_diagnostic_npz: "
+                    f"{row.get('failure_frequency_diagnostic_npz')}"
+                )
+                seeds = row.get("failure_displaced_seed_xyz") or []
+                for seed in seeds:
+                    if isinstance(seed, Mapping):
+                        print(
+                            "  displaced_seed_xyz: "
+                            f"mode={seed.get('mode_number_one_based')} "
+                            f"plus={seed.get('plus_xyz_path')} "
+                            f"minus={seed.get('minus_xyz_path')}"
+                        )
             attempts = row.get("failure_scf_attempts")
             if isinstance(attempts, list) and attempts:
                 print("  scf_attempts:")

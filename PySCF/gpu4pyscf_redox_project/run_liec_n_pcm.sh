@@ -27,6 +27,7 @@ set -euo pipefail
 #   PCM_METHOD=IEF-PCM PCM_EPS=33.6 PCM_LEBEDEV_ORDER=29
 #   MAXSTEPS=200                                  # stage1/stage4 geometry optimization step cap
 #   DIRECTION=reduction THERMAL_MODEL=both
+#   RUN_STAGE5=1                                  # set to 0 while debugging electronic roots
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
 #   RUN_STAGE3=1                                  # set to 0 to skip the diagnostic vertical stage3 run
 #   RUN_RADICAL_ANALYSIS=1 CUBE_RESOLUTION_BOHR=0.25 CUBE_MARGIN_BOHR=5.0
@@ -69,6 +70,7 @@ PCM_LEBEDEV_ORDER="${PCM_LEBEDEV_ORDER:-29}"
 MAXSTEPS="${MAXSTEPS:-200}"
 DIRECTION="${DIRECTION:-reduction}"
 THERMAL_MODEL="${THERMAL_MODEL:-both}"
+RUN_STAGE5="${RUN_STAGE5:-1}"
 REFERENCE_PROFILE_JSON="${REFERENCE_PROFILE_JSON:-profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json}"
 RUN_STAGE3="${RUN_STAGE3:-0}" # 0:skip 1:go
 RUN_RADICAL_ANALYSIS="${RUN_RADICAL_ANALYSIS:-1}"
@@ -85,6 +87,10 @@ ONLY_TAGS="${ONLY_TAGS:-}"
 
 if ! [[ "${MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_PARALLEL must be a positive integer; got: ${MAX_PARALLEL}" >&2
+  exit 2
+fi
+if [[ "${RUN_STAGE5}" != "0" && "${RUN_STAGE5}" != "1" ]]; then
+  echo "RUN_STAGE5 must be 0 or 1; got: ${RUN_STAGE5}" >&2
   exit 2
 fi
 
@@ -176,7 +182,7 @@ if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
 fi
 
 SELECTED_JOB_COUNT="${#JOB_ROWS[@]}"
-echo "LiECn run configuration: FORCE=${FORCE} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT}"
+echo "LiECn run configuration: FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT}"
 
 # Prints nothing; exit 0 if $1 is an existing JSON file with "status":"success".
 stage_output_ok() {
@@ -285,25 +291,29 @@ run_one_conformer() {
         "${radical_stage4_args[@]}"
     fi
 
-    stage5_json="${out}/results_stage5/${DIRECTION}/json/${tag}.direct_solution_${DIRECTION}.json"
-    if [[ "${FORCE}" != "1" ]] && stage_output_ok "${stage5_json}"; then
-      echo "[n=${n}] stage5 already succeeded, skipping (${stage5_json})"
+    if [[ "${RUN_STAGE5}" != "1" ]]; then
+      echo "[n=${n}] stage5 skipped (RUN_STAGE5=${RUN_STAGE5}; electronic-root debugging mode)"
     else
-      echo "[n=${n}] stage5 direct_solution_thermochemistry"
-      local -a stage5_force_args=()
-      if [[ "${FORCE}" == "1" ]]; then
-        # Stage 5 has state-level caches below its top-level output JSON.
-        stage5_force_args+=(--force-state-recompute)
+      stage5_json="${out}/results_stage5/${DIRECTION}/json/${tag}.direct_solution_${DIRECTION}.json"
+      if [[ "${FORCE}" != "1" ]] && stage_output_ok "${stage5_json}"; then
+        echo "[n=${n}] stage5 already succeeded, skipping (${stage5_json})"
+      else
+        echo "[n=${n}] stage5 direct_solution_thermochemistry"
+        local -a stage5_force_args=()
+        if [[ "${FORCE}" == "1" ]]; then
+          # Stage 5 has state-level caches below its top-level output JSON.
+          stage5_force_args+=(--force-state-recompute)
+        fi
+        "${PYTHON_BIN}" scripts/stage5_direct_solution_thermochemistry.py \
+          "${frontier_json}" "${adiabatic_json}" \
+          --reference-profile-json "${REFERENCE_PROFILE_JSON}" \
+          --direction "${DIRECTION}" \
+          --thermal-model "${THERMAL_MODEL}" \
+          --thermal-phase pcm \
+          --output-dir "${out}/results_stage5" \
+          --device "${DEVICE}" \
+          "${stage5_force_args[@]}"
       fi
-      "${PYTHON_BIN}" scripts/stage5_direct_solution_thermochemistry.py \
-        "${frontier_json}" "${adiabatic_json}" \
-        --reference-profile-json "${REFERENCE_PROFILE_JSON}" \
-        --direction "${DIRECTION}" \
-        --thermal-model "${THERMAL_MODEL}" \
-        --thermal-phase pcm \
-        --output-dir "${out}/results_stage5" \
-        --device "${DEVICE}" \
-        "${stage5_force_args[@]}"
     fi
 
     echo "[n=${n}] done"

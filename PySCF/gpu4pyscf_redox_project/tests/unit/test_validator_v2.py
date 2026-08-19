@@ -186,8 +186,8 @@ def _fixture(tmp_path: Path, thermal_phase: str = "pcm") -> Dict[str, Any]:
         "backend_internal_component_finite_difference_allowed": True,
         "imaginary_frequency_policy": {
             "diagnostic_classifier_thresholds_cm1": [20.0, 50.0],
-            "thermochemistry_hard_gate": "fail_on_any_negative_frequency",
-            "negative_mode_abs_or_drop_allowed": False,
+            "thermochemistry_hard_gate": "fail_on_any_nonpositive_frequency",
+            "nonpositive_mode_abs_or_drop_allowed": False,
         },
     }
     thermal_signature = settings_signature(thermal_protocol)

@@ -165,7 +165,7 @@ def _write_imaginary_frequency_diagnostics(
     state: Mapping[str, Any],
     state_identity: Mapping[str, Any],
     artifact_id: str,
-    state_root: Path,
+    diagnostic_root: Path,
     elems: Sequence[str],
     xyz_angstrom: np.ndarray,
     geometry_hash: str,
@@ -183,14 +183,18 @@ def _write_imaginary_frequency_diagnostics(
     analysis: Mapping[str, Any],
     frequencies_cm1: Sequence[float],
     classification: str,
+    gate_reason: str,
     device: str,
     max_atom_displacement_angstrom: float = 0.10,
 ) -> Dict[str, Any]:
     """Persist non-minimum evidence without touching successful cache files."""
+    diagnostic_root.mkdir(parents=True, exist_ok=True)
     frequencies = np.asarray(frequencies_cm1, dtype=float).reshape(-1)
+    nonpositive_indices = np.flatnonzero(frequencies <= 0.0)
     negative_indices = np.flatnonzero(frequencies < 0.0)
-    if negative_indices.size == 0:
-        raise ValueError("Imaginary-frequency diagnostics require a negative mode")
+    zero_indices = np.flatnonzero(frequencies == 0.0)
+    if nonpositive_indices.size == 0:
+        raise ValueError("Frequency diagnostics require a non-positive mode")
     normalized_modes = _real_mode_array(
         analysis.get("norm_mode", []), label="normalized harmonic modes"
     )
@@ -201,17 +205,17 @@ def _write_imaginary_frequency_diagnostics(
             f"{normalized_modes.shape} != {expected_mode_shape}"
         )
 
-    diagnostic_npz_path = state_root / (
+    diagnostic_npz_path = diagnostic_root / (
         f"{tag}.{state_label}.imaginary_frequency_diagnostic.npz"
     )
-    diagnostic_json_path = state_root / (
+    diagnostic_json_path = diagnostic_root / (
         f"{tag}.{state_label}.imaginary_frequency_diagnostic.json"
     )
     seed_records = []
     seed_displacements = []
     seed_plus_coordinates = []
     seed_minus_coordinates = []
-    for raw_index in negative_indices:
+    for raw_index in nonpositive_indices:
         mode_index = int(raw_index)
         plus_xyz, minus_xyz, displacement, displacement_info = (
             normal_mode_displacement_seeds(
@@ -221,8 +225,8 @@ def _write_imaginary_frequency_diagnostics(
             )
         )
         stem = f"{tag}.{state_label}.imaginary_mode_{mode_index:04d}"
-        plus_path = state_root / f"{stem}.plus_0p10A.xyz"
-        minus_path = state_root / f"{stem}.minus_0p10A.xyz"
+        plus_path = diagnostic_root / f"{stem}.plus_0p10A.xyz"
+        minus_path = diagnostic_root / f"{stem}.minus_0p10A.xyz"
         comment_base = (
             f"diagnostic seed only; {state_label}; mode_index={mode_index}; "
             f"frequency_cm-1={frequencies[mode_index]:.10f}; "
@@ -254,7 +258,9 @@ def _write_imaginary_frequency_diagnostics(
         "center_gradient_hartree_per_bohr": np.asarray(
             center_gradient_array, dtype=float
         ),
+        "nonpositive_mode_indices": np.asarray(nonpositive_indices, dtype=int),
         "negative_mode_indices": np.asarray(negative_indices, dtype=int),
+        "zero_mode_indices": np.asarray(zero_indices, dtype=int),
         "seed_displacements_angstrom": np.asarray(seed_displacements, dtype=float),
         "seed_plus_coordinates_angstrom": np.asarray(
             seed_plus_coordinates, dtype=float
@@ -271,7 +277,7 @@ def _write_imaginary_frequency_diagnostics(
     diagnostic = {
         "schema_version": SCHEMA_VERSION_V2,
         "stage": IMAGINARY_DIAGNOSTIC_STAGE_NAME,
-        "status": "failed_imaginary_frequency_hard_gate",
+        "status": "failed_nonpositive_frequency_hard_gate",
         "artifact_id": artifact_id,
         "artifact_identity": dict(state_identity),
         "tag": tag,
@@ -291,8 +297,13 @@ def _write_imaginary_frequency_diagnostics(
         "frequency_analysis_without_normalized_modes": analysis_without_modes,
         "frequencies_cm1": frequencies.tolist(),
         "imaginary_frequency_classification": str(classification),
+        "nonpositive_frequency_gate_reason": str(gate_reason),
+        "nonpositive_mode_indices": nonpositive_indices.astype(int).tolist(),
+        "nonpositive_frequencies_cm1": frequencies[nonpositive_indices].tolist(),
         "negative_mode_indices": negative_indices.astype(int).tolist(),
         "negative_frequencies_cm1": frequencies[negative_indices].tolist(),
+        "zero_mode_indices": zero_indices.astype(int).tolist(),
+        "nonpositive_mode_abs_or_drop_applied": False,
         "negative_mode_abs_or_drop_applied": False,
         "rrho_qrrho_evaluated": False,
         "diagnostic_array_artifact": {
@@ -354,8 +365,8 @@ def _thermal_signature(
         "backend_internal_component_finite_difference_allowed": True,
         "imaginary_frequency_policy": {
             "diagnostic_classifier_thresholds_cm1": [20.0, 50.0],
-            "thermochemistry_hard_gate": "fail_on_any_negative_frequency",
-            "negative_mode_abs_or_drop_allowed": False,
+            "thermochemistry_hard_gate": "fail_on_any_nonpositive_frequency",
+            "nonpositive_mode_abs_or_drop_allowed": False,
         },
     }
     return payload, settings_signature(payload)
@@ -575,6 +586,9 @@ def compute_state_thermochemistry(
     }
     artifact_id = settings_signature(state_identity)
     state_root = Path(output_dir) / "states" / tag / state_label / artifact_id
+    diagnostic_root = (
+        Path(output_dir) / "diagnostics" / tag / state_label / artifact_id
+    )
     logs_dir = state_root / "logs"
     state_json_path = state_root / f"{tag}.{state_label}.thermochemistry.json"
     artifact_path = state_root / f"{tag}.{state_label}.frequency_data.npz"
@@ -670,14 +684,35 @@ def compute_state_thermochemistry(
     negative_mode_indices = [
         index for index, frequency in enumerate(frequencies) if frequency < 0.0
     ]
-    if negative_mode_indices:
+    zero_mode_indices = [
+        index for index, frequency in enumerate(frequencies) if frequency == 0.0
+    ]
+    nonpositive_mode_indices = [
+        index for index, frequency in enumerate(frequencies) if frequency <= 0.0
+    ]
+    if zero_mode_indices:
+        imaginary_class = (
+            f"{imaginary_class}_with_exact_zero_mode"
+            if negative_mode_indices
+            else "fail_exact_zero_projected_vibrational_frequency"
+        )
+    gate_reason = (
+        "negative_and_exact_zero_projected_vibrational_frequencies"
+        if negative_mode_indices and zero_mode_indices
+        else (
+            "negative_projected_vibrational_frequency"
+            if negative_mode_indices
+            else "exact_zero_projected_vibrational_frequency"
+        )
+    )
+    if nonpositive_mode_indices:
         diagnostic = _write_imaginary_frequency_diagnostics(
             tag=tag,
             state_label=state_label,
             state=state,
             state_identity=state_identity,
             artifact_id=artifact_id,
-            state_root=state_root,
+            diagnostic_root=diagnostic_root,
             elems=elems,
             xyz_angstrom=xyz,
             geometry_hash=geometry_hash,
@@ -695,6 +730,7 @@ def compute_state_thermochemistry(
             analysis=analysis,
             frequencies_cm1=frequencies,
             classification=imaginary_class,
+            gate_reason=gate_reason,
             device=device,
         )
         raise ImaginaryFrequencyError(
@@ -702,6 +738,8 @@ def compute_state_thermochemistry(
             classification=imaginary_class,
             frequencies_cm1=frequencies,
             negative_mode_indices=negative_mode_indices,
+            nonpositive_mode_indices=nonpositive_mode_indices,
+            gate_reason=gate_reason,
             diagnostic_json_path=diagnostic["diagnostic_json_path"],
             diagnostic_npz_path=diagnostic["diagnostic_array_artifact"]["path"],
             displaced_seed_xyz=diagnostic["displaced_seed_xyz"],
