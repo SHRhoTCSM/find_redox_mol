@@ -12,6 +12,35 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 import collect_liec_n_pcm_results as collect  # noqa: E402
 
 
+def test_load_benchmark_rows_accepts_utf8_bom(tmp_path: Path) -> None:
+    benchmark_csv = tmp_path / "benchmark_cases.csv"
+    benchmark_csv.write_text(
+        "row_id,case_id,observable_variant,reference_value,source_doi,audit_note\n"
+        "pcm_smd_liec1_cpcm,pcm_smd_liec1,CPCM,0.58,example-doi,note\n",
+        encoding="utf-8-sig",
+    )
+
+    rows = collect._load_benchmark_rows(benchmark_csv)
+
+    assert set(rows) == {"pcm_smd_liec1_cpcm"}
+    assert rows["pcm_smd_liec1_cpcm"]["reference_value"] == "0.58"
+
+
+def test_load_benchmark_rows_reports_missing_row_id_header(tmp_path: Path) -> None:
+    benchmark_csv = tmp_path / "benchmark_cases.csv"
+    benchmark_csv.write_text(
+        "case_id,reference_value\npcm_smd_liec1,0.58\n",
+        encoding="utf-8",
+    )
+
+    try:
+        collect._load_benchmark_rows(benchmark_csv)
+    except ValueError as exc:
+        assert "must contain a row_id column" in str(exc)
+    else:
+        raise AssertionError("Missing row_id header was not rejected")
+
+
 def _write_result(path: Path, tag: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"tag": tag, "status": "success"}), encoding="utf-8")

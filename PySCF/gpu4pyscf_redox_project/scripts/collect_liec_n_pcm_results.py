@@ -45,11 +45,33 @@ HARTREE_TO_EV = 27.211386245988
 
 def _load_benchmark_rows(benchmark_csv: Path) -> Dict[str, Dict[str, str]]:
     rows: Dict[str, Dict[str, str]] = {}
-    with benchmark_csv.open(newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
+    # benchmark_cases.csv may be written by Excel/PowerShell with an UTF-8
+    # byte-order mark.  ``utf-8`` exposes that mark as part of the first field
+    # name (``\ufeffrow_id``), whereas ``utf-8-sig`` accepts both BOM and
+    # BOM-less UTF-8 files and normalizes the header to ``row_id``.
+    with benchmark_csv.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = reader.fieldnames or []
+        if "row_id" not in fieldnames:
+            raise ValueError(
+                f"Benchmark CSV must contain a row_id column; found {fieldnames}: "
+                f"{benchmark_csv}"
+            )
+        for line_number, row in enumerate(reader, start=2):
             # BENCHMARK_CASE_ID_BY_N names a concrete observable row (CPCM),
             # not the broader case_id shared by CPCM and SMD rows.
-            rows[row["row_id"]] = row
+            row_id = str(row.get("row_id") or "").strip()
+            if not row_id:
+                raise ValueError(
+                    f"Benchmark CSV has an empty row_id at line {line_number}: "
+                    f"{benchmark_csv}"
+                )
+            if row_id in rows:
+                raise ValueError(
+                    f"Benchmark CSV has duplicate row_id {row_id!r} at line "
+                    f"{line_number}: {benchmark_csv}"
+                )
+            rows[row_id] = row
     return rows
 
 
