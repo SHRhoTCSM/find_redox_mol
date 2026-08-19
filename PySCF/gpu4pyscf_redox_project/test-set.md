@@ -226,52 +226,28 @@ charge handling에는 포함하지만 0.33 V absolute regression에서는 제외
 
 14개 seed를 B3LYP/6-311++G(d,p), PCM ε=89.78로 stage 1/2 실행한다. PCM variant는 실행값과 runtime cavity를 로그에 남기고, SI motif와 LUMO rank만 부분 검증한다.
 
-#### `validation_test_ami.py`: Li(EC)5에서 Li(EC)1–4 만들기
+#### 현재 B3LYP seed 실행 경계
 
-`validation_test_ami.py`는 explicit fragment metadata와 companion XYZ로부터 가능한
-retained-EC 부분집합 30개(`5 + 10 + 10 + 5`)를 만든다. 빠른 smoke용으로는
-Li–carbonyl-O 거리가 가까운 EC를 순차적으로 남긴 nested seed 4개도 별도 CSV로
-만든다. 이 좌표는 source cluster에서 잘라낸 local seed이며 paper Cartesian이 아니다.
+Active branch에는 Li(EC)5에서 모든 retained-EC 부분집합을 생성·선별하는 전용
+production workflow를 두지 않는다. 각 seed는 실제 XYZ의 모든 atom을 정확히 한
+fragment가 소유하는 metadata로 준비하고, 조성 독립 manifest를 통해 Stage 1/2를
+실행한다. Seed를 잘라 만든 좌표는 local starting geometry이지 paper Cartesian이
+아니다.
 
-```bash
-python validation_test_ami.py prepare SSIP_000000_0001.json \
-  --source-xyz SSIP_000000_0001.xyz \
-  --coordinate-unit angstrom \
-  --output-root validation_runs/ami_liec_pcm
-
-python validation_test_ami.py screen \
-  --output-root validation_runs/ami_liec_pcm \
-  --pcm-method IEF-PCM \
-  --pcm-lebedev-order 29
-
-python validation_test_ami.py select \
-  --output-root validation_runs/ami_liec_pcm \
-  --max-optimized-li-o-distance-angstrom <PROJECT_CUTOFF_A>
-
-python validation_test_ami.py redox \
-  --output-root validation_runs/ami_liec_pcm \
-  --pcm-method IEF-PCM \
-  --pcm-lebedev-order 29 \
-  --reference-profile-json profiles/<sourced-pcm-reference>.json
-
-python validation_test_ami.py compare \
-  --output-root validation_runs/ami_liec_pcm
-```
-
-`IEF-PCM`과 Lebedev 29는 위 예제의 **project choice**이며 논문에서 보고된
-Gaussian PCM variant/cavity/grid가 아니다. 정량적인 LUMO 비교 전에는 30개를
-stage 1/2까지 계산하고, 각 n에서 reference-state energy가 가장 낮은 seed를 고른다.
-그 뒤 선택된 4개에만 open-shell stage 3–5를 실행해 비용을 줄인다.
-`PROJECT_CUTOFF_A`도 논문 값이 아니라 Li가 모든 retained EC와 같은 cluster에
-남아 있음을 판정하는 project criterion이다. 제공 JSON을 읽어 initial Li–O 분포를
-확인하기 전에는 이 숫자를 자동 추론하지 않으며, 선택값과 optimized per-EC
-Li–O 거리를 `selection_manifest.json`에 함께 기록한다.
+정량적인 LUMO rank를 비교하기 전에는 각 조성의 여러 seed를 동일
+B3LYP/6-311++G(d,p)/PCM contract로 계산하고, 성공/실패를 모두 보존한 뒤
+reference-state electronic energy와 구조 integrity를 함께 감사한다. Generic
+collector가 conformer별 sampled minimum을 고를 수는 있지만 exhaustive conformer
+search나 Boltzmann ensemble을 수행하지 않는다. Open-shell Stage 4/5를 실행하려면
+charge/spin, fragment ownership, electronic-state policy와 sourced reference profile을
+별도 metadata에 명시해야 한다. PCM variant/cavity/grid가 논문에 완전히 보고되지
+않았으므로 실행한 PySCF condition을 Gaussian paper-exact라고 부르지 않는다.
 
 DOI `10.1021/acsami.5b05552`의 `−5.12, −3.45, −2.77, −2.11 eV`는
 Li(EC)1–4의 **KS-LUMO**(Main Table 1)다. 이 논문은 해당 네 cluster의
-ΔG 기반 reduction potential을 제공하지 않는다. 따라서 생성되는
-`comparison.csv`는 paper LUMO와 calculated LUMO만 비교하고,
-`paper_redox_potential_V`를 비워 두며 `redox_comparison_allowed=false`로 둔다.
+ΔG 기반 reduction potential을 제공하지 않는다. 따라서 별도 비교표에는 paper
+LUMO와 calculated LUMO만 넣고, paper redox-potential 값이나 error column은 만들지
+않는다.
 Stage 5 전위는 별도로 제공한 sourced reference profile에 따른 계산 결과일 뿐 이
 네 LUMO 값과 오차를 계산하지 않는다.
 

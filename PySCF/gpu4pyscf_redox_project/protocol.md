@@ -220,7 +220,7 @@ cavity/model이 남으므로 gas substitute가 아니다. 향후 full-cycle 구�
 [plan.md](plan.md), 현재 retry 실행 계약은
 [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)를 따른다.
 
-`redox_thermo.py`의 ensemble helper는 아직 production ensemble에 연결되지 않았다. 반면 numerical cutoff와 Grimme entropy interpolation helper는 schema-v2 stage 5가 실제 Hessian/RRHO 결과에 적용한다. Full gas/continuum cycle, production conformer ensemble, gas-terminal electrode calibration은 여전히 미구현이다.
+`scripts/redox_thermo.py`의 ensemble helper는 아직 production ensemble에 연결되지 않았다. 반면 numerical cutoff와 Grimme entropy interpolation helper는 schema-v2 stage 5가 실제 Hessian/RRHO 결과에 적용한다. Full gas/continuum cycle, production conformer ensemble, gas-terminal electrode calibration은 여전히 미구현이다.
 
 ## 7. 보고 형식
 

@@ -214,7 +214,7 @@ same-geometry solution solvation single point와 cycle 조립이 더 필요하�
 
 ## 7. 현재 validator의 한계
 
-Legacy `validate_redox_outputs.py`는 주로 schema-v1 JSON/hash/energy bookkeeping checker다. Canonical stage 5에는 `validate_redox_outputs_v2.py`를 사용한다. V2 validator는 phase-conditional profile/checksum, GPU/backend/version, Hessian API와 허용된 backend-internal SMD CDS/D3 성분 증거, D4 및 project/full numerical Hessian 금지, frequency NPZ, qRRHO 설정 및 solution Gibbs/기준전극 식을 검사한다. 어느 validator의 PASS도 다음을 증명하지 않는다.
+Legacy `scripts/validations/validate_redox_outputs.py`는 주로 schema-v1 JSON/hash/energy bookkeeping checker다. Canonical stage 5에는 `scripts/validations/validate_redox_outputs_v2.py`를 사용한다. V2 validator는 phase-conditional profile/checksum, GPU/backend/version, Hessian API와 허용된 backend-internal SMD CDS/D3 성분 증거, D4 및 project/full numerical Hessian 금지, frequency NPZ, qRRHO 설정 및 solution Gibbs/기준전극 식을 검사한다. 어느 validator의 PASS도 다음을 증명하지 않는다.
 
 - global minimum 또는 충분한 conformer sampling
 - 최저 spin state와 stable SCF solution

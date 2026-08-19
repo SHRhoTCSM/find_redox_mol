@@ -177,7 +177,7 @@ translation. In particular:
   retry action;
 - OOM and preemption actions may alter resources, not chemistry.
 
-For the current `run_direct_solvation_pipeline.py` adapter, implemented
+For the current `../run_direct_solvation_pipeline.py` adapter, implemented
 translations are input/provenance rebinding, artifact quarantine/regeneration,
 exclusive-GPU rescheduling, checkpoint resume after preemption, process-level
 PCM reinitialization, one extended-SCF profile, configured Stage-4 initial

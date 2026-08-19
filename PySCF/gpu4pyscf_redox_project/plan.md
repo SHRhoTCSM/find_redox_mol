@@ -16,7 +16,7 @@ manifest와 metadata를 받아 schema-v2 Stage 1–5를 실행하고 typed retry
 현재 typed-retry coordinator의 계산 정의는 PCM(기본 IEF-PCM) direct
 implicit-solution이다.
 
-1. reference state를 선택한 PCM/SMD phase에서 최적화한다.
+1. reference state를 선택한 PCM phase에서 최적화한다.
 2. reference final energy와 frontier orbital을 계산한다.
 3. 요청 시 fixed-geometry equilibrium-solvation ΔSCF를 진단용으로 계산한다.
 4. reduction/oxidation target state를 같은 phase에서 독립 최적화한다.

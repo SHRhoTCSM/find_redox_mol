@@ -1,8 +1,8 @@
 # GPU4PySCF direct-solvation redox workflow
 
 이 디렉터리의 현재 typed-retry production 경로는 임의 조성의 전해액 cluster에 대해
-PCM(기본 IEF-PCM) 상태별 최적화, 전자 에너지, 열화학 및 기준전극 전위를 계산하는 **direct implicit-
-solution** pipeline이다. 계산 실패는 typed retry handler가 원인별로 교정하며, 각
+PCM(기본 IEF-PCM) 상태별 최적화, 전자 에너지, 열화학 및 기준전극 전위를 계산하는
+**direct implicit-solution** pipeline이다. 계산 실패는 typed retry handler가 원인별로 교정하며, 각
 시도와 교정은 append-only provenance로 남는다.
 
 Li+(EC)n은 이 범용 pipeline의 한 입력 준비 사례일 뿐이다. EC, VEC, DMC, DEC,

@@ -77,8 +77,8 @@ bash run_liec_n_pcm.sh runs/liec_n_pcm
 ```
 
 현재 shell wrapper의 실제 기본값은 `RETRY_ENGINE=handler`, `FORCE=0`,
-`MAX_PARALLEL=1`이다. Header 예시나 과거 실행 기록보다 변수 할당과 실행 summary를
-기준으로 판정한다.
+`MAX_PARALLEL=1`이다. 재현 가능한 제출에서는 과거 shell 환경의 잔존값에 의존하지
+않도록 이 세 값을 명령에 명시한다.
 
 주요 선택적 환경변수는 다음과 같다.
 

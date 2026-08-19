@@ -160,7 +160,7 @@ full gas/continuum cycle artifact DAG와 conformer ensemble은 구현되지 않�
 **결정:** 현재 SMD/PCM electronic ΔSCF 검증에는 gas 계산을 섞지 않는다. gas는 별도 `(a) ECLiPF6 같은 gas paired fixed-geometry benchmark`와 `(b) redox-potential thermodynamic cycle` 두 경우에 실행한다. 후자는 명시적 gas Hamiltonian, gas geometry/frequency, solution single-point solvation, thermal 및 기준전극 보정을 함께 구현한다.
 
 **당시 이유와 후속 상태:** 당시 CLI는 `smd|pcm`만 지원했다. 이후
-`run_redox_pipeline_v2.py`에는 solvent-free `gas` phase와 gas frequency/reaction ΔG가
+`scripts/run_redox_pipeline_v2.py`에는 solvent-free `gas` phase와 gas frequency/reaction ΔG가
 추가되었지만, gas reference-electrode calibration과 same-geometry continuum
 solvation/cycle assembly는 여전히 없다. `ε=1` continuum는 gas와 같지 않다. 따라서
 gas benchmark, direct-solvent 진단과 paper absolute-potential 검증을 계속 분리한다.
@@ -230,7 +230,7 @@ gas benchmark, direct-solvent 진단과 paper absolute-potential 검증을 계�
 
 **이유:** 이전에는 결과 JSON을 열지 않으면 custom SMD 설정을 로그에서 확인하기 어려웠고, stage 2 PCM energy와 downstream SMD energy가 섞일 위험이 있었다.
 
-당시 root schema-v1 entrypoint도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 이 legacy entrypoint는 이후 direct-solvation branch 정리 과정에서 제거했다. 현재 조성 독립 retry 계산은 `run_direct_solvation_pipeline.py`, LiECn compatibility 실행은 `run_liec_n_pcm.sh`, 별도 phase 진단은 `run_redox_pipeline_v2.py`를 사용한다.
+당시 root schema-v1 entrypoint도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 이 legacy entrypoint는 이후 direct-solvation branch 정리 과정에서 제거했다. 현재 조성 독립 retry 계산은 `scripts/run_direct_solvation_pipeline.py`, LiECn compatibility 실행은 `run_liec_n_pcm.sh`, 별도 phase 진단은 `scripts/run_redox_pipeline_v2.py`를 사용한다.
 
 ## 2026-08-15 — cross-stage solvent mismatch를 hard failure로 변경
 
@@ -242,11 +242,11 @@ gas benchmark, direct-solvent 진단과 paper absolute-potential 검증을 계�
 
 **당시 결정:** frequency, RRHO/qRRHO, conformer ensemble, 기준전극 보정은 필수 future stage로 명시하지만 schema-v1 계산 결과에 적용되었다고 표시하지 않는다.
 
-**당시 존재한 것:** `redox_thermo.py`의 1 atm→1 M 수식, 이미 주어진 conformer free energy의 log-sum-exp, imaginary-frequency triage unit helper.
+**당시 존재한 것:** `scripts/redox_thermo.py`의 1 atm→1 M 수식, 이미 주어진 conformer free energy의 log-sum-exp, imaginary-frequency triage unit helper.
 
 **후속 상태:** schema-v2에는 gas/PCM/SMD Hessian/frequency, RRHO/qRRHO evaluator와
 PCM/SMD용 필수 absolute-reference profile calibration이 구현되었다.
-`prepare_liec_n_conformers.py`는 사용자가 지정한 LiECn seed를 manifest로 준비할 뿐
+`scripts/prepare_liec_n_conformers.py`는 사용자가 지정한 LiECn seed를 manifest로 준비할 뿐
 production conformer search/dedup 또는 Boltzmann state ensemble을 수행하지 않는다.
 Generic collector의 sampled-minimum 선택도 ensemble이 아니다. FeCp 계산 cycle은
 구현되지 않았다.

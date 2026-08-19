@@ -42,7 +42,7 @@ set -euo pipefail
 #   MAX_CENTER_GRADIENT_AU=3.0e-4 MAX_HESSIAN_ANTISYMMETRY=1.0e-5
 #   CUDA_COMPAT=/usr/local/cuda-12.8/compat       # set empty to disable; same default as run_redox_pipeline.py
 #   MAX_PARALLEL=1                                 # simultaneous GPU jobs; raise only when resources allow
-#   FORCE=1                                        # default: regenerate inputs and recompute all stages/caches
+#   FORCE=0                                        # default: strict-current resume/skip
 #   ONLY_TAGS="LiEC3_conf01_... LiEC4_conf03_..." # exact-tag allowlist; blank runs all jobs
 #   RETRY_ENGINE=handler                            # generic typed handler (default); legacy for A/B
 
