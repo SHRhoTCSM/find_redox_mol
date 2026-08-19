@@ -352,6 +352,9 @@ def test_terminal_retry_outcome_blocks_a_stale_canonical_success(tmp_path: Path)
     assert row["status"] == "failed"
     assert row["stage4_status"] == "exhausted"
     assert row["target_electronic_hartree"] is None
+    assert row["electronic_provenance_error"] == (
+        "stage4_terminal_or_policy_status_exhausted"
+    )
     assert row["failure_kind"] == "exhausted"
     assert row["terminal_stage_outcomes"]["4"]["source"] == "immutable_retry_state"
     assert "electronic" not in result["case_minima"][0]["models"]
@@ -433,6 +436,9 @@ def test_electronic_state_policy_revalidates_fresh_radical_artifacts(
     assert rejected["status"] == "failed"
     assert rejected["stage4_status"] == "electronic_state_rejected"
     assert rejected["target_electronic_hartree"] is None
+    assert rejected["electronic_provenance_error"] == (
+        "stage4_terminal_or_policy_status_electronic_state_rejected"
+    )
     assert rejected["electronic_state_policy_validation"]["dominant_fragment_id"] == "li1"
 
 
@@ -620,6 +626,7 @@ def test_stage2_must_bind_exact_selected_stage1(tmp_path: Path) -> None:
     assert row["status"] == "failed"
     assert row["stage2_status"] == "stale_upstream"
     assert row["stage2_provenance_error"] == "stage2_stage1_hash_mismatch"
+    assert row["electronic_provenance_error"] == "stage2_stage1_hash_mismatch"
     assert row["stage5_status"] == "stale_upstream"
     assert row["reference_electronic_hartree"] is None
     assert row["target_electronic_hartree"] is None

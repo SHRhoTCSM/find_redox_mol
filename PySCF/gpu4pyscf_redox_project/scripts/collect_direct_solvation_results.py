@@ -1281,9 +1281,14 @@ def collect_job(
         reference = None
         target = None
         electronic_contract = None
-        electronic_error = (
-            f"stage{failed_stage}_terminal_or_policy_status_{failed_status}"
-        )
+        # A concrete chain-validation error is more actionable than the generic
+        # status it causes (for example, stale_upstream after a hash mismatch).
+        # Terminal retry and electronic-state policy outcomes still gate an
+        # otherwise valid pair because those paths leave this error unset.
+        if electronic_error is None:
+            electronic_error = (
+                f"stage{failed_stage}_terminal_or_policy_status_{failed_status}"
+            )
         if expect_stage5 and diagnostics[5]["status"] == "success":
             stage5_provenance_error = f"stage5_{electronic_error}"
             diagnostics[5]["status"] = "stale_upstream"
