@@ -46,6 +46,88 @@ def _write_result(path: Path, tag: str) -> None:
     path.write_text(json.dumps({"tag": tag, "status": "success"}), encoding="utf-8")
 
 
+def _write_authenticated_chain(
+    root: Path, tag: str, direction: str = "reduction"
+) -> dict[str, Path]:
+    xyz_path = root / "input.xyz"
+    stage1_path = root / "results_stage1" / "json" / f"{tag}.opt_q.json"
+    stage2_path = root / "results_stage2" / "json" / f"{tag}.frontier_q.json"
+    stage4_path = (
+        root
+        / "results_stage4"
+        / direction
+        / "json"
+        / f"{tag}.adiabatic_{direction}.json"
+    )
+    stage5_path = (
+        root
+        / "results_stage5"
+        / direction
+        / "json"
+        / f"{tag}.direct_solution_{direction}.json"
+    )
+    xyz_path.parent.mkdir(parents=True, exist_ok=True)
+    xyz_path.write_text("1\nfixture\nLi 0 0 0\n", encoding="utf-8")
+    stage1_path.parent.mkdir(parents=True, exist_ok=True)
+    stage1_path.write_text(
+        json.dumps(
+            {
+                "stage": "stage1_optimize_reference_q",
+                "status": "success",
+                "tag": tag,
+                "input_xyz_path": str(xyz_path),
+                "input_xyz_sha256": collect._file_sha256(xyz_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    stage2_path.parent.mkdir(parents=True, exist_ok=True)
+    stage2_path.write_text(
+        json.dumps(
+            {
+                "stage": "stage2_frontier_screen_q",
+                "status": "success",
+                "tag": tag,
+                "input_opt_json": str(stage1_path),
+                "input_opt_json_sha256": collect._file_sha256(stage1_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    stage4_path.parent.mkdir(parents=True, exist_ok=True)
+    stage4_path.write_text(
+        json.dumps(
+            {
+                "stage": "stage4_adiabatic_relaxation",
+                "status": "success",
+                "tag": tag,
+                "direction": direction,
+                "input_frontier_json": str(stage2_path),
+                "input_frontier_json_sha256": collect._file_sha256(stage2_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    stage5_path.parent.mkdir(parents=True, exist_ok=True)
+    stage5_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "stage": "stage5_direct_solution_thermochemistry",
+                "status": "success",
+                "tag": tag,
+                "direction": direction,
+                "input_frontier_json": str(stage2_path),
+                "input_frontier_json_sha256": collect._file_sha256(stage2_path),
+                "input_adiabatic_json": str(stage4_path),
+                "input_adiabatic_json_sha256": collect._file_sha256(stage4_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {1: stage1_path, 2: stage2_path, 4: stage4_path, 5: stage5_path}
+
+
 def _write_stage_result(
     job_root: Path,
     stage: str,
@@ -271,6 +353,85 @@ def test_finds_all_multiconformer_results_and_legacy_layout(tmp_path: Path) -> N
     }
 
 
+def test_finds_generic_handler_result_and_prefers_active_frequency_branch(
+    tmp_path: Path,
+) -> None:
+    tag = "LiEC2_conf01_source"
+    manifest_path = tmp_path / "prepared_inputs" / "manifest.json"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "n": 2,
+                        "conformer_index": 1,
+                        "tag": tag,
+                        "case_id": "LiEC2",
+                        "conformer_id": "conf01",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_root = tmp_path / "jobs" / tag
+    canonical = (
+        job_root
+        / "results_stage5"
+        / "reduction"
+        / "json"
+        / f"{tag}.direct_solution_reduction.json"
+    )
+    branch = job_root / "frequency_recovery" / "reduction" / "mode_0000_plus"
+    selected_paths = _write_authenticated_chain(branch, tag)
+    selected = selected_paths[5]
+    _write_result(canonical, tag)
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "selection_policy": "lowest_state_free_energy_among_positive_frequency_plus_minus_branches",
+                "both_signs_succeeded": False,
+                "partial_sign_success": True,
+                "minimum_not_guaranteed": True,
+                "sign_outcomes": {
+                    "plus": {"status": "success"},
+                    "minus": {"status": "failed"},
+                },
+                "stage_result_paths": {
+                    str(stage): str(path) for stage, path in selected_paths.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in selected_paths.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    matches = collect._find_stage5_jsons(tmp_path, 2, "reduction")
+    assert matches == [selected.resolve()]
+    safety = collect._authenticated_active_pointer_safety(
+        job_root, tag, "reduction"
+    )
+    assert safety["partial_sign_success"] is True
+    assert safety["minimum_not_guaranteed"] is True
+    assert safety["sign_outcomes"]["minus"]["status"] == "failed"
+    expected = collect._expected_jobs_by_n(tmp_path)[2][tag]
+    assert collect._job_root_for_result(tmp_path, 2, expected, selected) == job_root.resolve()
+
+    pointer_payload = json.loads(pointer.read_text(encoding="utf-8"))
+    pointer_payload["stage_result_sha256"]["2"] = "0" * 64
+    pointer.write_text(json.dumps(pointer_payload), encoding="utf-8")
+    assert collect._find_stage5_jsons(tmp_path, 2, "reduction") == [canonical.resolve()]
+
+
 def test_current_manifest_exposes_expected_tags_by_n(tmp_path: Path) -> None:
     manifest = {
         "jobs": [
@@ -287,6 +448,73 @@ def test_current_manifest_exposes_expected_tags_by_n(tmp_path: Path) -> None:
     assert set(expected) == {1, 2, 3, 4}
     assert expected[4] == {"LiEC4_conf01", "LiEC4_conf02", "LiEC4_conf03"}
     assert collect._conformer_label_from_tag("LiEC4_conf03_source") == "conf03"
+
+
+def test_pending_common_reference_pointer_hides_stale_stage5(tmp_path: Path) -> None:
+    tag = "LiEC2_conf01_source"
+    manifest_path = tmp_path / "prepared_inputs" / "manifest.json"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "n": 2,
+                        "conformer_index": 1,
+                        "tag": tag,
+                        "case_id": "LiEC2",
+                        "conformer_id": "conf01",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    job_root = tmp_path / "jobs" / tag
+    branch = job_root / "frequency_recovery" / "old_reference"
+    selected_paths = _write_authenticated_chain(branch, tag)
+    pointer_path = job_root / "pipeline" / "active_paths.reduction.json"
+    pointer_path.parent.mkdir(parents=True)
+    pointer_path.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "selection_policy": "new_common_reference_pending_direction_recompute",
+                "stage_result_paths": {
+                    str(stage): str(path) for stage, path in selected_paths.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in selected_paths.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert collect._active_pointer_pending_direction_recompute(
+        job_root, tag, "reduction"
+    )
+    assert collect._find_stage5_jsons(tmp_path, 2, "reduction") == []
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer["downstream_paths_sanitized"] = True
+    pointer["stage_result_sha256"] = {
+        stage: checksum
+        for stage, checksum in pointer["stage_result_sha256"].items()
+        if stage in {"1", "2"}
+    }
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+    assert collect._active_pointer_pending_direction_recompute(
+        job_root, tag, "reduction"
+    )
+
+    pointer["stage_result_sha256"]["2"] = "0" * 64
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+    assert not collect._active_pointer_pending_direction_recompute(
+        job_root, tag, "reduction"
+    )
 
 
 def test_manifest_join_keeps_a_missing_conformer_visible(tmp_path: Path) -> None:
@@ -336,6 +564,57 @@ def _successful_result(tag: str, reference: float, target: float) -> dict:
     }
 
 
+def test_stage5_row_observables_rejects_corrupt_success_fail_soft() -> None:
+    valid = _successful_result("conf01", -10.0, -10.1)
+    valid["reference_electrode_calibration"][
+        "electrode_potential_V_by_model"
+    ] = {"rrho": 0.2, "qrrho": 0.3}
+    observed = collect._stage5_row_observables(valid, "conf01")
+    assert observed["computed_V_vs_Li_rrho"] == 0.2
+    assert observed["computed_V_vs_Li_qrrho"] == 0.3
+    assert math.isfinite(observed["computed_V_vs_Li_electronic"])
+
+    corruptions = []
+    missing_calibration = _successful_result("missing", -10.0, -10.1)
+    del missing_calibration["reference_electrode_calibration"]
+    corruptions.append(missing_calibration)
+    nonnumeric_energy = _successful_result("energy", -10.0, -10.1)
+    nonnumeric_energy["high_level_target_energy_hartree"] = "not-a-number"
+    corruptions.append(nonnumeric_energy)
+    nonfinite_potential = _successful_result("potential", -10.0, -10.1)
+    nonfinite_potential["reference_electrode_calibration"][
+        "electrode_potential_V_by_model"
+    ] = {"rrho": float("nan")}
+    corruptions.append(nonfinite_potential)
+    invalid_electron_count = _successful_result("electrons", -10.0, -10.1)
+    invalid_electron_count["reference_electrode_calibration"]["electron_count"] = 0
+    corruptions.append(invalid_electron_count)
+    missing_requested_thermal = _successful_result("missing-thermal", -10.0, -10.1)
+    missing_requested_thermal["thermal_model"] = "both"
+    del missing_requested_thermal["state_gibbs_components"]["qrrho"]
+    corruptions.append(missing_requested_thermal)
+    nonfinite_thermal = _successful_result("nan-thermal", -10.0, -10.1)
+    nonfinite_thermal["thermal_model"] = "rrho"
+    nonfinite_thermal["state_gibbs_components"]["rrho"][
+        "target_gibbs_hartree"
+    ] = float("nan")
+    corruptions.append(nonfinite_thermal)
+    malformed_present_thermal = _successful_result("bad-present-thermal", -10.0, -10.1)
+    malformed_present_thermal["thermal_model"] = "rrho"
+    malformed_present_thermal["state_gibbs_components"]["qrrho"][
+        "reference_gibbs_hartree"
+    ] = None
+    corruptions.append(malformed_present_thermal)
+
+    for data in corruptions:
+        try:
+            collect._stage5_row_observables(data, str(data["tag"]))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"corrupt successful result was accepted: {data['tag']}")
+
+
 def test_sampled_state_minima_selects_charge_states_independently() -> None:
     # conf02 is the lowest reference, while conf01 is the lowest target.
     results = [
@@ -366,6 +645,30 @@ def test_sampled_state_minima_accepts_single_thermal_model() -> None:
     assert "rrho" in summary["models"]
     assert "qrrho" not in summary["models"]
     assert "computed_V_vs_Li_qrrho" not in summary
+
+
+def test_one_sign_frequency_recovery_marks_sampled_minimum_not_guaranteed() -> None:
+    data = _successful_result("conf01", -10.0, -10.1)
+    data["_collector_frequency_recovery"] = {
+        "partial_sign_success": True,
+        "minimum_not_guaranteed": True,
+        "sign_outcomes": {
+            "plus": {"status": "success"},
+            "minus": {"status": "failed"},
+        },
+    }
+
+    summary = collect._sampled_state_minima(1, [("conf01", data)], 1, None)
+
+    assert summary["status"] == "success"
+    assert summary["sampled_minimum_not_guaranteed"] is True
+    assert summary["frequency_recovery_minimum_not_guaranteed"] is True
+    assert summary["incomplete_frequency_recovery_tags"] == ["conf01"]
+    assert summary["partial_sign_frequency_recovery_tags"] == ["conf01"]
+    assert summary["frequency_recovery_sign_outcomes_by_tag"]["conf01"][
+        "minus"
+    ]["status"] == "failed"
+    assert summary["warning"] == "sampled_minimum_not_guaranteed"
 
 
 def test_collects_radical_assignment_and_visualization_paths(tmp_path: Path) -> None:
@@ -663,17 +966,23 @@ def test_stage5_upstream_validation_rejects_changed_or_failed_stage4(
 ) -> None:
     tag = "LiEC4_conf01"
     xyz_path = tmp_path / "input.xyz"
+    metadata_path = tmp_path / "input.metadata.json"
     opt_path = tmp_path / "opt.json"
     frontier_path = tmp_path / "frontier.json"
     adiabatic_path = tmp_path / "adiabatic.json"
     stage5_path = tmp_path / "stage5.json"
     xyz_path.write_text("1\nfixture\nLi 0 0 0\n", encoding="utf-8")
+    metadata_path.write_text(
+        json.dumps({"tag": tag, "xyz_path": str(xyz_path)}), encoding="utf-8"
+    )
     opt_path.write_text(
         json.dumps(
             {
                 "stage": "stage1_optimize_reference_q",
                 "status": "success",
                 "tag": tag,
+                "input_metadata_json": str(metadata_path),
+                "input_metadata_sha256": collect._file_sha256(metadata_path),
                 "input_xyz_path": str(xyz_path),
                 "input_xyz_sha256": collect._file_sha256(xyz_path),
             }
@@ -723,13 +1032,47 @@ def test_stage5_upstream_validation_rejects_changed_or_failed_stage4(
     )
     assert valid is True
     assert reason is None
+    expected_job = {
+        "metadata_json": str(metadata_path),
+        "metadata_sha256": collect._file_sha256(metadata_path),
+        "xyz_path": str(xyz_path),
+        "xyz_sha256": collect._file_sha256(xyz_path),
+    }
+    valid, reason = collect._validate_stage5_upstreams(
+        stage5_data,
+        stage5_path,
+        tag=tag,
+        direction="reduction",
+        expected_job=expected_job,
+    )
+    assert valid is True
+    assert reason is None
+
+    original_metadata = metadata_path.read_text(encoding="utf-8")
+    metadata_path.write_text(original_metadata + "\n", encoding="utf-8")
+    valid, reason = collect._validate_stage5_upstreams(
+        stage5_data,
+        stage5_path,
+        tag=tag,
+        direction="reduction",
+        expected_job=expected_job,
+    )
+    assert valid is False
+    assert "prepared manifest metadata SHA256" in str(reason)
+    metadata_path.write_text(original_metadata, encoding="utf-8")
 
     xyz_path.write_text("1\nchanged fixture\nLi 1 0 0\n", encoding="utf-8")
     valid, reason = collect._validate_stage5_upstreams(
-        stage5_data, stage5_path, tag=tag, direction="reduction"
+        stage5_data,
+        stage5_path,
+        tag=tag,
+        direction="reduction",
+        expected_job=expected_job,
     )
     assert valid is False
-    assert "stage1 input XYZ SHA256 mismatch" in str(reason)
+    assert "prepared manifest XYZ SHA256" in str(reason) or (
+        "stage1 input XYZ SHA256 mismatch" in str(reason)
+    )
     xyz_path.write_text("1\nfixture\nLi 0 0 0\n", encoding="utf-8")
 
     # Simulate FORCE rerun changing/failing stage 4 while an old successful

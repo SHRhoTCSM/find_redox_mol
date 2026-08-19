@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from direct_solvation_recovery import validate_frequency_recovery_seed
 from radical_analysis import analyze_converged_radical
 from redox_common import (
     GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION,
@@ -77,10 +78,15 @@ def adiabatic_relaxation(
     restart_checkpoint_json: Optional[str] = None,
     optimizer_trust: Optional[float] = None,
     optimizer_tmax: Optional[float] = None,
+    optimizer_coordinate_system: Optional[str] = None,
     protocol_initial_maxsteps: Optional[int] = None,
     geometry_attempt_id: Optional[str] = None,
     retry_generation_id: Optional[str] = None,
     allow_legacy_retry_checkpoint: bool = False,
+    initial_guess: Optional[str] = None,
+    frequency_recovery_diagnostic_json: Optional[str] = None,
+    frequency_recovery_seed_xyz: Optional[str] = None,
+    frequency_recovery_parent_json: Optional[str] = None,
 ) -> Dict[str, Any]:
     if direction not in {"reduction", "oxidation"}:
         raise ValueError("direction must be 'reduction' or 'oxidation'")
@@ -88,6 +94,8 @@ def adiabatic_relaxation(
         raise ValueError("opt_level must be 'low' or 'high'")
     if initial_geometry not in {"stage1_optimized", "raw_input"}:
         raise ValueError("initial_geometry must be 'stage1_optimized' or 'raw_input'")
+    if initial_guess not in {None, "minao", "atom", "huckel", "hcore", "1e", "sap"}:
+        raise ValueError("Unsupported target-state initial guess")
 
     started_at = time.time()
     frontier_result = load_json(frontier_json)
@@ -213,11 +221,67 @@ def adiabatic_relaxation(
 
         start_elems = list(elems)
         start_xyz = np.asarray(xyz, dtype=float)
+        frequency_recovery_values = (
+            frequency_recovery_diagnostic_json,
+            frequency_recovery_seed_xyz,
+            frequency_recovery_parent_json,
+        )
+        if any(value is not None for value in frequency_recovery_values) and not all(
+            value is not None for value in frequency_recovery_values
+        ):
+            raise ValueError(
+                "Frequency recovery requires diagnostic JSON, seed XYZ, and parent JSON"
+            )
+        if all(value is not None for value in frequency_recovery_values) and (
+            restart_xyz is not None or restart_checkpoint_json is not None
+        ):
+            raise ValueError(
+                "Frequency recovery and failed-geometry checkpoint restart are mutually exclusive"
+            )
         if (restart_xyz is None) != (restart_checkpoint_json is None):
             raise ValueError(
                 "--restart-xyz and --restart-checkpoint-json must be provided together"
             )
-        if restart_xyz is not None and restart_checkpoint_json is not None:
+        if all(value is not None for value in frequency_recovery_values):
+            assert frequency_recovery_diagnostic_json is not None
+            assert frequency_recovery_seed_xyz is not None
+            assert frequency_recovery_parent_json is not None
+            parent = load_json(frequency_recovery_parent_json)
+            if parent.get("input_frontier_json_sha256") != file_sha256(frontier_json):
+                raise RuntimeError("Frequency recovery parent frontier input changed")
+            parent_geometry_hash = str(parent.get("relaxed_geometry_sha256") or "")
+            start_elems, restart_coords, recovery_record = (
+                validate_frequency_recovery_seed(
+                    diagnostic_json=frequency_recovery_diagnostic_json,
+                    seed_xyz=frequency_recovery_seed_xyz,
+                    parent_result_json=frequency_recovery_parent_json,
+                    expected_parent_stage=STAGE_NAME,
+                    expected_tag=tag,
+                    expected_state_label=state_key,
+                    expected_state=target_state,
+                    expected_geometry_sha256=parent_geometry_hash,
+                    expected_method_signature=settings_signature(optimization_method),
+                    expected_device=device,
+                    expected_direction=direction,
+                )
+            )
+            start_xyz = np.asarray(restart_coords, dtype=float)
+            if list(start_elems) != list(elems) or start_xyz.shape != np.asarray(xyz).shape:
+                raise RuntimeError("Frequency recovery seed atom ordering mismatch")
+            retry_start = {
+                **recovery_record,
+                "retry_generation_id": retry_generation_id,
+                "geometry_attempt_id": geometry_attempt_id,
+                "current_attempt_maxsteps": int(
+                    optimization_settings.get("max_geometry_steps", 200)
+                ),
+                "protocol_initial_maxsteps": int(
+                    protocol_initial_maxsteps
+                    if protocol_initial_maxsteps is not None
+                    else optimization_settings.get("max_geometry_steps", 200)
+                ),
+            }
+        elif restart_xyz is not None and restart_checkpoint_json is not None:
             checkpoint = load_json(restart_checkpoint_json)
             restart_path = Path(restart_xyz).expanduser().resolve()
             checkpoint_path = Path(restart_checkpoint_json).expanduser().resolve()
@@ -355,6 +419,8 @@ def adiabatic_relaxation(
             pcm_eps=optimization_method.get("pcm_eps"),
             pcm_lebedev_order=optimization_method.get("pcm_lebedev_order"),
         )
+        if initial_guess is not None:
+            mf_target_opt.init_guess = str(initial_guess)
         callback = (
             make_trajectory_callback(
                 trajectory_path, tag, geometry_attempt_id=geometry_attempt_id
@@ -371,6 +437,7 @@ def adiabatic_relaxation(
                 for key, value in {
                     "trust": optimizer_trust,
                     "tmax": optimizer_tmax,
+                    "coordsys": optimizer_coordinate_system,
                 }.items()
                 if value is not None
             },
@@ -411,6 +478,8 @@ def adiabatic_relaxation(
             pcm_eps=final_settings.get("pcm_eps"),
             pcm_lebedev_order=final_settings.get("pcm_lebedev_order"),
         )
+        if initial_guess is not None:
+            mf_sp.init_guess = str(initial_guess)
         target_energy, scf_summary = run_scf_with_retry(mf_sp)
         if not bool(getattr(mf_sp, "converged", False)):
             raise RuntimeError(
@@ -547,6 +616,7 @@ def adiabatic_relaxation(
                 else "implicit_solution_relaxation_and_electronic_energy"
             ),
             "scf": scf_summary,
+            "target_initial_guess": initial_guess or "backend_default",
             "spin_square": spin_square_summary(mf_sp),
             "radical_analysis_requested": bool(save_radical_analysis),
             "radical_analysis": radical_analysis_summary,
@@ -592,6 +662,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--opt-level", choices=["low", "high"], default="low")
     parser.add_argument("--charge", type=int, default=None)
     parser.add_argument("--spin", type=int, default=None, help="Override target spin=2S")
+    parser.add_argument(
+        "--target-initial-guess",
+        choices=("minao", "atom", "huckel", "hcore", "1e", "sap"),
+        default=None,
+        help="Bounded ElectronicStateHandler fallback; final state validation remains mandatory.",
+    )
     parser.add_argument("--maxsteps", type=int, default=None)
     parser.add_argument(
         "--restart-xyz",
@@ -606,6 +682,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--optimizer-trust", type=float, default=None)
     parser.add_argument("--optimizer-tmax", type=float, default=None)
     parser.add_argument(
+        "--optimizer-coordinate-system",
+        choices=("tric", "cart"),
+        default=None,
+        help="geomeTRIC coordinate system; cart is a retry fallback for internal-coordinate failures.",
+    )
+    parser.add_argument(
         "--geometry-attempt-id",
         default=None,
         help="Unique ID for binding failure/trajectory artifacts to this invocation.",
@@ -619,6 +701,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-legacy-retry-checkpoint",
         action="store_true",
         help="Explicitly admit a legacy checkpoint without strict identity fields.",
+    )
+    parser.add_argument(
+        "--frequency-recovery-diagnostic-json",
+        default=None,
+        help="Authenticated Stage-5 non-positive-frequency diagnostic JSON.",
+    )
+    parser.add_argument(
+        "--frequency-recovery-seed-xyz",
+        default=None,
+        help="One displaced seed listed in --frequency-recovery-diagnostic-json.",
+    )
+    parser.add_argument(
+        "--frequency-recovery-parent-json",
+        default=None,
+        help="Immutable successful Stage-4 result whose target minimum produced the Hessian.",
     )
     parser.add_argument(
         "--protocol-initial-maxsteps",
@@ -677,6 +774,7 @@ def main() -> None:
         opt_level=args.opt_level,
         charge_override=args.charge,
         spin_override=args.spin,
+        initial_guess=args.target_initial_guess,
         maxsteps=args.maxsteps,
         initial_geometry=args.initial_geometry,
         solvent_model=args.solvent_model,
@@ -697,10 +795,14 @@ def main() -> None:
         restart_checkpoint_json=args.restart_checkpoint_json,
         optimizer_trust=args.optimizer_trust,
         optimizer_tmax=args.optimizer_tmax,
+        optimizer_coordinate_system=args.optimizer_coordinate_system,
         protocol_initial_maxsteps=args.protocol_initial_maxsteps,
         geometry_attempt_id=args.geometry_attempt_id,
         retry_generation_id=args.retry_generation_id,
         allow_legacy_retry_checkpoint=args.allow_legacy_retry_checkpoint,
+        frequency_recovery_diagnostic_json=args.frequency_recovery_diagnostic_json,
+        frequency_recovery_seed_xyz=args.frequency_recovery_seed_xyz,
+        frequency_recovery_parent_json=args.frequency_recovery_parent_json,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

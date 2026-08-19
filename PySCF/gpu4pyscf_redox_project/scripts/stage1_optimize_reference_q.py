@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from direct_solvation_recovery import validate_frequency_recovery_seed
 from redox_common import (
     GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION,
     GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION,
@@ -59,10 +60,14 @@ def optimize_reference_q(
     restart_checkpoint_json: Optional[str] = None,
     optimizer_trust: Optional[float] = None,
     optimizer_tmax: Optional[float] = None,
+    optimizer_coordinate_system: Optional[str] = None,
     protocol_initial_maxsteps: Optional[int] = None,
     geometry_attempt_id: Optional[str] = None,
     retry_generation_id: Optional[str] = None,
     allow_legacy_retry_checkpoint: bool = False,
+    frequency_recovery_diagnostic_json: Optional[str] = None,
+    frequency_recovery_seed_xyz: Optional[str] = None,
+    frequency_recovery_parent_json: Optional[str] = None,
 ) -> Dict[str, Any]:
     started_at = time.time()
     raw_metadata = load_json(metadata_json)
@@ -114,11 +119,64 @@ def optimize_reference_q(
         }
         start_elems = list(elems)
         start_xyz = np.asarray(xyz, dtype=float)
+        frequency_recovery_values = (
+            frequency_recovery_diagnostic_json,
+            frequency_recovery_seed_xyz,
+            frequency_recovery_parent_json,
+        )
+        if any(value is not None for value in frequency_recovery_values) and not all(
+            value is not None for value in frequency_recovery_values
+        ):
+            raise ValueError(
+                "Frequency recovery requires diagnostic JSON, seed XYZ, and parent JSON"
+            )
+        if all(value is not None for value in frequency_recovery_values) and (
+            restart_xyz is not None or restart_checkpoint_json is not None
+        ):
+            raise ValueError(
+                "Frequency recovery and failed-geometry checkpoint restart are mutually exclusive"
+            )
         if (restart_xyz is None) != (restart_checkpoint_json is None):
             raise ValueError(
                 "--restart-xyz and --restart-checkpoint-json must be provided together"
             )
-        if restart_xyz is not None and restart_checkpoint_json is not None:
+        if all(value is not None for value in frequency_recovery_values):
+            assert frequency_recovery_diagnostic_json is not None
+            assert frequency_recovery_seed_xyz is not None
+            assert frequency_recovery_parent_json is not None
+            parent = load_json(frequency_recovery_parent_json)
+            if parent.get("input_metadata_sha256") != file_sha256(metadata_json):
+                raise RuntimeError("Frequency recovery parent metadata changed")
+            parent_geometry_hash = str(parent.get("geometry_sha256") or "")
+            start_elems, restart_coords, recovery_record = (
+                validate_frequency_recovery_seed(
+                    diagnostic_json=frequency_recovery_diagnostic_json,
+                    seed_xyz=frequency_recovery_seed_xyz,
+                    parent_result_json=frequency_recovery_parent_json,
+                    expected_parent_stage="stage1_optimize_reference_q",
+                    expected_tag=tag,
+                    expected_state_label="reference_q",
+                    expected_state=reference_state,
+                    expected_geometry_sha256=parent_geometry_hash,
+                    expected_method_signature=settings_signature(method),
+                    expected_device=device,
+                )
+            )
+            start_xyz = np.asarray(restart_coords, dtype=float)
+            if list(start_elems) != elems or start_xyz.shape != xyz.shape:
+                raise RuntimeError("Frequency recovery seed atom ordering mismatch")
+            retry_start = {
+                **recovery_record,
+                "retry_generation_id": retry_generation_id,
+                "geometry_attempt_id": geometry_attempt_id,
+                "current_attempt_maxsteps": int(settings["max_geometry_steps"]),
+                "protocol_initial_maxsteps": int(
+                    protocol_initial_maxsteps
+                    if protocol_initial_maxsteps is not None
+                    else settings["max_geometry_steps"]
+                ),
+            }
+        elif restart_xyz is not None and restart_checkpoint_json is not None:
             checkpoint = load_json(restart_checkpoint_json)
             restart_path = Path(restart_xyz).expanduser().resolve()
             checkpoint_path = Path(restart_checkpoint_json).expanduser().resolve()
@@ -261,6 +319,7 @@ def optimize_reference_q(
                 for key, value in {
                     "trust": optimizer_trust,
                     "tmax": optimizer_tmax,
+                    "coordsys": optimizer_coordinate_system,
                 }.items()
                 if value is not None
             },
@@ -358,6 +417,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--optimizer-trust", type=float, default=None)
     parser.add_argument("--optimizer-tmax", type=float, default=None)
     parser.add_argument(
+        "--optimizer-coordinate-system",
+        choices=("tric", "cart"),
+        default=None,
+        help="geomeTRIC coordinate system; cart is a retry fallback for internal-coordinate failures.",
+    )
+    parser.add_argument(
         "--geometry-attempt-id",
         default=None,
         help="Unique ID for binding failure/trajectory artifacts to this invocation.",
@@ -371,6 +436,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-legacy-retry-checkpoint",
         action="store_true",
         help="Explicitly admit a legacy checkpoint without strict identity fields.",
+    )
+    parser.add_argument(
+        "--frequency-recovery-diagnostic-json",
+        default=None,
+        help="Authenticated Stage-5 non-positive-frequency diagnostic JSON.",
+    )
+    parser.add_argument(
+        "--frequency-recovery-seed-xyz",
+        default=None,
+        help="One displaced seed listed in --frequency-recovery-diagnostic-json.",
+    )
+    parser.add_argument(
+        "--frequency-recovery-parent-json",
+        default=None,
+        help="Immutable successful Stage-1 result whose minimum produced the Hessian.",
     )
     parser.add_argument(
         "--protocol-initial-maxsteps",
@@ -444,10 +524,14 @@ def main() -> None:
         restart_checkpoint_json=args.restart_checkpoint_json,
         optimizer_trust=args.optimizer_trust,
         optimizer_tmax=args.optimizer_tmax,
+        optimizer_coordinate_system=args.optimizer_coordinate_system,
         protocol_initial_maxsteps=args.protocol_initial_maxsteps,
         geometry_attempt_id=args.geometry_attempt_id,
         retry_generation_id=args.retry_generation_id,
         allow_legacy_retry_checkpoint=args.allow_legacy_retry_checkpoint,
+        frequency_recovery_diagnostic_json=args.frequency_recovery_diagnostic_json,
+        frequency_recovery_seed_xyz=args.frequency_recovery_seed_xyz,
+        frequency_recovery_parent_json=args.frequency_recovery_parent_json,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

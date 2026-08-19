@@ -1,5 +1,12 @@
 # Geometry optimization 자동 retry 정책
 
+> 이 문서는 `RETRY_ENGINE=legacy`의 geometry 전용 checkpoint 구현을 설명한다.
+> `direct_solvation_retry_policy` branch의 기본 `RETRY_ENGINE=handler`는 이 safe-frame
+> 로직을 correction adapter로 재사용하면서 SCF, electronic state, coordinate,
+> Hessian, frequency, PCM, OOM, preemption, artifact/provenance handler까지 확장한다.
+> 새 실행의 authoritative 계약은
+> [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)를 따른다.
+
 이 문서는 `run_liec_n_pcm.sh`의 stage1/reference 및 stage4/target geometry
 optimization이 실패했을 때 적용되는 checkpoint/retry 동작을 정의한다.
 

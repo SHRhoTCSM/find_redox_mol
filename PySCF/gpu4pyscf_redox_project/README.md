@@ -427,6 +427,13 @@ root `03.run_dft_pyscf.sh`는 `STAGES`, `ADIABATIC_MODE`, `ADIABATIC_OPT_LEVEL`,
 
 ## Schema-v2 direct-solvent pipeline
 
+조성 독립적 manifest, MISPR/Custodian-style typed retry handlers, FORCE generation,
+GPU-aware parallel scheduling, Stage-4 in-process radical artifacts, automatic
+frequency-flattening reroute 및 generic collector는
+[direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)에 정리되어 있다.
+`run_liec_n_pcm.sh`는 이 generic runner의 Li+(EC)n input-preparation compatibility
+wrapper이며, 계산 stage와 retry handler 자체는 EC나 Li 조성을 가정하지 않는다.
+
 `scripts/run_redox_pipeline_v2.py` is the canonical entry point for the new
 stage numbering. The legacy driver and legacy stage-3/4/5 scripts are retained
 only for reproducibility and are not called by the v2 driver.

@@ -10,6 +10,67 @@ SCRIPT = Path(__file__).resolve().parents[2] / "run_liec_n_pcm.sh"
 
 
 @pytest.mark.unit
+def test_liec_runner_defaults_to_generic_handler_and_keeps_legacy_ab_mode() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+
+    assert 'RETRY_ENGINE="${RETRY_ENGINE:-handler}"' in text
+    assert 'if [[ "${RETRY_ENGINE}" == "handler" ]]' in text
+    assert "scripts/run_direct_solvation_pipeline.py" in text
+    assert '--manifest "${PREPARED_MANIFEST}"' in text
+    assert '--project-root "${PROJECT_ROOT}"' in text
+    assert 'exec "${PYTHON_BIN}" "${HANDLER_ARGS[@]}"' in text
+    assert "RETRY_ENGINE must be handler or legacy" in text
+    assert "run_one_conformer()" in text
+
+
+@pytest.mark.unit
+def test_liec_runner_maps_manifest_direction_and_handler_protocol() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+
+    assert '--direction "${DIRECTION}"' in text
+    for option in (
+        "--force",
+        "--max-parallel",
+        "--opt-xc",
+        "--opt-basis",
+        "--final-xc",
+        "--final-basis",
+        "--pcm-method",
+        "--pcm-eps",
+        "--pcm-lebedev-order",
+        "--maxsteps",
+        "--geometry-retry-steps",
+        "--geometry-retry-max",
+        "--geometry-trend-window",
+        "--thermal-model",
+        "--reference-profile-json",
+    ):
+        assert option in text
+    assert "HANDLER_ARGS+=(--run-stage3)" in text
+    assert "HANDLER_ARGS+=(--no-run-stage3)" in text
+    assert "HANDLER_ARGS+=(--run-stage5)" in text
+    assert "HANDLER_ARGS+=(--no-run-stage5)" in text
+    assert "HANDLER_ARGS+=(--radical-analysis)" in text
+    assert "HANDLER_ARGS+=(--no-radical-analysis)" in text
+    assert 'HANDLER_ARGS+=(--only-tags "${ONLY_TAG_LIST[@]}")' in text
+
+
+@pytest.mark.unit
+def test_liec_runner_maps_extreme_charge_and_handler_quality_controls() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+
+    assert 'ALLOW_EXTREME_CHARGE="${ALLOW_EXTREME_CHARGE:-0}"' in text
+    assert "ALLOW_EXTREME_CHARGE must be 0 or 1" in text
+    assert "EXTREME_CHARGE_ARGS+=(--allow-extreme-charge)" in text
+    assert 'HANDLER_ARGS+=(--allow-extreme-charge)' in text
+    assert text.count('"${EXTREME_CHARGE_ARGS[@]}"') == 2
+    assert '--max-center-gradient-au "${MAX_CENTER_GRADIENT_AU}"' in text
+    assert '--max-hessian-antisymmetry "${MAX_HESSIAN_ANTISYMMETRY}"' in text
+    assert '--gpu-utilization-threshold "${GPU_UTILIZATION_THRESHOLD}"' in text
+    assert '--gpu-poll-seconds "${GPU_POLL_SECONDS}"' in text
+
+
+@pytest.mark.unit
 def test_liec_runner_uses_shared_geometry_step_cap_for_both_relaxations() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
 

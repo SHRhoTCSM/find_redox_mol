@@ -1,5 +1,14 @@
 # Plan: Li+(EC)_n (n=1-4) IEF-PCM(33.6) direct-solution 디버깅
 
+> **2026-08-19 retry-policy branch:** `run_liec_n_pcm.sh`의 기본 실행기는
+> `RETRY_ENGINE=handler`이며, 조성 독립적인
+> `scripts/run_direct_solvation_pipeline.py`에 prepared manifest를 전달한다.
+> stage 결과는 `runs/liec_n_pcm/jobs/<tag>/`에 저장된다. 기존 shell retry는
+> `RETRY_ENGINE=legacy`로만 보존한다. typed handler, FORCE generation,
+> frequency flattening, GPU scheduling, generic collector 및 metadata 계약은
+> [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)가 authoritative
+> 문서다. 아래의 오래된 single-seed/n=5 조사 내용은 구현 계약이 아니라 이력이다.
+
 > **2026-08-18 현재 구현:** 아래의 초기 조사 기록 중 single-seed/n=5 설계는
 > 이력 보존용이며 더 이상 실행 계약이 아니다. `run_liec_n_pcm.sh`는 사용자가
 > 지정한 성공 stage-1 JSON 3개의 `input_xyz_path`에서 각각 n=1..4를 만들고,

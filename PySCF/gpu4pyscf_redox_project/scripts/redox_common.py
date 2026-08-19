@@ -439,13 +439,20 @@ def run_geometry_optimization(
     scf_gate = _SCFConvergenceGatedGradientScanner(mf)
     gated_method = _SCFConvergenceGatedMethod(mf, scf_gate)
     extra_options = dict(optimizer_options or {})
-    unsupported = set(extra_options) - {"trust", "tmax"}
+    unsupported = set(extra_options) - {"trust", "tmax", "coordsys"}
     if unsupported:
         raise ValueError(
             "Unsupported geometry optimizer option(s): "
             + ", ".join(sorted(str(value) for value in unsupported))
         )
-    for key, value in extra_options.items():
+    if "coordsys" in extra_options:
+        coordinate_system = str(extra_options["coordsys"]).strip().lower()
+        if coordinate_system not in {"tric", "cart"}:
+            raise ValueError("Geometry optimizer coordsys must be 'tric' or 'cart'")
+        extra_options["coordsys"] = coordinate_system
+    for key, value in list(extra_options.items()):
+        if key == "coordsys":
+            continue
         numeric = float(value)
         if not np.isfinite(numeric) or numeric <= 0.0:
             raise ValueError(f"Geometry optimizer option {key!r} must be positive")
@@ -496,6 +503,7 @@ def geometry_retry_method_signature(method: Mapping[str, Any]) -> str:
         "geometry_trend_window",
         "optimizer_trust",
         "optimizer_tmax",
+        "optimizer_coordinate_system",
     }
     physical = {key: value for key, value in method.items() if key not in excluded}
     return settings_signature(physical)
@@ -1081,18 +1089,39 @@ def normalize_fragment_indices(
 def normalize_metadata(
     metadata: Mapping[str, Any], metadata_path: os.PathLike[str] | str
 ) -> Dict[str, Any]:
-    xyz_value = _get_first(metadata, ["xyz_path", "file", "xyz"])
+    geometry = metadata.get("geometry")
+    geometry_mapping = geometry if isinstance(geometry, Mapping) else {}
+    xyz_value = _get_first(geometry_mapping, ["xyz_path", "file", "xyz"])
+    if xyz_value is None:
+        xyz_value = _get_first(metadata, ["xyz_path", "file", "xyz"])
     if not isinstance(xyz_value, str):
         raise ValueError("Metadata must provide an XYZ path in 'file', 'xyz_path', or 'xyz'.")
     xyz_path = resolve_path(xyz_value, metadata_path)
     elems, xyz = read_xyz(xyz_path)
 
-    q_value = _get_first(metadata, ["reference_charge", "cluster_charge", "charge"])
+    states = metadata.get("states")
+    states_mapping = states if isinstance(states, Mapping) else {}
+
+    def _state_from_aliases(*aliases: str) -> Mapping[str, Any]:
+        for alias in aliases:
+            value = states_mapping.get(alias)
+            if isinstance(value, Mapping):
+                return value
+        return {}
+
+    reference_raw = _state_from_aliases("reference", "reference_q")
+    if reference_raw:
+        q_value = reference_raw.get("charge")
+    else:
+        q_value = _get_first(metadata, ["reference_charge", "cluster_charge", "charge"])
     if q_value is None:
         raise ValueError("Metadata must provide reference charge Q in cluster_charge/reference_charge.")
     reference_charge = int(q_value)
 
-    spin_value = _get_first(metadata, ["reference_spin", "spin", "neutral_spin"])
+    if reference_raw:
+        spin_value = reference_raw.get("spin")
+    else:
+        spin_value = _get_first(metadata, ["reference_spin", "spin", "neutral_spin"])
     reference_spin_source = "metadata"
     if spin_value is None:
         reference_spin = infer_lowest_spin(elems, reference_charge)
@@ -1100,8 +1129,14 @@ def normalize_metadata(
     else:
         reference_spin = int(spin_value)
 
-    reduction_raw = metadata.get("reduction") if isinstance(metadata.get("reduction"), dict) else {}
-    oxidation_raw = metadata.get("oxidation") if isinstance(metadata.get("oxidation"), dict) else {}
+    reduction_raw = _state_from_aliases("reduction", "reduction_q_minus_1")
+    if not reduction_raw:
+        reduction_value = metadata.get("reduction")
+        reduction_raw = reduction_value if isinstance(reduction_value, Mapping) else {}
+    oxidation_raw = _state_from_aliases("oxidation", "oxidation_q_plus_1")
+    if not oxidation_raw:
+        oxidation_value = metadata.get("oxidation")
+        oxidation_raw = oxidation_value if isinstance(oxidation_value, Mapping) else {}
 
     reduction_charge = int(reduction_raw.get("charge", reference_charge - 1))
     reduction_spin = reduction_raw.get("spin")
@@ -1126,7 +1161,10 @@ def normalize_metadata(
     ]:
         validate_charge_spin(elems, charge, spin)
 
-    fragments, fragment_warnings = normalize_fragment_indices(metadata.get("fragments"), len(elems))
+    fragment_value = geometry_mapping.get("fragments")
+    if not isinstance(fragment_value, list):
+        fragment_value = metadata.get("fragments")
+    fragments, fragment_warnings = normalize_fragment_indices(fragment_value, len(elems))
     tag = str(metadata.get("tag") or Path(xyz_path).stem)
 
     return {
@@ -1417,6 +1455,13 @@ def run_scf_with_retry(
     after a final zero-shift/zero-damping SCF has converged.
     """
     attempts: List[Dict[str, Any]] = []
+    retry_profile = os.environ.get(
+        "DIRECT_SOLVATION_SCF_RETRY_PROFILE", "standard"
+    ).strip().lower()
+    if retry_profile not in {"standard", "extended"}:
+        raise ValueError(
+            "DIRECT_SOLVATION_SCF_RETRY_PROFILE must be standard or extended"
+        )
 
     original_max_cycle = int(getattr(mf, "max_cycle", 0) or 0)
     original_diis_space = int(getattr(mf, "diis_space", 0) or 0)
@@ -1472,6 +1517,11 @@ def run_scf_with_retry(
         mf.diis_start_cycle = int(diis_start_cycle)
 
     try:
+        if retry_profile == "extended":
+            # An engine-selected extended attempt is a new immutable process,
+            # so spending more cycles on its first physical (unshifted) SCF is
+            # preferable to immediately perturbing the Fock operator.
+            mf.max_cycle = max(original_max_cycle, 150)
         energy = float(mf(mol) if mol is not None else mf.kernel())
         _record_attempt("default", energy)
 
@@ -1480,14 +1530,20 @@ def run_scf_with_retry(
             and abs(float(getattr(mf, "damp", 0.0) or 0.0)) < 1.0e-15
         )
         if bool(getattr(mf, "converged", False)) and initial_is_unshifted:
-            return energy, {"converged": True, "attempts": attempts}
+            return energy, {
+                "converged": True,
+                "attempts": attempts,
+                "retry_profile": retry_profile,
+            }
 
         stabilized_at = 0.0
         if not bool(getattr(mf, "converged", False)):
             _set_controls(
                 level_shift=0.2,
                 damp=0.2,
-                max_cycle=max(original_max_cycle, 150),
+                max_cycle=max(
+                    original_max_cycle, 300 if retry_profile == "extended" else 150
+                ),
                 diis_space=max(original_diis_space, 12),
                 diis_start_cycle=max(original_diis_start_cycle, 4),
             )
@@ -1498,17 +1554,32 @@ def run_scf_with_retry(
                 _set_controls(
                     level_shift=0.5,
                     damp=0.5,
-                    max_cycle=max(original_max_cycle, 300),
+                    max_cycle=max(
+                        original_max_cycle,
+                        600 if retry_profile == "extended" else 300,
+                    ),
                     diis_space=max(original_diis_space, 16),
                     diis_start_cycle=max(original_diis_start_cycle, 8),
                 )
                 energy = _kernel_from_latest_density("strong_stabilization")
+                if not bool(getattr(mf, "converged", False)) and retry_profile == "extended":
+                    _set_controls(
+                        level_shift=0.8,
+                        damp=0.6,
+                        max_cycle=max(original_max_cycle, 900),
+                        diis_space=max(original_diis_space, 20),
+                        diis_start_cycle=max(original_diis_start_cycle, 12),
+                    )
+                    energy = _kernel_from_latest_density("extended_stabilization")
+                    if bool(getattr(mf, "converged", False)):
+                        stabilized_at = 0.8
                 if not bool(getattr(mf, "converged", False)):
                     raise SCFConvergenceError(
-                        "SCF did not converge after mild and strong stabilization retries.",
+                        "SCF did not converge after the configured stabilization retries.",
                         attempts,
                     )
-                stabilized_at = 0.5
+                if stabilized_at == 0.0:
+                    stabilized_at = 0.5
         else:
             # A caller-supplied shifted default happened to converge.  It still
             # has to pass through physical, unshifted cleanup before returning.
@@ -1522,6 +1593,8 @@ def run_scf_with_retry(
         # delayed DIIS lets damping act first.  It does not guarantee electronic
         # root identity; localization/state-overlap diagnostics remain separate.
         deshift_levels: List[float] = []
+        if stabilized_at > 0.5 + 1.0e-15:
+            deshift_levels.append(0.5)
         if stabilized_at > 0.2 + 1.0e-15:
             deshift_levels.append(0.2)
         if stabilized_at > 0.1 + 1.0e-15:
@@ -1559,7 +1632,11 @@ def run_scf_with_retry(
                 "SCF stabilization converged, but the required zero-shift cleanup SCF failed.",
                 attempts,
             )
-        return energy, {"converged": True, "attempts": attempts}
+        return energy, {
+            "converged": True,
+            "attempts": attempts,
+            "retry_profile": retry_profile,
+        }
     finally:
         # Do not leak retry-only iteration controls into the next geometry
         # point.  level_shift/damp deliberately remain physical zeros.

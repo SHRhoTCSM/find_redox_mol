@@ -234,6 +234,10 @@ if script == "prepare_liec_n_conformers.py":
     print(manifest)
     raise SystemExit(0)
 
+if script == "run_direct_solvation_pipeline.py":
+    append_log("handler", *stage_args)
+    raise SystemExit(0)
+
 if script == "prepare_geometry_retry.py":
     tag = option(stage_args, "--expected-tag")
     checkpoint_dir = Path(option(stage_args, "--checkpoint-dir")).resolve()
@@ -426,7 +430,11 @@ if script == "stage4_adiabatic_relaxation.py":
     output_dir = Path(option(stage_args, "--output-dir")).resolve()
     attempt_id = option(stage_args, "--geometry-attempt-id")
     generation_id = option(stage_args, "--retry-generation-id")
-    append_log("stage4", tag)
+    append_log(
+        "stage4",
+        tag,
+        f"allow_extreme_charge={int('--allow-extreme-charge' in stage_args)}",
+    )
     write_json(
         output_dir / direction / "json" / f"{tag}.adiabatic_{direction}.json",
         {
@@ -659,6 +667,14 @@ def _run(
             "RUN_STAGE5": "0",
             "RUN_RADICAL_ANALYSIS": "0",
             "MAX_PARALLEL": "1",
+            "ALLOW_EXTREME_CHARGE": "0",
+            "GPU_UTILIZATION_THRESHOLD": "",
+            "GPU_POLL_SECONDS": "10.0",
+            "MAX_CENTER_GRADIENT_AU": "3.0e-4",
+            "MAX_HESSIAN_ANTISYMMETRY": "1.0e-5",
+            # Existing behavior fixtures exercise the preserved shell engine.
+            # Dedicated dispatch tests below override this to the new default.
+            "RETRY_ENGINE": "legacy",
             "CUDA_COMPAT": "",
             "FAKE_CALL_LOG": str(call_log),
             "FAKE_STATE_DIR": str(state_dir),
@@ -730,6 +746,121 @@ def _checkpoint_calls(call_log: Path, tag: str) -> list[dict[str, str]]:
             }
         )
     return calls
+
+
+def _stage4_calls(call_log: Path, tag: str) -> list[dict[str, str]]:
+    if not call_log.is_file():
+        return []
+    calls = []
+    for line in call_log.read_text(encoding="utf-8").splitlines():
+        fields = line.split("\t")
+        if len(fields) < 2 or fields[:2] != ["stage4", tag]:
+            continue
+        calls.append(
+            {
+                key: value
+                for key, value in (field.split("=", 1) for field in fields[2:])
+            }
+        )
+    return calls
+
+
+def test_empty_retry_engine_uses_default_generic_handler(tmp_path: Path) -> None:
+    tag = _tag(1, 1)
+    completed, call_log, project = _run(
+        tmp_path,
+        force=1,
+        tags=[tag],
+        extra_env={"RETRY_ENGINE": ""},
+    )
+
+    assert completed.returncode == 0, completed.stdout
+    lines = call_log.read_text(encoding="utf-8").splitlines()
+    handler_calls = [line.split("\t")[1:] for line in lines if line.startswith("handler\t")]
+    assert len(handler_calls) == 1
+    arguments = handler_calls[0]
+    assert arguments[arguments.index("--manifest") + 1] == str(
+        (project / "prepared_inputs" / "manifest.json").resolve()
+    )
+    assert arguments[arguments.index("--project-root") + 1] == str(project)
+    assert arguments[arguments.index("--force") + 1] == "1"
+    assert "--no-run-stage3" in arguments
+    assert "--no-run-stage5" in arguments
+    assert "--no-radical-analysis" in arguments
+    assert arguments[arguments.index("--only-tags") + 1 :] == [tag]
+    assert _stage1_calls(call_log, tag) == []
+
+
+def test_invalid_retry_engine_fails_before_preparation(tmp_path: Path) -> None:
+    completed, call_log, _ = _run(
+        tmp_path,
+        force=1,
+        tags=[_tag(1, 1)],
+        extra_env={"RETRY_ENGINE": "unknown"},
+    )
+
+    assert completed.returncode == 2
+    assert "RETRY_ENGINE must be handler or legacy" in completed.stdout
+    assert not call_log.exists()
+
+
+def test_handler_receives_extreme_charge_gpu_and_stage5_quality_controls(
+    tmp_path: Path,
+) -> None:
+    completed, call_log, _ = _run(
+        tmp_path,
+        force=0,
+        tags=[_tag(2, 1)],
+        extra_env={
+            "RETRY_ENGINE": "handler",
+            "ALLOW_EXTREME_CHARGE": "1",
+            "GPU_UTILIZATION_THRESHOLD": "35",
+            "GPU_POLL_SECONDS": "2.5",
+            "MAX_CENTER_GRADIENT_AU": "2.0e-4",
+            "MAX_HESSIAN_ANTISYMMETRY": "2.0e-6",
+        },
+    )
+
+    assert completed.returncode == 0, completed.stdout
+    handler_line = next(
+        line
+        for line in call_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("handler\t")
+    )
+    arguments = handler_line.split("\t")[1:]
+    assert "--allow-extreme-charge" in arguments
+    assert arguments[arguments.index("--gpu-utilization-threshold") + 1] == "35"
+    assert arguments[arguments.index("--gpu-poll-seconds") + 1] == "2.5"
+    assert arguments[arguments.index("--max-center-gradient-au") + 1] == "2.0e-4"
+    assert arguments[arguments.index("--max-hessian-antisymmetry") + 1] == "2.0e-6"
+
+
+def test_invalid_extreme_charge_acknowledgement_fails_before_preparation(
+    tmp_path: Path,
+) -> None:
+    completed, call_log, _ = _run(
+        tmp_path,
+        force=1,
+        tags=[_tag(1, 1)],
+        extra_env={"ALLOW_EXTREME_CHARGE": "yes"},
+    )
+
+    assert completed.returncode == 2
+    assert "ALLOW_EXTREME_CHARGE must be 0 or 1" in completed.stdout
+    assert not call_log.exists()
+
+
+def test_legacy_stage4_receives_extreme_charge_acknowledgement(tmp_path: Path) -> None:
+    tag = _tag(1, 1)
+    completed, call_log, _ = _run(
+        tmp_path,
+        force=1,
+        tags=[tag],
+        extra_env={"ALLOW_EXTREME_CHARGE": "1"},
+    )
+
+    assert completed.returncode == 0, completed.stdout
+    assert _stage4_calls(call_log, tag) == [{"allow_extreme_charge": "1"}]
 
 
 def test_force_one_ignores_old_checkpoint_on_initial_attempt(tmp_path: Path) -> None:

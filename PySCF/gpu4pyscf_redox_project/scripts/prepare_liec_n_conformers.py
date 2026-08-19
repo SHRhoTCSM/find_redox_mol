@@ -261,7 +261,20 @@ def _state_contract(source: Mapping[str, Any]) -> Tuple[int, int, Dict[str, int]
     return reference_charge, reference_spin, reduction_state, oxidation_state
 
 
-def _prepare_source(source_json: Path, output_root: Path, conformer_index: int) -> List[Dict[str, Any]]:
+def _prepare_source(
+    source_json: Path,
+    output_root: Path,
+    conformer_index: int,
+    directions: Sequence[str] = ("reduction",),
+) -> List[Dict[str, Any]]:
+    normalized_directions = tuple(dict.fromkeys(str(value) for value in directions))
+    if not normalized_directions or any(
+        value not in {"reduction", "oxidation"} for value in normalized_directions
+    ):
+        raise ValueError(
+            "directions must contain reduction and/or oxidation; "
+            f"got {normalized_directions}"
+        )
     source = _strict_json(source_json)
     if source.get("status") != "success":
         raise ValueError(f"Source stage-1 calculation did not succeed: {source_json}")
@@ -388,6 +401,9 @@ def _prepare_source(source_json: Path, output_root: Path, conformer_index: int) 
             {
                 "n": n_ec,
                 "conformer_index": conformer_index,
+                "case_id": f"LiEC{n_ec}",
+                "conformer_id": f"conf{conformer_index:02d}",
+                "directions": list(normalized_directions),
                 "source_tag": source_tag,
                 "tag": tag,
                 "metadata_json": str(metadata_path.resolve()),
@@ -404,6 +420,12 @@ def main() -> int:
     parser.add_argument("--source-stage1-json", action="append", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--expected-source-count", type=int, default=3)
+    parser.add_argument(
+        "--direction",
+        choices=("reduction", "oxidation"),
+        default="reduction",
+        help="Redox direction recorded for every generated workflow job.",
+    )
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
@@ -425,7 +447,14 @@ def main() -> int:
 
     jobs: List[Dict[str, Any]] = []
     for conformer_index, source_json in enumerate(source_paths, start=1):
-        jobs.extend(_prepare_source(source_json, output_root, conformer_index))
+        jobs.extend(
+            _prepare_source(
+                source_json,
+                output_root,
+                conformer_index,
+                directions=(args.direction,),
+            )
+        )
     if len(jobs) != 4 * args.expected_source_count:
         raise AssertionError(f"Expected {4 * args.expected_source_count} jobs, generated {len(jobs)}")
     tags = [job["tag"] for job in jobs]
@@ -437,6 +466,7 @@ def main() -> int:
         "source_count": len(source_paths),
         "job_count": len(jobs),
         "n_values": [1, 2, 3, 4],
+        "directions": [args.direction],
         "source_stage1_jsons": [str(path) for path in source_paths],
         "jobs": jobs,
     }

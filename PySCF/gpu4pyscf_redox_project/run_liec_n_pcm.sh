@@ -33,13 +33,18 @@ set -euo pipefail
 #   DIRECTION=reduction THERMAL_MODEL=both
 #   RUN_STAGE5=1                                  # set to 0 while debugging electronic roots
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
-#   RUN_STAGE3=1                                  # set to 0 to skip the diagnostic vertical stage3 run
+#   RUN_STAGE3=0                                  # set to 1 for the diagnostic fixed-geometry stage3 run
 #   RUN_RADICAL_ANALYSIS=1 CUBE_RESOLUTION_BOHR=0.25 CUBE_MARGIN_BOHR=5.0
 #   RADICAL_LOCALIZATION_THRESHOLD=0.55 RADICAL_LOCALIZATION_MARGIN=0.15
+#   ALLOW_EXTREME_CHARGE=0                         # set 1 to acknowledge fragile |charge|>1 states
+#   GPU_UTILIZATION_THRESHOLD=                     # optional 0..100 handler admission gate
+#   GPU_POLL_SECONDS=10.0
+#   MAX_CENTER_GRADIENT_AU=3.0e-4 MAX_HESSIAN_ANTISYMMETRY=1.0e-5
 #   CUDA_COMPAT=/usr/local/cuda-12.8/compat       # set empty to disable; same default as run_redox_pipeline.py
 #   MAX_PARALLEL=1                                 # simultaneous GPU jobs; raise only when resources allow
 #   FORCE=1                                        # default: regenerate inputs and recompute all stages/caches
 #   ONLY_TAGS="LiEC3_conf01_... LiEC4_conf03_..." # exact-tag allowlist; blank runs all jobs
+#   RETRY_ENGINE=handler                            # generic typed handler (default); legacy for A/B
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
@@ -89,12 +94,23 @@ CUBE_RESOLUTION_BOHR="${CUBE_RESOLUTION_BOHR:-0.25}"
 CUBE_MARGIN_BOHR="${CUBE_MARGIN_BOHR:-5.0}"
 RADICAL_LOCALIZATION_THRESHOLD="${RADICAL_LOCALIZATION_THRESHOLD:-0.55}"
 RADICAL_LOCALIZATION_MARGIN="${RADICAL_LOCALIZATION_MARGIN:-0.15}"
-FORCE="${FORCE:-1}" # 0: 기존 계산 skip 1: 기존계산 redo
+ALLOW_EXTREME_CHARGE="${ALLOW_EXTREME_CHARGE:-0}"
+GPU_UTILIZATION_THRESHOLD="${GPU_UTILIZATION_THRESHOLD:-}"
+GPU_POLL_SECONDS="${GPU_POLL_SECONDS:-10.0}"
+MAX_CENTER_GRADIENT_AU="${MAX_CENTER_GRADIENT_AU:-3.0e-4}"
+MAX_HESSIAN_ANTISYMMETRY="${MAX_HESSIAN_ANTISYMMETRY:-1.0e-5}"
+FORCE="${FORCE:-1}" # 0: strict-current resume/skip; 1: pristine generation
 # One geometry/Hessian job can occupy most of a GPU.  A larger value remains
 # available as an explicit override for multi-GPU/resource-managed hosts, but
 # is unsafe as the default on a single GPU.
 MAX_PARALLEL="${MAX_PARALLEL:-1}" # simultaneous full GPU jobs
 ONLY_TAGS="${ONLY_TAGS:-}"
+RETRY_ENGINE="${RETRY_ENGINE:-handler}"
+
+if [[ "${RETRY_ENGINE}" != "handler" && "${RETRY_ENGINE}" != "legacy" ]]; then
+  echo "RETRY_ENGINE must be handler or legacy; got: ${RETRY_ENGINE}" >&2
+  exit 2
+fi
 
 if ! [[ "${MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
   echo "MAX_PARALLEL must be a positive integer; got: ${MAX_PARALLEL}" >&2
@@ -111,6 +127,14 @@ fi
 if [[ "${ALLOW_LEGACY_GEOM_RETRY}" != "0" && "${ALLOW_LEGACY_GEOM_RETRY}" != "1" ]]; then
   echo "ALLOW_LEGACY_GEOM_RETRY must be 0 or 1; got: ${ALLOW_LEGACY_GEOM_RETRY}" >&2
   exit 2
+fi
+if [[ "${ALLOW_EXTREME_CHARGE}" != "0" && "${ALLOW_EXTREME_CHARGE}" != "1" ]]; then
+  echo "ALLOW_EXTREME_CHARGE must be 0 or 1; got: ${ALLOW_EXTREME_CHARGE}" >&2
+  exit 2
+fi
+EXTREME_CHARGE_ARGS=()
+if [[ "${ALLOW_EXTREME_CHARGE}" == "1" ]]; then
+  EXTREME_CHARGE_ARGS+=(--allow-extreme-charge)
 fi
 for integer_setting in MAXSTEPS GEOM_CONTINUE_STEPS GEOM_TREND_WINDOW; do
   integer_value="${!integer_setting}"
@@ -134,6 +158,24 @@ valid = all(math.isfinite(value) and value > 0 for value in (trust, tmax))
 sys.exit(0 if valid and trust <= tmax else 1)
 ' "${GEOM_RETRY_TRUST}" "${GEOM_RETRY_TMAX}"; then
   echo "GEOM_RETRY_TRUST and GEOM_RETRY_TMAX must be finite positive numbers with trust <= tmax" >&2
+  exit 2
+fi
+if ! "${PYTHON_BIN}" -c '
+import math, sys
+values = [float(value) for value in sys.argv[1:]]
+sys.exit(0 if all(math.isfinite(value) and value > 0 for value in values) else 1)
+' "${MAX_CENTER_GRADIENT_AU}" "${MAX_HESSIAN_ANTISYMMETRY}"; then
+  echo "MAX_CENTER_GRADIENT_AU and MAX_HESSIAN_ANTISYMMETRY must be finite positive numbers" >&2
+  exit 2
+fi
+if [[ -n "${GPU_UTILIZATION_THRESHOLD}" ]] && ! "${PYTHON_BIN}" -c '
+import math, sys
+threshold, poll = [float(value) for value in sys.argv[1:]]
+valid = math.isfinite(threshold) and 0 <= threshold <= 100
+valid = valid and math.isfinite(poll) and poll > 0
+sys.exit(0 if valid else 1)
+' "${GPU_UTILIZATION_THRESHOLD}" "${GPU_POLL_SECONDS}"; then
+  echo "GPU_UTILIZATION_THRESHOLD must be in 0..100 and GPU_POLL_SECONDS must be positive" >&2
   exit 2
 fi
 if [[ "${RUN_STAGE5}" != "0" && "${RUN_STAGE5}" != "1" ]]; then
@@ -202,6 +244,7 @@ PREPARED_INPUT_ROOT="${PROJECT_ROOT}/prepared_inputs"
 PREPARE_ARGS=(
   --output-root "${PREPARED_INPUT_ROOT}"
   --expected-source-count "${SOURCE_COUNT}"
+  --direction "${DIRECTION}"
   --force
 )
 for source_json in "${SOURCE_JSONS[@]}"; do
@@ -255,7 +298,79 @@ if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
 fi
 
 SELECTED_JOB_COUNT="${#JOB_ROWS[@]}"
-echo "LiECn run configuration: FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX}"
+echo "LiECn run configuration: RETRY_ENGINE=${RETRY_ENGINE} FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX}"
+
+# The composition-independent handler owns stage dispatch, typed evidence,
+# correction selection, retry state, and parallel admission.  The original
+# shell implementation remains below as RETRY_ENGINE=legacy for controlled
+# A/B comparisons during rollout.
+if [[ "${RETRY_ENGINE}" == "handler" ]]; then
+  handler_geometry_retry_max="${GEOM_RETRY_MAX}"
+  if [[ "${AUTO_GEOM_RETRY}" != "1" ]]; then
+    handler_geometry_retry_max=0
+  fi
+
+  HANDLER_ARGS=(
+    scripts/run_direct_solvation_pipeline.py
+    --manifest "${PREPARED_MANIFEST}"
+    --project-root "${PROJECT_ROOT}"
+    --python "${PYTHON_BIN}"
+    --device "${DEVICE}"
+    --force "${FORCE}"
+    --max-parallel "${MAX_PARALLEL}"
+    --opt-xc "${OPT_XC}"
+    --opt-basis "${OPT_BASIS}"
+    --final-xc "${FINAL_XC}"
+    --final-basis "${FINAL_BASIS}"
+    --pcm-method "${PCM_METHOD}"
+    --pcm-eps "${PCM_EPS}"
+    --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}"
+    --maxsteps "${MAXSTEPS}"
+    --geometry-retry-steps "${GEOM_CONTINUE_STEPS}"
+    --geometry-retry-max "${handler_geometry_retry_max}"
+    --geometry-trend-window "${GEOM_TREND_WINDOW}"
+    --geometry-retry-trust "${GEOM_RETRY_TRUST}"
+    --geometry-retry-tmax "${GEOM_RETRY_TMAX}"
+    --thermal-model "${THERMAL_MODEL}"
+    --reference-profile-json "${REFERENCE_PROFILE_JSON}"
+    --cube-resolution-bohr "${CUBE_RESOLUTION_BOHR}"
+    --cube-margin-bohr "${CUBE_MARGIN_BOHR}"
+    --radical-localization-threshold "${RADICAL_LOCALIZATION_THRESHOLD}"
+    --radical-localization-margin "${RADICAL_LOCALIZATION_MARGIN}"
+    --max-center-gradient-au "${MAX_CENTER_GRADIENT_AU}"
+    --max-hessian-antisymmetry "${MAX_HESSIAN_ANTISYMMETRY}"
+  )
+  if [[ "${ALLOW_EXTREME_CHARGE}" == "1" ]]; then
+    HANDLER_ARGS+=(--allow-extreme-charge)
+  fi
+  if [[ -n "${GPU_UTILIZATION_THRESHOLD}" ]]; then
+    HANDLER_ARGS+=(
+      --gpu-utilization-threshold "${GPU_UTILIZATION_THRESHOLD}"
+      --gpu-poll-seconds "${GPU_POLL_SECONDS}"
+    )
+  fi
+  if [[ "${RUN_STAGE3}" == "1" ]]; then
+    HANDLER_ARGS+=(--run-stage3)
+  else
+    HANDLER_ARGS+=(--no-run-stage3)
+  fi
+  if [[ "${RUN_STAGE5}" == "1" ]]; then
+    HANDLER_ARGS+=(--run-stage5)
+  else
+    HANDLER_ARGS+=(--no-run-stage5)
+  fi
+  if [[ "${RUN_RADICAL_ANALYSIS}" == "1" ]]; then
+    HANDLER_ARGS+=(--radical-analysis)
+  else
+    HANDLER_ARGS+=(--no-radical-analysis)
+  fi
+  if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
+    HANDLER_ARGS+=(--only-tags "${ONLY_TAG_LIST[@]}")
+  fi
+
+  echo "Dispatching generic direct-solution retry handler."
+  exec "${PYTHON_BIN}" "${HANDLER_ARGS[@]}"
+fi
 
 # Prints nothing; exit 0 if $1 is an existing JSON file with "status":"success".
 stage_output_ok() {
@@ -620,6 +735,7 @@ run_one_conformer() {
           --device "${DEVICE}" \
           --solvent-model pcm --pcm-method "${PCM_METHOD}" --pcm-eps "${PCM_EPS}" \
           --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
+          "${EXTREME_CHARGE_ARGS[@]}" \
           || echo "[n=${n}] stage3 failed (non-fatal, diagnostic only)"
       fi
     fi
@@ -711,6 +827,7 @@ run_one_conformer() {
           --pcm-lebedev-order "${PCM_LEBEDEV_ORDER}" \
           --geometry-attempt-id "${stage4_attempt_id}" \
           --retry-generation-id "${stage4_generation_id}" \
+          "${EXTREME_CHARGE_ARGS[@]}" \
           "${radical_stage4_args[@]}" \
           "${stage4_restart_args[@]}" \
           "${stage4_optimizer_args[@]}" \
@@ -773,6 +890,8 @@ run_one_conformer() {
           --thermal-phase pcm \
           --output-dir "${out}/results_stage5" \
           --device "${DEVICE}" \
+          --max-center-gradient-au "${MAX_CENTER_GRADIENT_AU}" \
+          --max-hessian-antisymmetry "${MAX_HESSIAN_ANTISYMMETRY}" \
           "${stage5_force_args[@]}"
       fi
     fi

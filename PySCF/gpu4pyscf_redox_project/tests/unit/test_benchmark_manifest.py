@@ -160,6 +160,42 @@ def test_liec3pf6_metadata_default_reduction_is_q0_to_qm1(tmp_path) -> None:
 
 
 @pytest.mark.unit
+def test_nested_generic_metadata_is_consumed_by_stage_core(tmp_path) -> None:
+    xyz_path = tmp_path / "nested.xyz"
+    xyz_path.write_text(
+        "3\nnested generic metadata\nLi 0 0 0\nO 1.8 0 0\nC 2.9 0 0\n",
+        encoding="utf-8",
+    )
+    normalized = normalize_metadata(
+        {
+            "tag": "nested_generic",
+            "geometry": {
+                "xyz_path": str(xyz_path),
+                "fragments": [
+                    {"fragment_id": "li1", "atom_indices": [0]},
+                    {"fragment_id": "solvent1", "atom_indices": [1, 2]},
+                ],
+            },
+            "states": {
+                "reference": {"charge": 1, "spin": 0},
+                "reduction": {"charge": 0, "spin": 1},
+                "oxidation": {"charge": 2, "spin": 1},
+            },
+        },
+        tmp_path / "nested.json",
+    )
+
+    assert normalized["xyz_path"] == str(xyz_path.resolve())
+    assert normalized["states"]["reference_q"]["charge"] == 1
+    assert normalized["states"]["reduction_q_minus_1"]["charge"] == 0
+    assert normalized["states"]["oxidation_q_plus_1"]["charge"] == 2
+    assert [fragment["fragment_id"] for fragment in normalized["fragments"]] == [
+        "li1",
+        "solvent1",
+    ]
+
+
+@pytest.mark.unit
 def test_benchmark_csv_is_normalized_and_matches_manifest_values() -> None:
     payload = _payload()
     csv_path = DEFAULT_MANIFEST.with_name("benchmark_cases.csv")

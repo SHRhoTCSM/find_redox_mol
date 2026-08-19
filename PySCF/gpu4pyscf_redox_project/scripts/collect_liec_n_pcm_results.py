@@ -79,17 +79,45 @@ def _load_benchmark_rows(benchmark_csv: Path) -> Dict[str, Dict[str, str]]:
 
 
 def _find_stage5_jsons(project_root: Path, n: int, direction: str) -> list[Path]:
-    """Find both legacy nN/results_stage5 and new conformer_NN layouts."""
+    """Find legacy layouts plus the generic handler's ``jobs/<tag>`` layout."""
+    found: Dict[str, Path] = {}
+    manifest_path = project_root / "prepared_inputs" / "manifest.json"
+    if manifest_path.is_file():
+        manifest = _load_json(manifest_path)
+        for raw_job in manifest.get("jobs", []):
+            if not isinstance(raw_job, Mapping) or int(raw_job.get("n", -1)) != n:
+                continue
+            tag = str(raw_job.get("tag") or "")
+            if not tag:
+                continue
+            job_root = project_root / "jobs" / tag
+            canonical = (
+                job_root
+                / "results_stage5"
+                / direction
+                / "json"
+                / f"{tag}.direct_solution_{direction}.json"
+            )
+            if _active_pointer_pending_direction_recompute(job_root, tag, direction):
+                continue
+            selected = _authenticated_active_stage_paths(
+                job_root, tag, direction
+            ).get(5)
+            if selected is not None or canonical.is_file():
+                found[tag] = selected or canonical.resolve()
+
     root = project_root / f"n{n}"
-    if not root.is_dir():
-        return []
-    return sorted(
-        path
-        for path in root.glob(
+    legacy_paths = (
+        root.glob(
             f"**/results_stage5/{direction}/json/*.direct_solution_*.json"
         )
-        if path.is_file()
+        if root.is_dir()
+        else ()
     )
+    for path in legacy_paths:
+        if path.is_file():
+            found.setdefault(_tag_from_stage5_path(path), path.resolve())
+    return sorted(found.values())
 
 
 def _conformer_label(path: Path) -> str:
@@ -138,6 +166,234 @@ def _file_sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _authenticated_active_stage_paths(
+    job_root: Path, tag: str, direction: str
+) -> Dict[int, Path]:
+    """Load only hash-bound frequency-recovery pointers inside one job root."""
+
+    pointer_path = job_root / "pipeline" / f"active_paths.{direction}.json"
+    if not pointer_path.is_file():
+        return {}
+    try:
+        pointer = _load_json(pointer_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(pointer, Mapping):
+        return {}
+    selected = pointer.get("stage_result_paths")
+    hashes = pointer.get("stage_result_sha256")
+    if (
+        pointer.get("status") != "selected_frequency_recovery"
+        or pointer.get("tag") != tag
+        or pointer.get("direction") != direction
+        or not isinstance(selected, Mapping)
+        or not isinstance(hashes, Mapping)
+    ):
+        return {}
+    trusted_root = job_root.expanduser().resolve()
+    expected_names = {
+        1: f"{tag}.opt_q.json",
+        2: f"{tag}.frontier_q.json",
+        4: f"{tag}.adiabatic_{direction}.json",
+        5: f"{tag}.direct_solution_{direction}.json",
+    }
+    authenticated: Dict[int, Path] = {}
+    for stage, expected_name in expected_names.items():
+        raw_path = selected.get(str(stage))
+        expected_sha = hashes.get(str(stage))
+        if not isinstance(raw_path, str) or not isinstance(expected_sha, str):
+            continue
+        candidate = Path(raw_path).expanduser().resolve()
+        try:
+            candidate.relative_to(trusted_root)
+        except ValueError:
+            continue
+        try:
+            valid = (
+                candidate.is_file()
+                and candidate.name == expected_name
+                and _file_sha256(candidate) == expected_sha
+            )
+        except OSError:
+            valid = False
+        if valid:
+            authenticated[stage] = candidate
+    required = {1, 2, 4, 5}
+    if set(authenticated) != required:
+        return {}
+    try:
+        stage5_data = _load_json(authenticated[5])
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    valid_chain, _ = _validate_stage5_upstreams(
+        stage5_data,
+        authenticated[5],
+        tag=tag,
+        direction=direction,
+    )
+    if not valid_chain:
+        return {}
+    frontier_path, reason = _resolve_hashed_input(
+        stage5_data,
+        authenticated[5],
+        label="active-pointer Stage5 frontier",
+        path_key="input_frontier_json",
+        sha_key="input_frontier_json_sha256",
+    )
+    adiabatic_path, adiabatic_reason = _resolve_hashed_input(
+        stage5_data,
+        authenticated[5],
+        label="active-pointer Stage5 adiabatic",
+        path_key="input_adiabatic_json",
+        sha_key="input_adiabatic_json_sha256",
+    )
+    if (
+        reason is not None
+        or adiabatic_reason is not None
+        or frontier_path != authenticated[2]
+        or adiabatic_path != authenticated[4]
+    ):
+        return {}
+    try:
+        frontier = _load_json(authenticated[2])
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    opt_path, opt_reason = _resolve_hashed_input(
+        frontier,
+        authenticated[2],
+        label="active-pointer Stage2 Stage1 input",
+        path_key="input_opt_json",
+        sha_key="input_opt_json_sha256",
+    )
+    if opt_reason is not None or opt_path != authenticated[1]:
+        return {}
+    return authenticated
+
+
+def _authenticated_active_pointer_safety(
+    job_root: Path, tag: str, direction: str
+) -> Dict[str, Any]:
+    """Return one-/two-sign safety metadata only from an authenticated pointer."""
+
+    pointer_path = job_root / "pipeline" / f"active_paths.{direction}.json"
+    if not pointer_path.is_file():
+        return {}
+    try:
+        before_sha = _file_sha256(pointer_path)
+        pointer = _load_json(pointer_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(pointer, Mapping):
+        return {}
+    # Reuse the full 1->2->4->5 hash/path/transitive-chain authentication.  The
+    # second pointer checksum closes the small race between the metadata read
+    # and chain validation without trusting a mixed pointer snapshot.
+    if not _authenticated_active_stage_paths(job_root, tag, direction):
+        return {}
+    try:
+        if _file_sha256(pointer_path) != before_sha:
+            return {}
+    except OSError:
+        return {}
+    sign_outcomes = pointer.get("sign_outcomes")
+    return {
+        "status": pointer.get("status"),
+        "selection_policy": pointer.get("selection_policy"),
+        "state_label": pointer.get("state_label"),
+        "both_signs_succeeded": (
+            pointer.get("both_signs_succeeded")
+            if isinstance(pointer.get("both_signs_succeeded"), bool)
+            else None
+        ),
+        "partial_sign_success": pointer.get("partial_sign_success") is True,
+        "minimum_not_guaranteed": pointer.get("minimum_not_guaranteed") is True,
+        "sign_outcomes": dict(sign_outcomes)
+        if isinstance(sign_outcomes, Mapping)
+        else None,
+        "pointer_path": str(pointer_path.resolve()),
+        "pointer_sha256": before_sha,
+    }
+
+
+def _active_pointer_pending_direction_recompute(
+    job_root: Path, tag: str, direction: str
+) -> bool:
+    pointer_path = job_root / "pipeline" / f"active_paths.{direction}.json"
+    if not pointer_path.is_file():
+        return False
+    try:
+        pointer = _load_json(pointer_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if not (
+        isinstance(pointer, Mapping)
+        and pointer.get("status") == "selected_frequency_recovery"
+        and pointer.get("tag") == tag
+        and pointer.get("direction") == direction
+        and pointer.get("selection_policy")
+        == "new_common_reference_pending_direction_recompute"
+    ):
+        return False
+    selected = pointer.get("stage_result_paths")
+    hashes = pointer.get("stage_result_sha256")
+    if not isinstance(selected, Mapping) or not isinstance(hashes, Mapping):
+        return False
+    trusted_root = job_root.expanduser().resolve()
+    reference_paths: Dict[int, Path] = {}
+    for stage, expected_name in {
+        1: f"{tag}.opt_q.json",
+        2: f"{tag}.frontier_q.json",
+    }.items():
+        raw_path = selected.get(str(stage))
+        expected_sha = hashes.get(str(stage))
+        if not isinstance(raw_path, str) or not isinstance(expected_sha, str):
+            return False
+        candidate = Path(raw_path).expanduser().resolve()
+        try:
+            candidate.relative_to(trusted_root)
+        except ValueError:
+            return False
+        try:
+            valid = (
+                candidate.is_file()
+                and candidate.name == expected_name
+                and _file_sha256(candidate) == expected_sha
+            )
+        except OSError:
+            valid = False
+        if not valid:
+            return False
+        reference_paths[stage] = candidate
+    try:
+        stage1 = _load_json(reference_paths[1])
+        stage2 = _load_json(reference_paths[2])
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    if (
+        _artifact_contract_reason(
+            stage1,
+            label="pending Stage1",
+            expected_stage="stage1_optimize_reference_q",
+            tag=tag,
+        )
+        or _artifact_contract_reason(
+            stage2,
+            label="pending Stage2",
+            expected_stage="stage2_frontier_screen_q",
+            tag=tag,
+        )
+    ):
+        return False
+    opt_path, reason = _resolve_hashed_input(
+        stage2,
+        reference_paths[2],
+        label="pending Stage2 Stage1 input",
+        path_key="input_opt_json",
+        sha_key="input_opt_json_sha256",
+    )
+    return reason is None and opt_path == reference_paths[1]
 
 
 def _resolve_hashed_input(
@@ -222,6 +478,7 @@ def _validate_stage5_upstreams(
     *,
     tag: str,
     direction: str,
+    expected_job: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bool, Optional[str]]:
     if stage5_data.get("schema_version") != 2:
         return False, f"stage5 schema_version={stage5_data.get('schema_version')!r}, expected 2"
@@ -316,7 +573,7 @@ def _validate_stage5_upstreams(
     if reason:
         return False, reason
 
-    _, reason = _resolve_hashed_input(
+    stage1_xyz_path, reason = _resolve_hashed_input(
         opt_result,
         opt_path,
         label="stage1 input XYZ",
@@ -325,6 +582,54 @@ def _validate_stage5_upstreams(
     )
     if reason:
         return False, reason
+    if expected_job is not None:
+        for label, job_path_key, job_sha_key, stage1_path_key, stage1_sha_key in (
+            (
+                "metadata",
+                "metadata_json",
+                "metadata_sha256",
+                "input_metadata_json",
+                "input_metadata_sha256",
+            ),
+            (
+                "XYZ",
+                "xyz_path",
+                "xyz_sha256",
+                "input_xyz_path",
+                "input_xyz_sha256",
+            ),
+        ):
+            raw_expected_path = expected_job.get(job_path_key)
+            expected_sha = expected_job.get(job_sha_key)
+            if not isinstance(raw_expected_path, str) or not isinstance(expected_sha, str):
+                return False, f"prepared manifest lacks current {label} path/SHA256"
+            current_path = Path(raw_expected_path).expanduser().resolve()
+            if not current_path.is_file():
+                return False, f"prepared manifest {label} path is missing: {current_path}"
+            try:
+                current_sha = _file_sha256(current_path)
+            except OSError as exc:
+                return False, f"cannot hash prepared manifest {label}: {exc}"
+            if current_sha != expected_sha:
+                return False, f"prepared manifest {label} SHA256 no longer matches its file"
+            recorded_path, recorded_reason = _resolve_hashed_input(
+                opt_result,
+                opt_path,
+                label=f"stage1 input {label}",
+                path_key=stage1_path_key,
+                sha_key=stage1_sha_key,
+            )
+            if recorded_reason:
+                return False, recorded_reason
+            if recorded_path != current_path:
+                return False, (
+                    f"stage1 input {label} path does not match current prepared manifest: "
+                    f"{recorded_path} != {current_path}"
+                )
+            if opt_result.get(stage1_sha_key) != current_sha:
+                return False, f"stage1 input {label} SHA256 is stale"
+        if stage1_xyz_path != Path(str(expected_job["xyz_path"])).expanduser().resolve():
+            return False, "stage1 input XYZ differs from current prepared manifest"
     return True, None
 
 
@@ -348,6 +653,13 @@ def _expected_jobs_by_n(project_root: Path) -> Dict[int, Dict[str, Dict[str, Any
     expected: Dict[int, Dict[str, Dict[str, Any]]] = {}
     for raw_job in manifest.get("jobs", []):
         job = dict(raw_job)
+        for path_key in ("metadata_json", "xyz_path"):
+            raw_path = job.get(path_key)
+            if isinstance(raw_path, str):
+                path = Path(raw_path).expanduser()
+                if not path.is_absolute():
+                    path = manifest_path.parent / path
+                job[path_key] = str(path.resolve())
         n = int(job["n"])
         tag = str(job["tag"])
         if tag in expected.setdefault(n, {}):
@@ -372,6 +684,9 @@ def _stage4_json_path(job_root: Path, tag: str, direction: str) -> Optional[Path
         / f"{tag}.adiabatic_{direction}.json"
     )
     candidates = [exact]
+    selected = _authenticated_active_stage_paths(job_root, tag, direction).get(4)
+    if selected is not None:
+        return selected
     if not exact.is_file():
         candidates.extend(
             job_root.glob(f"results_stage4/**/json/{tag}.adiabatic_{direction}.json")
@@ -413,6 +728,10 @@ def _job_root_for_result(
     expected_job: Optional[Mapping[str, Any]],
     stage5_json: Optional[Path],
 ) -> Optional[Path]:
+    if expected_job is not None and expected_job.get("tag"):
+        generic = project_root / "jobs" / str(expected_job["tag"])
+        if generic.is_dir():
+            return generic.resolve()
     if stage5_json is not None:
         for parent in stage5_json.parents:
             if parent.name == "results_stage5":
@@ -427,7 +746,7 @@ def _blocking_stage_paths(
     job_root: Path, tag: str, direction: str
 ) -> Dict[str, Tuple[Path, str]]:
     """Return deterministic blocking-stage artifact paths and schema stages."""
-    return {
+    paths = {
         "stage1": (
             job_root / "results_stage1" / "json" / f"{tag}.opt_q.json",
             "stage1_optimize_reference_q",
@@ -453,6 +772,17 @@ def _blocking_stage_paths(
             "stage5_direct_solution_thermochemistry",
         ),
     }
+    selected = _authenticated_active_stage_paths(job_root, tag, direction)
+    for key, stage_number in (
+        ("stage1", 1),
+        ("stage2", 2),
+        ("stage4", 4),
+        ("stage5", 5),
+    ):
+        candidate = selected.get(stage_number)
+        if candidate is not None:
+            paths[key] = (candidate, paths[key][1])
+    return paths
 
 
 def _text_tail(value: Any, max_lines: int) -> list[str]:
@@ -1060,9 +1390,9 @@ def _radical_analysis_fields(
 
 def _calibration_contract(data: Mapping[str, Any]) -> Dict[str, Any]:
     calibration = data.get("reference_electrode_calibration")
-    if not isinstance(calibration, dict):
+    if not isinstance(calibration, Mapping):
         raise ValueError(f"Successful stage-5 result {data.get('tag')} lacks calibration")
-    return {
+    contract = {
         "direction": data.get("direction"),
         "reaction_definition": data.get("reaction_definition"),
         "temperature_K": data.get("temperature_K"),
@@ -1078,6 +1408,48 @@ def _calibration_contract(data: Mapping[str, Any]) -> Dict[str, Any]:
             "absolute_reference_potential_V"
         ),
     }
+    required = (
+        "direction",
+        "reaction_definition",
+        "temperature_K",
+        "thermal_phase",
+        "phase",
+        "high_level_method_signature",
+        "thermal_method_signature",
+        "reference_profile_signature",
+        "equation_id",
+        "direction_multiplier",
+        "electron_count",
+        "absolute_reference_potential_V",
+    )
+    missing = [key for key in required if contract.get(key) is None]
+    if missing:
+        raise ValueError(
+            f"Successful stage-5 result {data.get('tag')} has incomplete "
+            f"calibration contract: {missing}"
+        )
+    tag = str(data.get("tag"))
+    contract["temperature_K"] = _numeric(
+        contract["temperature_K"], "temperature_K", tag
+    )
+    contract["direction_multiplier"] = _numeric(
+        contract["direction_multiplier"], "direction_multiplier", tag
+    )
+    contract["absolute_reference_potential_V"] = _numeric(
+        contract["absolute_reference_potential_V"],
+        "absolute_reference_potential_V",
+        tag,
+    )
+    electron_count = contract["electron_count"]
+    if (
+        isinstance(electron_count, bool)
+        or not isinstance(electron_count, int)
+        or electron_count <= 0
+    ):
+        raise ValueError(
+            f"Successful result {tag} has invalid positive-integer electron_count"
+        )
+    return contract
 
 
 def _validated_common_contract(
@@ -1114,9 +1486,115 @@ def _validated_common_contract(
 
 
 def _numeric(value: Any, label: str, tag: str) -> float:
-    if not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Successful result {tag} lacks numeric {label}")
-    return float(value)
+    try:
+        numeric = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Successful result {tag} has invalid numeric {label}"
+        ) from exc
+    if not math.isfinite(numeric):
+        raise ValueError(f"Successful result {tag} has non-finite numeric {label}")
+    return numeric
+
+
+def _stage5_row_observables(data: Mapping[str, Any], tag: str) -> Dict[str, Any]:
+    """Validate and extract one successful Stage-5 row without crashing collection."""
+
+    calibration = _calibration_contract(data)
+    calibration_block = data.get("reference_electrode_calibration")
+    assert isinstance(calibration_block, Mapping)  # established above
+    potentials = calibration_block.get("electrode_potential_V_by_model")
+    if potentials is None:
+        potentials = data.get("electrode_potential_V_by_model")
+    if potentials is None:
+        potentials = {}
+    if not isinstance(potentials, Mapping):
+        raise ValueError(
+            f"Successful result {tag} has invalid electrode_potential_V_by_model"
+        )
+
+    normalized_potentials: Dict[str, Optional[float]] = {}
+    for model in ("rrho", "qrrho"):
+        value = potentials.get(model)
+        normalized_potentials[model] = (
+            None if value is None else _numeric(value, f"{model} electrode potential", tag)
+        )
+
+    components = data.get("state_gibbs_components")
+    if not isinstance(components, Mapping):
+        raise ValueError(
+            f"Successful result {tag} lacks a state_gibbs_components object"
+        )
+    requested_model = data.get("thermal_model")
+    present_models = tuple(
+        model for model in ("rrho", "qrrho") if model in components
+    )
+    if requested_model == "both":
+        requested_models = ("rrho", "qrrho")
+    elif requested_model in {"rrho", "qrrho"}:
+        requested_models = (str(requested_model),)
+    elif requested_model is None:
+        # Backward-compatible fixtures/results predate the explicit field.  In
+        # that case validate every model claimed by the payload; absence of all
+        # models is still invalid for a successful thermochemistry stage.
+        requested_models = ()
+    else:
+        raise ValueError(
+            f"Successful result {tag} has invalid thermal_model={requested_model!r}"
+        )
+    required_models = tuple(
+        model
+        for model in ("rrho", "qrrho")
+        if model in requested_models or model in present_models
+    )
+    if not required_models:
+        raise ValueError(f"Successful result {tag} has no thermal Gibbs model")
+    for model in required_models:
+        model_components = components.get(model)
+        if not isinstance(model_components, Mapping):
+            raise ValueError(
+                f"Successful result {tag} lacks requested {model} Gibbs components"
+            )
+        _numeric(
+            model_components.get("reference_gibbs_hartree"),
+            f"{model} reference_gibbs_hartree",
+            tag,
+        )
+        _numeric(
+            model_components.get("target_gibbs_hartree"),
+            f"{model} target_gibbs_hartree",
+            tag,
+        )
+
+    reference_energy = _numeric(
+        data.get("high_level_reference_energy_hartree"),
+        "high_level_reference_energy_hartree",
+        tag,
+    )
+    target_energy = _numeric(
+        data.get("high_level_target_energy_hartree"),
+        "high_level_target_energy_hartree",
+        tag,
+    )
+    electronic_delta_ev = (target_energy - reference_energy) * HARTREE_TO_EV
+    electronic_potential = (
+        calibration["direction_multiplier"]
+        * electronic_delta_ev
+        / calibration["electron_count"]
+        - calibration["absolute_reference_potential_V"]
+    )
+    if not math.isfinite(electronic_potential):
+        raise ValueError(
+            f"Successful result {tag} produced a non-finite electronic potential"
+        )
+    return {
+        "computed_V_vs_Li_electronic": electronic_potential,
+        "computed_V_vs_Li_rrho": normalized_potentials["rrho"],
+        "computed_V_vs_Li_qrrho": normalized_potentials["qrrho"],
+        "validated_thermal_models": list(required_models),
+    }
 
 
 def _state_minimum_model(
@@ -1167,6 +1645,27 @@ def _sampled_state_minima(
             "expected_conformer_count": expected_count,
         }
     contract = _validated_common_contract(n, tagged_results)
+    incomplete_frequency_tags = sorted(
+        tag
+        for tag, data in tagged_results
+        if isinstance(data.get("_collector_frequency_recovery"), Mapping)
+        and data["_collector_frequency_recovery"].get("minimum_not_guaranteed")
+        is True
+    )
+    partial_sign_tags = sorted(
+        tag
+        for tag, data in tagged_results
+        if isinstance(data.get("_collector_frequency_recovery"), Mapping)
+        and data["_collector_frequency_recovery"].get("partial_sign_success") is True
+    )
+    sign_outcomes_by_tag = {
+        tag: dict(data["_collector_frequency_recovery"]["sign_outcomes"])
+        for tag, data in tagged_results
+        if isinstance(data.get("_collector_frequency_recovery"), Mapping)
+        and isinstance(
+            data["_collector_frequency_recovery"].get("sign_outcomes"), Mapping
+        )
+    }
     models: Dict[str, Dict[str, Any]] = {}
     models["electronic"] = _state_minimum_model(
         tagged_results,
@@ -1210,6 +1709,15 @@ def _sampled_state_minima(
         "successful_conformer_count": len(tagged_results),
         "expected_conformer_count": expected_count,
         "combination_policy": "independent_reference_and_target_sampled_state_minima",
+        "sampled_minimum_not_guaranteed": (
+            len(tagged_results) != expected_count or bool(incomplete_frequency_tags)
+        ),
+        "frequency_recovery_minimum_not_guaranteed": bool(
+            incomplete_frequency_tags
+        ),
+        "incomplete_frequency_recovery_tags": incomplete_frequency_tags,
+        "partial_sign_frequency_recovery_tags": partial_sign_tags,
+        "frequency_recovery_sign_outcomes_by_tag": sign_outcomes_by_tag,
         "contract": contract,
         "models": models,
         "computed_V_vs_Li_electronic": models["electronic"]["electrode_potential_V"],
@@ -1225,8 +1733,14 @@ def _sampled_state_minima(
             summary[f"computed_V_vs_Li_{thermal_model}"] = models[thermal_model][
                 "electrode_potential_V"
             ]
+    warnings: list[str] = []
     if len(tagged_results) != expected_count:
+        warnings.append("not_all_expected_conformers_succeeded")
+    if incomplete_frequency_tags:
+        warnings.append("one_or_more_frequency_recoveries_lack_two_sign_minimum_comparison")
+    if warnings:
         summary["warning"] = "sampled_minimum_not_guaranteed"
+        summary["warnings"] = warnings
     if benchmark_row is not None:
         paper_v = float(benchmark_row["reference_value"])
         summary["paper_V_vs_Li_electronic_CPCM_Table4"] = paper_v
@@ -1292,9 +1806,42 @@ def main() -> int:
             job_root = _job_root_for_result(
                 project_root, n, expected_job, stage5_json
             )
+            pointer_tag = str(
+                expected_tag
+                or (_tag_from_stage5_path(stage5_json) if stage5_json else "")
+            )
+            pointer_safety = (
+                _authenticated_active_pointer_safety(
+                    job_root, pointer_tag, args.direction
+                )
+                if job_root is not None
+                else {}
+            )
+            row["frequency_recovery"] = pointer_safety or None
+            row["frequency_recovery_partial_sign_success"] = (
+                pointer_safety.get("partial_sign_success") is True
+            )
+            row["frequency_recovery_minimum_not_guaranteed"] = (
+                pointer_safety.get("minimum_not_guaranteed") is True
+            )
+            row["frequency_recovery_sign_outcomes"] = pointer_safety.get(
+                "sign_outcomes"
+            )
 
             if stage5_json is None:
-                row["status"] = "no_stage5_result"
+                if (
+                    job_root is not None
+                    and _active_pointer_pending_direction_recompute(
+                        job_root, str(expected_tag or ""), args.direction
+                    )
+                ):
+                    row["status"] = "stale_upstream"
+                    row["stale_upstream_reason"] = (
+                        "a recovered common reference invalidated this direction; "
+                        "Stage 4/5 must be recomputed from the selected Stage 2"
+                    )
+                else:
+                    row["status"] = "no_stage5_result"
             else:
                 try:
                     data = _load_json(stage5_json)
@@ -1325,39 +1872,28 @@ def main() -> int:
                         stage5_json,
                         tag=str(row["tag"]),
                         direction=args.direction,
+                        expected_job=expected_job,
                     )
                     if not upstream_ok:
                         row["status"] = "stale_upstream"
                         row["stale_upstream_reason"] = upstream_reason
                 if row["status"] == "success":
-                    potentials = (
-                        data.get("reference_electrode_calibration", {}).get(
-                            "electrode_potential_V_by_model"
+                    try:
+                        row.update(_stage5_row_observables(data, str(row["tag"])))
+                    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                        row["status"] = "invalid_contract"
+                        row["stage5_contract_error"] = f"{type(exc).__name__}: {exc}"
+                        row["stale_upstream_reason"] = (
+                            "Invalid successful Stage-5 contract: " + str(exc)
                         )
-                        or data.get("electrode_potential_V_by_model")
-                        or {}
-                    )
-                    row["computed_V_vs_Li_rrho"] = potentials.get("rrho")
-                    row["computed_V_vs_Li_qrrho"] = potentials.get("qrrho")
-                    calibration = _calibration_contract(data)
-                    reference_energy = _numeric(
-                        data.get("high_level_reference_energy_hartree"),
-                        "high_level_reference_energy_hartree",
-                        str(row["tag"]),
-                    )
-                    target_energy = _numeric(
-                        data.get("high_level_target_energy_hartree"),
-                        "high_level_target_energy_hartree",
-                        str(row["tag"]),
-                    )
-                    electronic_delta_ev = (target_energy - reference_energy) * HARTREE_TO_EV
-                    row["computed_V_vs_Li_electronic"] = (
-                        float(calibration["direction_multiplier"])
-                        * electronic_delta_ev
-                        / int(calibration["electron_count"])
-                        - float(calibration["absolute_reference_potential_V"])
-                    )
-                    successful_by_n.setdefault(n, []).append((str(row["tag"]), data))
+                    else:
+                        aggregate_data = dict(data)
+                        aggregate_data["_collector_frequency_recovery"] = dict(
+                            pointer_safety
+                        )
+                        successful_by_n.setdefault(n, []).append(
+                            (str(row["tag"]), aggregate_data)
+                        )
 
             row.update(
                 _pipeline_failure_diagnostics(
@@ -1392,6 +1928,7 @@ def main() -> int:
 
     header = [
         "n", "conformer", "tag", "case_id", "status", "stale_upstream_reason",
+        "stage5_contract_error",
         "computed_V_vs_Li_electronic", "computed_V_vs_Li_rrho", "computed_V_vs_Li_qrrho",
         "paper_V_vs_Li", "delta_V_electronic", "radical_analysis_status",
         "radical_classification", "radical_dominant_fragment_id",
@@ -1484,21 +2021,35 @@ def main() -> int:
                     print(f"    {line}")
 
     all_successful = [item for n in sorted(successful_by_n) for item in successful_by_n[n]]
-    collection_contract = (
-        _validated_common_contract(0, all_successful) if all_successful else None
-    )
+    collection_contract_error = None
+    try:
+        collection_contract = (
+            _validated_common_contract(0, all_successful) if all_successful else None
+        )
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        collection_contract = None
+        collection_contract_error = f"{type(exc).__name__}: {exc}"
 
     sampled_state_minima = []
     for n in sorted(args.n_values):
         case_id = BENCHMARK_CASE_ID_BY_N.get(n)
-        sampled_state_minima.append(
-            _sampled_state_minima(
+        try:
+            minimum = _sampled_state_minima(
                 n,
                 successful_by_n.get(n, []),
                 expected_count_by_n.get(n, 0),
                 benchmark_rows.get(case_id) if case_id else None,
             )
-        )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            minimum = {
+                "n": n,
+                "status": "invalid_successful_result_contract",
+                "successful_conformer_count": len(successful_by_n.get(n, [])),
+                "expected_conformer_count": expected_count_by_n.get(n, 0),
+                "sampled_minimum_not_guaranteed": True,
+                "aggregation_error": f"{type(exc).__name__}: {exc}",
+            }
+        sampled_state_minima.append(minimum)
 
     summary_header = [
         "n",
@@ -1530,6 +2081,7 @@ def main() -> int:
     if args.output_json:
         payload = {
             "collection_contract": collection_contract,
+            "collection_contract_error": collection_contract_error,
             "conformer_results": table,
             "sampled_state_minima": sampled_state_minima,
         }

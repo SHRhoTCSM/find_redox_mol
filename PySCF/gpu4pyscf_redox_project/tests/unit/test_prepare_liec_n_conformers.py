@@ -49,6 +49,9 @@ def test_prepare_three_sources_generates_twelve_collision_free_jobs(tmp_path: Pa
     assert len({job["tag"] for job in jobs}) == 12
     assert Counter(job["n"] for job in jobs) == Counter({1: 3, 2: 3, 3: 3, 4: 3})
     for job in jobs:
+        assert job["case_id"] == f"LiEC{job['n']}"
+        assert job["conformer_id"] == f"conf{job['conformer_index']:02d}"
+        assert job["directions"] == ["reduction"]
         metadata = json.loads(Path(job["metadata_json"]).read_text(encoding="utf-8"))
         xyz_path = Path(job["xyz_path"])
         elements, _ = prepare._read_xyz(xyz_path)
@@ -59,6 +62,20 @@ def test_prepare_three_sources_generates_twelve_collision_free_jobs(tmp_path: Pa
         assert len(metadata["fragments"]) == n_ec + 1
         assert metadata["structure_provenance"]["coordinates_modified"] is False
         assert metadata["structure_provenance"]["source_input_xyz_path"]
+
+
+def test_prepare_records_requested_generic_workflow_direction(tmp_path: Path) -> None:
+    source = _source_stage1(tmp_path, 1)
+    jobs = prepare._prepare_source(
+        source,
+        tmp_path / "prepared",
+        1,
+        directions=("oxidation",),
+    )
+
+    assert {job["case_id"] for job in jobs} == {"LiEC1", "LiEC2", "LiEC3", "LiEC4"}
+    assert {job["conformer_id"] for job in jobs} == {"conf01"}
+    assert all(job["directions"] == ["oxidation"] for job in jobs)
 
 
 def test_rejects_non_success_source(tmp_path: Path) -> None:

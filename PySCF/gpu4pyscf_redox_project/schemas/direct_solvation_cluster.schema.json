@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://redox-finder.local/schemas/direct_solvation_cluster.schema.json",
+  "title": "Composition-independent direct-solution cluster metadata",
+  "type": "object",
+  "required": ["schema_version", "tag"],
+  "properties": {
+    "schema_version": {"enum": ["direct-solution-cluster-v1", "liec-multiconformer-seed-v1"]},
+    "tag": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+    "xyz_path": {"type": "string", "minLength": 1},
+    "geometry": {
+      "type": "object",
+      "properties": {
+        "xyz_path": {"type": "string", "minLength": 1},
+        "fragments": {"$ref": "#/$defs/fragments"}
+      },
+      "additionalProperties": true
+    },
+    "reference_charge": {"type": "integer"},
+    "reference_spin": {"type": "integer", "minimum": 0},
+    "reduction": {"$ref": "#/$defs/state"},
+    "oxidation": {"$ref": "#/$defs/state"},
+    "states": {
+      "type": "object",
+      "properties": {
+        "reference": {"$ref": "#/$defs/state"},
+        "reference_q": {"$ref": "#/$defs/state"},
+        "reduction": {"$ref": "#/$defs/state"},
+        "reduction_q_minus_1": {"$ref": "#/$defs/state"},
+        "oxidation": {"$ref": "#/$defs/state"},
+        "oxidation_q_plus_1": {"$ref": "#/$defs/state"}
+      },
+      "additionalProperties": true
+    },
+    "fragments": {"$ref": "#/$defs/fragments"},
+    "composition": {"type": "object"},
+    "electronic_state_policy": {
+      "type": "object",
+      "properties": {
+        "reduction": {"$ref": "#/$defs/electronicStatePolicy"},
+        "oxidation": {"$ref": "#/$defs/electronicStatePolicy"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "anyOf": [
+        {"required": ["xyz_path"]},
+        {"required": ["geometry"]}
+      ]
+    },
+    {
+      "anyOf": [
+        {"required": ["reference_charge", "reference_spin"]},
+        {"required": ["states"]}
+      ]
+    },
+    {
+      "anyOf": [
+        {"required": ["fragments"]},
+        {
+          "required": ["geometry"],
+          "properties": {"geometry": {"required": ["fragments"]}}
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "state": {
+      "type": "object",
+      "required": ["charge", "spin"],
+      "properties": {
+        "charge": {"type": "integer"},
+        "spin": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": true
+    },
+    "fragment": {
+      "type": "object",
+      "required": ["fragment_id", "atom_indices"],
+      "properties": {
+        "fragment_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "name": {"type": "string"},
+        "atom_indices": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 0}
+        }
+      },
+      "additionalProperties": true
+    },
+    "fragments": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/fragment"}
+    },
+    "electronicStatePolicy": {
+      "type": "object",
+      "properties": {
+        "allowed_classifications": {"type": "array", "items": {"type": "string"}},
+        "allowed_dominant_fragment_ids": {"type": "array", "items": {"type": "string"}},
+        "forbidden_dominant_fragment_ids": {"type": "array", "items": {"type": "string"}},
+        "electronic_guesses": {
+          "type": "array",
+          "items": {"enum": ["minao", "atom", "huckel", "hcore", "1e", "sap"]}
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}
