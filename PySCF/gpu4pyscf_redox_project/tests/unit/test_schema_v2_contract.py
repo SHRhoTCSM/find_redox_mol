@@ -144,6 +144,15 @@ def test_state_cache_identity_includes_state_and_npz_checksum(tmp_path: Path) ->
     artifact = tmp_path / "frequency.npz"
     artifact.write_bytes(b"immutable-frequency-artifact")
     state = {"charge": 0, "spin": 0}
+    method = {
+        "xc": "b3lyp",
+        "basis": "6-311++G(d,p)",
+        "solvent_model": "pcm",
+    }
+    finite_tensor_evidence = {
+        "finite": True,
+        "observed_shape": [1, 1, 3, 3],
+    }
     result = {
         "schema_version": 2,
         "stage": "stage5_direct_solution_state_thermochemistry",
@@ -155,6 +164,7 @@ def test_state_cache_identity_includes_state_and_npz_checksum(tmp_path: Path) ->
         "phase": "implicit_solution",
         "thermal_phase": "pcm",
         "geometry_sha256": "geometry-hash",
+        "method": method,
         "method_signature": "method-signature",
         "thermal_signature": "thermal-signature",
         "device": "gpu",
@@ -181,16 +191,20 @@ def test_state_cache_identity_includes_state_and_npz_checksum(tmp_path: Path) ->
                 "pcm_electrostatic_response": {
                     "evaluation": "gpu4pyscf_backend_hessian",
                     "finite_difference": False,
+                    "backend_inclusion_evidence": {
+                        "de_solute": finite_tensor_evidence,
+                        "de_solvent": finite_tensor_evidence,
+                    },
                 },
             },
-            "finite_difference_fallback_allowed": False,
-            "capability_policy": {
-        "policy_id": "bench_mf_hessian_internal_component_fd_v2",
-                "project_numerical_hessian_allowed": False,
-                "full_numerical_hessian_allowed": False,
-                "finite_difference_fallback_allowed": False,
-                "backend_internal_component_finite_difference_allowed": True,
+            "solvent_hessian_assembly_evidence": {
+                "components": ["de_solute", "de_solvent"],
+                "relative_residual": 0.0,
+                "maximum_relative_residual": 1.0e-10,
+                "reconstructs_returned_hessian": True,
             },
+            "finite_difference_fallback_allowed": False,
+            "capability_policy": HESSIAN_CAPABILITY_POLICY,
         },
         "project_displaced_geometries_evaluated": False,
         "backend_internal_displaced_components_evaluated": False,

@@ -16,7 +16,7 @@ active manifest는 3개 set, 31개 case이며 단분자는 없다. 이 숫자는
 
 ## 2. Primary — multi-Li EC SMD 11
 
-출처: Stevenson et al., [Evidence for significant multi-Li+ clustering in common lithium-ion battery electrolytes](https://doi.org/10.26434/chemrxiv-2025-ndqzk-v2), Appendix Table 5. active CSV의 값과 문구는 v2에 pin되어 있다. Crossref에는 2026-05-12 v3가 등록되어 있으므로 release 전에 v3의 값·방법·좌표 공개 여부를 재감사하고, 변경이 있으면 기존 행을 덮어쓰지 않고 새 dataset version으로 추가한다.
+출처: Stevenson et al., [Evidence for significant multi-Li+ clustering in common lithium-ion battery electrolytes](https://doi.org/10.26434/chemrxiv-2025-ndqzk-v2), Appendix Table 5. Active CSV와 manifest의 값·DOI·문구는 **의도적으로 v2에 pin**되어 있으며 최신 revision을 반영했다고 주장하지 않는다. 사용자에게 v4 PDF가 제공되었지만 이 branch의 machine-readable catalog에는 아직 v4 table/method/좌표 audit가 반영되지 않았다. Release 전에 v4를 재감사하고, 변경이 있으면 기존 v2 행을 덮어쓰지 말고 새 dataset version과 source checksum으로 추가한다.
 
 논문 조건:
 
@@ -56,7 +56,12 @@ active manifest는 3개 set, 31개 case이며 단분자는 없다. 이 숫자는
 - 논문 1.43 V shift의 무조건 적용
 - exact optimized-geometry RMSD
 
-E1에는 현 pipeline에 없는 frequency/thermal과 reference-electrode 보정이 포함되고, exact Cartesian coordinates도 preprint v2에서 아직 공개되지 않았다.
+E1에는 gas-optimized geometry/frequency, same-geometry SMD solvation difference와
+paper-specific FeCp+/0/method correction이 포함된다. 현재 schema-v2에는
+direct-solution frequency/thermal 및 profile calibration이 있지만 이 **paper gas
+cycle**과 conformer ensemble은 없다. Exact Cartesian availability 역시 active v2
+catalog 기준으로 미확보다. 따라서 current Stage-5 potential과 E1의 absolute error를
+계산하지 않는다.
 
 ## 3. wB97X C-PCM/SMD comparison 6
 
@@ -130,7 +135,11 @@ Table 1의 값은 KS LUMO다.
 
 ### 6.1 wB97X set
 
-주 preprint v2의 data-availability section은 redox cluster geometries를 출판 시 공개할 예정이라고 명시한다. 따라서 현재 exact input fixture는 만들 수 없다.
+Active catalog가 pin한 preprint v2의 data-availability section은 redox cluster
+geometries를 출판 시 공개할 예정이라고 명시한다. 현재 repository에는 checksum으로
+고정한 exact paper Cartesian fixture가 없다. V4 재감사에서 좌표가 확인되더라도
+source file/record checksum을 catalog에 추가하기 전에는 exact-input fixture로
+취급하지 않는다.
 
 임시 seed는 Dajnowicz et al., [J. Phys. Chem. B 2022, DOI 10.1021/acs.jpcb.2c03746](https://doi.org/10.1021/acs.jpcb.2c03746)의 공개 cluster data에서 고른다. 이 데이터의 electronic method는 wB97X-D3BJ/def2-TZVPD이고 carbonate/LiPF6 cluster coordinates를 포함한다.
 
@@ -196,12 +205,18 @@ LiEC3PF6는 pipeline에 전하가 hard-code되어 있지 않으므로, 실제 �
 
 1. 11개 조성별 seed를 최소 3개 준비한다.
 2. `wb97x_tzvpd_paper + smd ε=33.6` manifest lane을 확인한다.
-3. stage 1/2/5-high를 full TZVPD로 실행한다.
+3. schema-v2 Stage 1/2/4/5를 full TZVPD geometry/thermal Hamiltonian으로 실행한다
+   (`--opt-basis def2-tzvpd --final-basis def2-tzvpd --adiabatic-opt-level low`).
 4. method log/signature, charge/spin, integrity를 확인한다.
 5. electronic EA trend와 localization만 provisional 비교한다.
-6. exact source geometries와 thermal/reference stage가 준비되면 E1 absolute regression을 활성화한다.
+6. exact source geometries와 paper gas/continuum cycle, conformer/reference convention이
+   모두 준비된 뒤에만 E1 absolute regression을 활성화한다.
 
-실제 pilot directory, driver용 CSV, dry-run과 stage 1→2→3→5 명령은 [README.md](README.md)의 “실제 검증 실행 플랜”을 따른다. LiEC3PF6는 charge handling에는 포함하지만 0.33 V absolute regression에서는 제외하므로, 나머지 10건으로 minimum을 판정한다.
+실제 pilot directory, driver용 input과 dry-run 명령은 [README.md](README.md)의
+“실제 검증 실행 플랜”을 따른다. Required thermochemistry chain은
+Stage 1→2→4→5이며 Stage 3 fixed-geometry 값은 optional diagnostic다. LiEC3PF6는
+charge handling에는 포함하지만 0.33 V absolute regression에서는 제외하므로,
+나머지 10건으로 literature-target count를 판정한다.
 
 ### production composite transfer
 

@@ -99,7 +99,7 @@ GPU_UTILIZATION_THRESHOLD="${GPU_UTILIZATION_THRESHOLD:-}"
 GPU_POLL_SECONDS="${GPU_POLL_SECONDS:-10.0}"
 MAX_CENTER_GRADIENT_AU="${MAX_CENTER_GRADIENT_AU:-3.0e-4}"
 MAX_HESSIAN_ANTISYMMETRY="${MAX_HESSIAN_ANTISYMMETRY:-1.0e-5}"
-FORCE="${FORCE:-1}" # 0: strict-current resume/skip; 1: pristine generation
+FORCE="${FORCE:-0}" # 0: strict-current resume/skip; 1: pristine generation
 # One geometry/Hessian job can occupy most of a GPU.  A larger value remains
 # available as an explicit override for multi-GPU/resource-managed hosts, but
 # is unsafe as the default on a single GPU.

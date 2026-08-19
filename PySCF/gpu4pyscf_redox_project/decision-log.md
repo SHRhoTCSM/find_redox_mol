@@ -1,5 +1,31 @@
 # Decision log
 
+이 파일은 결정을 시간순으로 보존하므로 아래 모든 항목이 현재 정책인 것은 아니다.
+`폐기`, `후속 변경`, `당시`로 표시된 항목은 역사 기록이다. 현재 실행 계약은
+[direct_solvation_retry_policy.md](direct_solvation_retry_policy.md), 현재 scientific
+경계는 [protocol.md](protocol.md)를 우선한다.
+
+## 2026-08-20 — direct-solution retry branch의 현재 실행 경계 고정
+
+**결정:** 조성 독립 automatic retry의 canonical entrypoint는
+`scripts/run_direct_solvation_pipeline.py`이며 현재 PySCF adapter는 PCM
+direct-solution만 실행한다. `run_liec_n_pcm.sh`의 기본 `RETRY_ENGINE=handler`는 이
+runner를 호출하고, `RETRY_ENGINE=legacy`는 비교/이관용 geometry-only 경로로 남긴다.
+Schema-v2 `gas|smd|pcm` 진단은 별도 `scripts/run_redox_pipeline_v2.py`에 존재하지만
+handler retry runner가 SMD/gas까지 지원한다는 뜻은 아니다.
+
+**결과:** Stage 5와 필수 reference profile을 통과한 PCM/SMD direct 결과는
+single-conformer calibrated potential로 보고할 수 있다. Generic collector의
+conformer별 sampled-minimum 선택은 Boltzmann ensemble이 아니다. Gas terminal은
+reaction ΔG만 보고하며, same-geometry gas/continuum solvation pair, conformer ensemble
+및 reference-couple 계산을 조립하는 Born–Haber-style full cycle은 이 branch 밖이다.
+Frequency recovery는 most-negative non-positive mode의 `+/-` seed를 bounded tree로
+재최적화한다. 한 sign만 성공한 결과는 `partial_sign_success=true`와
+`minimum_not_guaranteed=true`를 유지하며 paper/global minimum으로 승격하지 않는다.
+Literature catalog는 현재 ChemRxiv v2에 checksum/provenance를 고정한 역사 dataset이며,
+사용자가 제공한 v4는 아직 machine-readable manifest/CSV로 재감사·이관되지 않았다.
+V4 반영 시 v2 행을 덮어쓰지 않고 새 dataset version을 추가한다.
+
 ## 2026-08-17 — bench-compatible phase/Hessian 정책으로 후속 변경
 
 **결정:** schema-v2 thermal phase를 `gas|pcm|smd`로 확장하고 upstream
@@ -77,25 +103,37 @@ cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가
 
 **결과:** `50/100/150 cm^-1 cutoff sensitivity`라는 문구를 `nu_ref sensitivity`로 교정한다. mode-exclusion cutoff는 별도 필드이며 기본 `1 cm^-1`다. 향후 원 input/output에서 override가 확인되면 paper regression lane만 갱신하고 production qRRHO 설정은 별도 검증한다.
 
-## 2026-08-16 — 298 K redox potential의 주 경로를 thermodynamic cycle로 결정
+## 2026-08-16 — 298 K redox potential의 주 경로를 thermodynamic cycle로 결정 (현재 branch에서는 미구현)
 
 **결정:** 실제 redox potential 산출에는 gas state/conformer optimization·frequency, 같은 gas geometry의 gas/SMD 또는 gas/PCM single point, RRHO/qRRHO, standard-state bookkeeping, conformer ensemble 및 reference-electrode calibration을 모두 수행한다. canonical protocol 이름은 `thermodynamic_cycle`, 설명명은 Born–Haber-style cycle로 한다.
 
 **이유:** 목표가 전위이면 thermal correction과 기준전극을 생략할 수 없다. gas cycle은 이를 없애는 대신 solution Hessian을 gas Hessian+solvation SP로 분해하여 비용과 cavity-response 수치 불안정을 줄일 수 있고, 현재 주 문헌의 방법 정의와도 더 가깝다.
 
-**결과:** legacy/schema-v1 stage 1–5는 `electronic_diagnostic`으로 유지한다. schema-v2 stage 5는 direct-solution reaction ΔG sensitivity lane이지만 기준전극 보정 전에는 298 K electrode potential이 아니다. gas ionic cluster가 해리되는 case는 direct-solution sensitivity lane으로 별도 보고한다.
+**후속 상태:** 이 결정은 gas-cycle의 scientific 목표로만 남아 있다. 현재
+schema-v2 PCM/SMD Stage 5는 checksum-linked 필수 reference profile 보정을 구현해
+single-conformer direct-solution electrode potential을 보고한다. Gas phase는 reaction
+ΔG만 보고하고 electrode calibration은 `null`이며, full gas/continuum cycle과
+Boltzmann ensemble은 미구현이다. Legacy/schema-v1 stage 1–5는 electronic diagnostic다.
 
 ## 2026-08-16 — solution vertical과 equilibrium fixed-geometry ΔSCF를 분리
 
-**결정:** 현재 stage 3/4를 `equilibrium-solvent fixed-geometry ΔSCF`로 명명한다. physical solution vertical IP/EA는 initial-state의 slow solvent polarization을 고정하는 별도 `nonequilibrium_pcm` task가 구현된 뒤에만 그 이름을 사용한다.
+**결정 당시:** schema-v1의 direction-specific Stage 3/4를
+`equilibrium-solvent fixed-geometry ΔSCF`로 명명했다. 현재 schema-v2에서는 Stage 3만
+그 diagnostic이고 Stage 4는 target-state relaxed optimization이다. Physical solution
+vertical IP/EA는 initial-state의 slow solvent polarization을 고정하는 별도
+`nonequilibrium_pcm` task가 구현된 뒤에만 그 이름을 사용한다.
 
 **이유:** 핵좌표만 고정하고 두 charge의 continuum를 각각 완전 평형화하는 것은 sudden electron transfer의 solvent response와 다르다. gas vertical, frozen/non-equilibrium PCM vertical, equilibrium-solvent fixed-geometry 값을 한 점수로 합치지 않는다.
 
-## 2026-08-16 — gas/frequency 전에 immutable artifact DAG로 이관
+## 2026-08-16 — gas/frequency 전에 immutable artifact DAG로 이관 (부분 구현 완료)
 
 **결정:** gas/frequency/Born–Haber 계산을 기존 tag 기반 경로의 stage 6–8로 바로 추가하지 않는다. 먼저 state/conformer/task/upstream artifact를 identity에 포함하는 immutable artifact 저장소와 schema를 만든다.
 
 **이유:** 현재 fixed tag path는 재실행 시 덮어쓰이고 catalog ID가 conformer, task parameter와 upstream artifact를 충분히 표현하지 못한다. gas/solution pair, Hessian, qRRHO, ensemble, calibration이 섞이면 stale restart를 탐지하기 더 어려워진다.
+
+**후속 상태:** schema-v2 Stage-5 state와 handler retry generation/attempt/correction은
+identity/checksum 기반으로 구현되었다. Stage 1–4 canonical path는 여전히 tag 기반이고,
+full gas/continuum cycle artifact DAG와 conformer ensemble은 구현되지 않았다.
 
 ## 2026-08-16 — 첨부 `bench_code/redox` 구현은 식만 참고하고 직접 병합하지 않음
 
@@ -121,7 +159,11 @@ cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가
 
 **결정:** 현재 SMD/PCM electronic ΔSCF 검증에는 gas 계산을 섞지 않는다. gas는 별도 `(a) ECLiPF6 같은 gas paired fixed-geometry benchmark`와 `(b) redox-potential thermodynamic cycle` 두 경우에 실행한다. 후자는 명시적 gas Hamiltonian, gas geometry/frequency, solution single-point solvation, thermal 및 기준전극 보정을 함께 구현한다.
 
-**이유:** 현재 CLI는 `smd|pcm`만 지원하며 `ε=1` continuum는 gas와 같지 않다. gas fixed-R 데이터는 gas code path 검증에 직접 필요하지만, gas option 하나만 추가해도 frequency와 reference-electrode 단계가 없으면 Table 5 전위를 재현할 수 없다. 따라서 gas benchmark, direct-solvent electronic 진단과 절대전위 검증을 분리한다.
+**당시 이유와 후속 상태:** 당시 CLI는 `smd|pcm`만 지원했다. 이후
+`run_redox_pipeline_v2.py`에는 solvent-free `gas` phase와 gas frequency/reaction ΔG가
+추가되었지만, gas reference-electrode calibration과 same-geometry continuum
+solvation/cycle assembly는 여전히 없다. `ε=1` continuum는 gas와 같지 않다. 따라서
+gas benchmark, direct-solvent 진단과 paper absolute-potential 검증을 계속 분리한다.
 
 ## 2026-08-15 — 검증 범위를 cluster/pair로 축소
 
@@ -188,7 +230,7 @@ cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가
 
 **이유:** 이전에는 결과 JSON을 열지 않으면 custom SMD 설정을 로그에서 확인하기 어려웠고, stage 2 PCM energy와 downstream SMD energy가 섞일 위험이 있었다.
 
-당시 root schema-v1 entrypoint도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 이 legacy entrypoint는 이후 direct-solvation branch 정리 과정에서 제거했으며, 현재 계산은 canonical schema-v2 driver를 사용한다.
+당시 root schema-v1 entrypoint도 고정 `stage 5 + IEF-PCM ε=18.5`에서 환경변수 선택형으로 바꾸었다. 이 legacy entrypoint는 이후 direct-solvation branch 정리 과정에서 제거했다. 현재 조성 독립 retry 계산은 `run_direct_solvation_pipeline.py`, LiECn compatibility 실행은 `run_liec_n_pcm.sh`, 별도 phase 진단은 `run_redox_pipeline_v2.py`를 사용한다.
 
 ## 2026-08-15 — cross-stage solvent mismatch를 hard failure로 변경
 
@@ -202,7 +244,12 @@ cavity/radii runtime snapshot은 state JSON에 남겨 수동 source audit가 가
 
 **당시 존재한 것:** `redox_thermo.py`의 1 atm→1 M 수식, 이미 주어진 conformer free energy의 log-sum-exp, imaginary-frequency triage unit helper.
 
-**후속 상태:** schema-v2에는 PCM Hessian/frequency, RRHO/qRRHO evaluator와 필수 absolute-reference profile calibration이 구현되었다. Conformer generator/deduplicator와 state ensemble은 여전히 없고, FeCp 계산 cycle도 구현되지 않았다.
+**후속 상태:** schema-v2에는 gas/PCM/SMD Hessian/frequency, RRHO/qRRHO evaluator와
+PCM/SMD용 필수 absolute-reference profile calibration이 구현되었다.
+`prepare_liec_n_conformers.py`는 사용자가 지정한 LiECn seed를 manifest로 준비할 뿐
+production conformer search/dedup 또는 Boltzmann state ensemble을 수행하지 않는다.
+Generic collector의 sampled-minimum 선택도 ensemble이 아니다. FeCp 계산 cycle은
+구현되지 않았다.
 
 **이유:** helper 함수가 존재하는 것과 실제 pipeline 산출물에 correction이 반영되는 것은 다르다. 이 문단의 electronic-only 판정은 schema-v1 JSON에만 적용된다.
 

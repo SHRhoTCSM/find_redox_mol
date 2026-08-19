@@ -9,6 +9,21 @@
 
 nominal paper electronic-structure regression에서는 geometry basis도 def2-TZVPD로 계산한다. 다만 source Cartesian과 geometry-phase 정의가 불완전하므로 이를 exact full-protocol reproduction이라고 부르지 않는다. 단분자 결과는 필요하면 SCF/basis 설치 smoke test로 돌릴 수 있지만 cluster protocol 승인에 필수는 아니다.
 
+현재 실행 경계는 다음처럼 구분한다.
+
+- `scripts/run_direct_solvation_pipeline.py`: 조성 독립적인 handler retry가 연결된
+  **PCM direct-solution** runner다. 현재 adapter는 PCM만 전달하며 SMD/gas를
+  선택하는 CLI가 아니다.
+- `scripts/run_redox_pipeline_v2.py`: schema-v2의 `gas|smd|pcm` phase를 실행하는
+  별도 driver다. `gas`는 gas reaction thermochemistry 진단이고, PCM/SMD는
+  direct implicit-solution thermochemistry다.
+- gas optimization/frequency와 same-geometry gas/continuum pair를 조립하는
+  Born–Haber-style full cycle, conformer Boltzmann ensemble 및 계산된 기준전극
+  cycle은 이 branch에 구현되어 있지 않다.
+
+따라서 아래의 gas thermodynamic-cycle 식은 향후 구현 계약과 논문 해석을 위한
+것이며, 현재 direct runner가 그 cycle을 수행한다는 뜻이 아니다.
+
 ## 2. 물리량과 phase 정의
 
 reference charge를 Q, 그 상태의 최적화 구조를 `R_Q`라고 한다. energy 차감 항은 동일 XC, dispersion, basis, grid와 수치 설정을 사용한다. 같은 phase 안의 ΔSCF는 solvent model/parameters도 같아야 하며, gas↔continuum solvation pair는 **같은 geometry/electronic signature**에서 phase만 달라야 한다.
@@ -39,9 +54,9 @@ vertical 값은 다음 세 종류를 섞지 않는다.
 |---|---|---|---|
 | `vertical_gas` | `R_Q` | 없음 | gas paired dataset/photoelectron 정의 |
 | `vertical_nonequilibrium_pcm` | `R_Q`와 initial-state slow polarization | fast electronic polarization만 반응 | physical sudden solution IP/EA |
-| `fixed_geometry_equilibrium_solvation` | `R_Q`만 | 각 charge에서 continuum 완전 평형 | 현 stage 3/4 screening 값 |
+| `fixed_geometry_equilibrium_solvation` | `R_Q`만 | 각 charge에서 continuum 완전 평형 | schema-v2 Stage 3 diagnostic |
 
-[PySCF 공식 solvent 문서](https://pyscf.org/user/solvent.html)는 vertical 과정에서 slow solvent 처리와 frozen density/potential 사용을 별도로 설명한다. 현재 stage 3/4는 두 charge에 equilibrium PCM/SMD를 각각 붙이므로 `vertical_nonequilibrium_pcm`이 아니다. 해당 기능을 구현·검증하기 전에는 결과 이름을 바꾸지 않는다.
+[PySCF 공식 solvent 문서](https://pyscf.org/user/solvent.html)는 vertical 과정에서 slow solvent 처리와 frozen density/potential 사용을 별도로 설명한다. 현재 Stage 3은 두 charge에 equilibrium PCM/SMD를 각각 붙이므로 `vertical_nonequilibrium_pcm`이 아니다. Stage 4는 target charge를 같은 equilibrium continuum에서 별도 최적화한 relaxed electronic 값이다. 해당 nonequilibrium 기능을 구현·검증하기 전에는 어느 값도 physical solution vertical로 이름을 바꾸지 않는다.
 
 legacy/schema-v1 stage 5는 thermal term이 없는 adiabatic **electronic** EA/IP다. Canonical schema-v2 stage 5는 아래 별도 절의 direct implicit-solution RRHO/qRRHO lane이며, 두 결과를 같은 observable로 합치지 않는다. `adiabatic electronic`, `+ZPE 0 K`, `Gibbs 298 K`를 별도 observable로 보고한다.
 
@@ -54,10 +69,10 @@ legacy/schema-v1 stage 5는 thermal term이 없는 adiabatic **electronic** EA/I
 | XC | wB97X-D3BJ | wB97X-D3BJ |
 | basis | def2-SVPD | def2-TZVPD |
 | grid | PySCF level 3 | PySCF level 3 |
-| SCF tolerance | 현재 `1e-5` | 현재 `1e-7` |
+| SCF tolerance | `1e-8` (`direct_scf_tol=1e-8`) | `1e-8` (`direct_scf_tol=1e-8`) |
 | solvent | 선택한 SMD 또는 PCM을 양 상태에서 동일하게 사용 | 동일 |
 
-이 composite는 대규모 cluster production용이다. `MULTI_LI_EC_SMD_11`의 nominal electronic method를 맞추려면 geometry basis도 `--basis def2-tzvpd --adiabatic-opt-level high`로 둔다. 이것만으로 gas-cycle/thermal/reference 또는 exact source geometry까지 재현되지는 않는다.
+이 composite는 대규모 cluster production용이다. `MULTI_LI_EC_SMD_11`의 nominal electronic method를 맞추는 **schema-v2 electronic/thermal sensitivity run**에서는 `--opt-basis def2-tzvpd --final-basis def2-tzvpd --adiabatic-opt-level low`로 두어 stage 1과 stage 4의 thermal Hamiltonian을 일치시킨다. 현재 stage 5는 `--adiabatic-opt-level high`를 거부한다. 이것만으로 gas-cycle, conformer ensemble, paper reference cycle 또는 exact source geometry까지 재현되지는 않는다.
 
 ### 3.2 B3LYP profile
 
@@ -118,9 +133,16 @@ PCM exact-match checklist:
 
 ## 6. 298 K solution redox potential
 
-redox potential이 최종 목표이면 주 production 경로는 gas geometry/frequency와 same-geometry continuum single point를 조립하는 `thermodynamic_cycle`로 둔다. 이는 Born–Haber-style 분해이며 thermal correction을 없애지 않는다. solution Hessian 대신 gas Hessian을 사용해 continuum cavity response의 비용·수치 잡음을 피할 수 있다는 것이 장점이다.
+redox potential 방법론의 장기 목표로는 gas geometry/frequency와 same-geometry
+continuum single point를 조립하는 `thermodynamic_cycle`을 설계했다. 이는
+Born–Haber-style 분해이며 thermal correction을 없애지 않는다. solution Hessian
+대신 gas Hessian을 사용해 continuum cavity response의 비용·수치 잡음을 피할 수
+있다는 것이 장점이다. 그러나 이 branch의 실행 가능한 production runner는 현재
+direct PCM solution opt/Hessian 경로이고, 아래 full cycle은 아직 구현되지 않았다.
 
-현재 전자에너지에서 298 K solution redox potential로 가려면 다음 stage가 모두 필요하다.
+완전한 gas thermodynamic-cycle 기반 298 K solution redox potential로 가려면 다음
+구성요소가 모두 필요하다. 이 목록은 현재 direct runner의 stage 번호가 아니라
+미구현 full-cycle의 scientific requirement다.
 
 1. 각 charge/conformer의 Hessian/frequency와 true-minimum 확인
 2. ZPE, `Hcorr`, `TS`, raw RRHO 및 qRRHO correction
@@ -190,7 +212,13 @@ raw harmonic RRHO와 qRRHO는 동일한 signed Hessian frequencies에서 나란�
 | B3LYP/PCM 구조 motif와 KS LUMO ranking | 아니오 | stage 1–2로 부분 회귀 |
 | ChemRxiv Table 4/5 absolute potential | 예 | gas optimization/frequency·reaction ΔG 진단은 구현; solvation pair, ensemble, calibrated cycle은 미구현 |
 
-현재 schema-v2 `--solvent-model`은 `gas|smd|pcm`을 받는다. `gas`에서는 solvent object를 만들지 않고 phase signature를 `gas`로 기록하며, gas optimization/frequency와 reaction ΔG까지만 보고한다. `ε=1` continuum는 cavity/model이 남으므로 gas substitute가 아니다. 구현 상세는 [plan.md](plan.md)를 따른다.
+`scripts/run_redox_pipeline_v2.py`의 `--solvent-model`은 `gas|smd|pcm`을 받는다.
+`gas`에서는 solvent object를 만들지 않고 phase signature를 `gas`로 기록하며,
+gas optimization/frequency와 reaction ΔG까지만 보고한다. 반면 handler 기반
+`scripts/run_direct_solvation_pipeline.py`는 현재 PCM 전용이다. `ε=1` continuum는
+cavity/model이 남으므로 gas substitute가 아니다. 향후 full-cycle 구현 항목은
+[plan.md](plan.md), 현재 retry 실행 계약은
+[direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)를 따른다.
 
 `redox_thermo.py`의 ensemble helper는 아직 production ensemble에 연결되지 않았다. 반면 numerical cutoff와 Grimme entropy interpolation helper는 schema-v2 stage 5가 실제 Hessian/RRHO 결과에 적용한다. Full gas/continuum cycle, production conformer ensemble, gas-terminal electrode calibration은 여전히 미구현이다.
 
@@ -210,7 +238,7 @@ raw harmonic RRHO와 qRRHO는 동일한 signed Hessian frequencies에서 나란�
 
 HOMO/LUMO는 screening 또는 B3LYP paper regression용 orbital observable로만 사용하며 EA/IP나 electrode potential로 이름을 바꾸지 않는다.
 
-현재 stage result JSON과 `REDOX_EFFECTIVE_METHOD` log block에는 geometry hash, Q/2S, XC/basis/grid, SMD descriptor 또는 PCM 설정, method signature, software version과 CPU/GPU backend가 저장된다. Frequency/qRRHO와 reference calibration은 schema-v2 stage 5에서만 계산·적용되며, conformer ensemble은 모든 현 lane에서 `false`/`not_computed`로 남는다.
+현재 stage result JSON과 `REDOX_EFFECTIVE_METHOD` log block에는 geometry hash, Q/2S, XC/basis/grid, SMD descriptor 또는 PCM 설정, method signature, software version과 CPU/GPU backend가 저장된다. Frequency/qRRHO와 reference calibration은 schema-v2 stage 5에서만 계산·적용된다. Generic collector는 conformer별 성공 결과에서 reference와 target의 sampled minimum을 독립 선택할 수 있지만, degeneracy와 Boltzmann weight를 사용한 thermodynamic conformer ensemble은 모든 현 lane에서 `false`/`not_computed`로 남는다.
 
 신규 cycle에서는 다음을 별도 immutable artifact로 저장한다.
 
@@ -221,7 +249,10 @@ HOMO/LUMO는 screening 또는 B3LYP paper regression용 orbital observable로만
 - reference calibration
 - component artifact IDs와 coefficient/sign/unit을 가진 final `cycle_result.json`
 
-전체 schema와 저장 경로는 [plan.md](plan.md)의 “JSON/metadata에 남길 정보”를 normative implementation plan으로 사용한다.
+미구현 gas-cycle의 목표 schema와 저장 경로는 [plan.md](plan.md)의
+“JSON/metadata에 남길 정보”를 설계 기준으로 사용한다. 현재 실행 가능한
+handler retry와 artifact 계약은
+[direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)가 우선한다.
 
 ## 8. 방법론 출처
 
@@ -235,9 +266,10 @@ HOMO/LUMO는 screening 또는 B3LYP paper regression용 orbital observable로만
 
 ## Schema-v2 direct implicit-solution thermochemistry
 
-The Hessian/thermal execution contract is copied from the locally supplied
-`C:/Users/rhosh.LGENSOL/Documents/claude_workspace/bench_code/redox/utils/pyscf_utils.py`
-(SHA-256 `6DBCE3113AE15843B2DCADF9AB74EAAD382576B5C3B12AADDBFB4B648EE497F8`):
+The Hessian/thermal execution contract was audited against the externally
+supplied `bench_code/redox/utils/pyscf_utils.py` snapshot (not a repository or
+runtime dependency), SHA-256
+`6DBCE3113AE15843B2DCADF9AB74EAAD382576B5C3B12AADDBFB4B648EE497F8`:
 
 | item | effective contract |
 |---|---|

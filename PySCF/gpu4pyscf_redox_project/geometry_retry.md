@@ -7,6 +7,13 @@
 > 새 실행의 authoritative 계약은
 > [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)를 따른다.
 
+이 문서의 환경 변수, `GEOM_RETRY_MAX=2` 기본값과
+`results_stage*/geometry_retry/` layout은 **legacy shell engine**의 계약이다.
+Standalone `scripts/run_direct_solvation_pipeline.py`의 handler engine은 기본
+`--geometry-retry-max 3`과 `retry_engine/<stage>/<state>/` lineage를 사용한다.
+`run_liec_n_pcm.sh`은 `GEOM_RETRY_MAX`를 handler CLI로 전달하므로 기본값 2를
+유지한다. 두 engine의 attempt/budget 파일을 같은 것으로 해석하지 않는다.
+
 이 문서는 `run_liec_n_pcm.sh`의 stage1/reference 및 stage4/target geometry
 optimization이 실패했을 때 적용되는 checkpoint/retry 동작을 정의한다.
 
@@ -100,7 +107,7 @@ thermal method로 오인되지 않는다.
 4. 이번 실행 중 max-step/SCF failure가 발생하면 새 checkpoint를 만들고
    동일한 bounded retry를 수행한다.
 
-## 자동 retry 대상
+## legacy engine의 자동 retry 대상
 
 | 실패 | 자동 처리 |
 |---|---|
@@ -109,7 +116,7 @@ thermal method로 오인되지 않는다.
 | CUDA OOM/SIGKILL | retry하지 않음; GPU 점유와 `MAX_PARALLEL` 확인 |
 | 입력·SHA·stage/tag/direction 불일치 | retry하지 않음 |
 | 임의의 RuntimeError/코드 오류 | retry하지 않음 |
-| stage5 imaginary frequency | 이 geometry retry loop에서는 자동 재최적화하지 않음 |
+| stage5 imaginary frequency | legacy geometry retry loop에서는 자동 재최적화하지 않음 |
 
 stage5의 imaginary-frequency failure는 이미 mode별 `±0.10 Å` seed와
 JSON/NPZ를 `results_stage5/diagnostics/` 아래에 생성한다. 이를 자동으로
@@ -117,9 +124,16 @@ JSON/NPZ를 `results_stage5/diagnostics/` 아래에 생성한다. 이를 자동�
 `stage1 -> stage2 -> stage4 -> stage5` 또는 `stage4 -> stage5`로 분기하고,
 두 부호를 독립 candidate로 계산한 뒤 minimum을 선택해야 한다. 단일 seed를
 임의로 canonical 결과에 덮어쓰는 것은 잘못된 minimum을 선택할 수 있으므로
-이번 bounded max-step retry와 의도적으로 분리했다.
+legacy bounded max-step retry와 의도적으로 분리했다. 기본 handler engine은 이
+분기를 별도 frequency-recovery tree로 구현했다. 매 round에서 most-negative
+non-positive mode의 두 부호를 시도하고 Stage 5 positive-frequency gate를 다시
+통과시킨다. 전체 round 수는 handler/action/global budget의 남은 값과 hard cap 3 중
+가장 작다. 한 부호만 성공하면 결과를 사용할 수 있지만
+`partial_sign_success=true`, `minimum_not_guaranteed=true`가 남는다. 현재 adapter는
+optimizer에 exact Hessian을 주입하는 `calc_fc`형 action은 구현하지 않았고 mode
+displacement branch만 실행한다.
 
-## 환경 변수
+## legacy engine 환경 변수 (`run_liec_n_pcm.sh`이 handler에도 일부 전달)
 
 | 변수 | 기본값 | 의미 |
 |---|---:|---|
@@ -183,7 +197,7 @@ bash run_liec_n_pcm.sh runs/liec_n_pcm
 증명하지 못하므로 기본값은 `0`이다. 안전성을 우선하면 이 옵션 없이 실행하여
 해당 stage의 canonical initial geometry에서 새 strict 세대를 만드는 편이 낫다.
 
-## 생성 artifact
+## legacy engine 생성 artifact
 
 각 stage의 retry 파일은 다음 위치에 저장된다.
 
@@ -215,7 +229,7 @@ JSON이 현재 method에서 stale인지 판정하기 전에 수행하므로, 완
 원자적으로 바꾼다. 따라서 GPU driver 종료, SIGKILL, OOM처럼 stage가 failure JSON도
 쓰지 못한 경우 예전 success/failed JSON이 이번 결과로 남지 않는다.
 
-## 성공 판정
+## 공통 성공 판정
 
 Geometry retry가 성공했다는 것은 geometry optimizer와 모든 geometry-point
 SCF가 수렴했다는 뜻이다. 최종 redox 결과로 인정하려면 추가로 다음 조건이

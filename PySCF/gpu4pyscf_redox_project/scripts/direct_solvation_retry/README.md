@@ -15,6 +15,9 @@ The package does not import PySCF and does not infer a molecule or fragment from
 its formula. Composition, charge, spin, fragment definitions, method identity,
 and expected electronic state are ordinary JSON metadata. Consequently, the
 same records and handlers can be used for arbitrary cluster compositions.
+This statement applies to the policy core. The current production adapter in
+`../run_direct_solvation_pipeline.py` is composition-independent but PCM-only;
+it does not currently expose SMD or gas execution.
 
 ## Minimal API
 
@@ -112,8 +115,11 @@ attempt = store.create_attempt(
   pristine input. Corrections in that same runner invocation retain the run ID
   and stay in the generation. A later explicit forced invocation needs a new
   run ID and creates another pristine generation.
-- `FORCE=0` resumes an uncompleted attempt or appends a checkpoint attempt after
-  a failed/interrupted completion.
+- `FORCE=0` preserves the matching failed/interrupted lineage. The production
+  runner replays an unfinished correction child from its durable action plan;
+  after a terminal attempt it advances only through a handler-selected,
+  budgeted correction. It does not grant a free checkpoint continuation on
+  every invocation.
 - Every generation stores a signature over sorted pristine artifact
   declarations and physical identity metadata. A changed path/SHA/method/state
   identity creates a linked pristine generation rather than reusing stale work.
@@ -170,6 +176,26 @@ translation. In particular:
 - a profile that forbids a full numerical Hessian must not be weakened by a
   retry action;
 - OOM and preemption actions may alter resources, not chemistry.
+
+For the current `run_direct_solvation_pipeline.py` adapter, implemented
+translations are input/provenance rebinding, artifact quarantine/regeneration,
+exclusive-GPU rescheduling, checkpoint resume after preemption, process-level
+PCM reinitialization, one extended-SCF profile, configured Stage-4 initial
+guesses, safe geometry continuation/reduced trust/Cartesian coordinates, and
+coordinator-managed `+/-` mode-displacement recovery. The following recipes
+remain deliberately blocked because no faithful stage API is exposed:
+walltime extension, memory batching, PCM-parameter tightening, alternate or
+transient Hessian backend selection, exact-Hessian/`calc_fc` optimizer restart,
+SCF stability/MOM/state following, fresh-density or alternate SCF solvers,
+lower-level preoptimization, and initial-Hessian rebuild. A handler class being
+registered therefore does not mean every recipe in that class is executable.
+
+Frequency recovery is special orchestration rather than a direct `_action_plan`
+translation. Each round selects the most-negative non-positive mode, runs both
+displacement signs when budget permits, and repeats Stage 5. Its tree budget is
+the minimum of the remaining handler, action and global correction budgets and
+a hard cap of three rounds. A one-sign success remains explicitly
+`partial_sign_success` and `minimum_not_guaranteed`.
 
 ## Evidence fields
 

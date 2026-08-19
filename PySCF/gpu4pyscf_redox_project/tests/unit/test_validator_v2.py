@@ -129,6 +129,8 @@ def _fixture(tmp_path: Path, thermal_phase: str = "pcm") -> Dict[str, Any]:
         "method_signature": high_signature,
         "reaction_delta_e_eV": stage3_delta,
         "fixed_geometry_ea_eV": -stage3_delta,
+        "software_versions": software_versions,
+        "device": device,
     }
     _write_json(stage3_path, stage3)
 

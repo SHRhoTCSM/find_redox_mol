@@ -1054,12 +1054,12 @@ def _validate_stage3(
     if frontier is not None:
         _require(
             value.get("device") == frontier.get("device"),
-            "stage5 device differs from stage2",
+            "stage3 device differs from stage2",
             errors,
         )
         _require(
             value.get("software_versions") == frontier.get("software_versions"),
-            "stage5 software_versions differs from stage2",
+            "stage3 software_versions differs from stage2",
             errors,
         )
         _require(value.get("tag") == frontier.get("tag"), "stage3 tag differs from stage2", errors)

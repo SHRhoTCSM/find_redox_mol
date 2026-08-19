@@ -21,7 +21,7 @@ adapter는 PySCF용으로 구현했다.
 
 ## 실행 entry point
 
-일반 cluster:
+일반 cluster (현재 composition-independent **PCM** adapter):
 
 ```bash
 python scripts/run_direct_solvation_pipeline.py \
@@ -41,6 +41,13 @@ RETRY_ENGINE=handler FORCE=0 bash run_liec_n_pcm.sh runs/liec_n_pcm
 
 `RETRY_ENGINE=legacy`는 이전 shell retry를 A/B 비교용으로 보존한다. 새 계산의
 기본값은 `handler`이다.
+
+Retry core 자체는 backend-neutral이지만 현재
+`scripts/run_direct_solvation_pipeline.py`의 `_solvent_args()`는 stage마다
+`--solvent-model pcm`을 전달한다. 따라서 임의 조성에는 재사용할 수 있어도 이
+entrypoint로 SMD/gas를 선택할 수는 없다. Schema-v2 `gas|smd|pcm` phase 진단은
+별도 `scripts/run_redox_pipeline_v2.py`에 있고, Born–Haber-style gas/continuum full
+cycle은 이 branch에 구현되어 있지 않다.
 
 ## 조성 독립 metadata
 
@@ -120,7 +127,7 @@ python scripts/direct_solvation_metadata.py inputs/direct_solution_manifest.json
 flowchart TD
   M["validated manifest + metadata + XYZ"] --> S1["Stage 1: reference PCM optimization"]
   S1 --> S2["Stage 2: reference final energy/frontier"]
-  S2 --> S3["Stage 3: optional equilibrium-PCM fixed geometry"]
+  S2 --> S3["Stage 3: optional equilibrium-PCM fixed geometry diagnostic"]
   S2 --> S4["Stage 4: target PCM optimization/final energy"]
   S4 --> R["in-process Loewdin/meta-Loewdin, SOMO, spin-density cubes"]
   S2 --> S5["Stage 5: reference/target PCM Hessian and thermochemistry"]
@@ -135,6 +142,8 @@ flowchart TD
 Stage 1–5가 chemistry를 계산하고, retry engine은 stage command를 실행·관찰·교정할
 뿐 energy를 수정하지 않는다. Stage 4 radical artifact는 **최종 수렴한 동일 `mf_sp`
 object**에서 저장하므로 replay SCF root ambiguity가 없다.
+Stage 3은 기본값이 off인 nonblocking diagnostic이며 필수 thermochemistry chain은
+Stage 1→2→4→5다.
 
 ## retry record model
 
@@ -169,8 +178,10 @@ restart artifact path/SHA 및 exclusive-GPU 여부를 `applied_action_plan.json`
 ### FORCE semantics
 
 - `FORCE=0`: exact input artifact path/SHA와 protocol identity가 같은 failed/interrupted
-  lineage를 이어간다. current success는 strict stage validator가 path/SHA, method,
-  PCM, charge/spin, geometry 및 SCF-gradient gate까지 확인한 경우에만 skip한다.
+  lineage를 이어간다. 단, terminal failure에 새 attempt를 무료로 추가하지 않고,
+  이미 durable하게 budget에 계상된 correction plan이 있거나 새 handler decision이
+  retry를 허용할 때만 진행한다. current success는 strict stage validator가 path/SHA,
+  method, PCM, charge/spin, geometry 및 SCF-gradient gate까지 확인한 경우에만 skip한다.
 - `FORCE=1`: invocation마다 새 pristine generation을 만든다. attempt 0은 과거
   checkpoint를 사용하지 않는다. 같은 invocation 안에서 발생한 correction은 새
   generation의 verified checkpoint를 사용할 수 있다.
@@ -214,7 +225,7 @@ Loewdin/SOMO/spin-density validation은 별도이다.
 
 ### 현재 PySCF adapter가 실제 실행하는 correction
 
-handler class와 ordered recipe는 12종 모두 구현되어 있지만, backend capability가
+handler class와 ordered recipe는 12종 모두 정의·registry 등록되어 있지만, backend capability가
 없는 recipe를 같은 명령으로 가장해 반복하지 않는다. 현재 adapter의 실행 범위는
 다음과 같다.
 
@@ -224,13 +235,16 @@ handler class와 ordered recipe는 12종 모두 구현되어 있지만, backend 
 - SCF iteration 확장 profile 1회와 마지막 zero-shift/zero-damping cleanup
 - configured Stage-4 electronic guess(`minao`, `atom`, `huckel`, `hcore`, `1e`, `sap`)
 - safe geometry checkpoint continuation, reduced trust radius, Cartesian coordinates
-- most-negative non-positive mode의 양쪽 displacement branch 재최적화
+- most-negative non-positive mode의 양쪽 displacement branch 재최적화. 한 round에서
+  한 mode만 처리하고, 새 Stage 5가 다시 실패하면 남은 budget 안에서 다음 round를 연다.
 
 반면 scheduler walltime 자체 증가, backend memory batching, PCM 수치 parameter 변경,
-Hessian transient/alternate-backend retry, MOM/state-following/stability solver, fresh-density/alternate
-SCF solver, optimizer initial-Hessian rebuild는 현재 stage API가 faithful하게 노출하지
-않는다. 해당 action은 prerequisite가 false이거나 adapter에서 명시적으로 `blocked`가
-되며 계산을 동일 조건으로 무의미하게 반복하지 않는다.
+Hessian transient/alternate-backend retry, optimizer exact-Hessian/`calc_fc` 주입,
+MOM/state-following/stability solver, fresh-density/alternate SCF solver, optimizer
+initial-Hessian rebuild는 현재 stage API가 faithful하게 노출하지 않는다. 해당 action은
+prerequisite가 false이거나 adapter에서 명시적으로 `blocked`가 되며 계산을 동일
+조건으로 무의미하게 반복하지 않는다. 즉 12개 handler class의 존재는 각 handler의
+모든 correction recipe가 현재 backend에서 실행 가능하다는 뜻이 아니다.
 
 ## frequency flattening
 
@@ -239,10 +253,13 @@ structured diagnostic와 mode별 +/-0.10 Angstrom seed를 성공 cache 밖에 �
 
 - reference state failure: 각 sign을 Stage 1에서 재최적화하고 Stage 2→4→5 재실행
 - target state failure: 각 sign을 Stage 4에서 재최적화하고 Stage 5 재실행
-- plus와 minus sign을 항상 모두 시도하고, 모든 frequency가 양수인 candidate만 허용
+- 선택한 most-negative mode의 plus와 minus sign을 예산 안에서 모두 시도하고, 모든
+  projected frequency가 양수인 candidate만 허용
 - 두 sign이 모두 성공하면 affected state의 Gibbs energy가 더 낮은 candidate를 선택
 - 한 sign만 성공해도 그 candidate를 사용할 수 있지만 `partial_sign_success=true`,
   `minimum_not_guaranteed=true`와 양쪽 `sign_outcomes`를 pointer에 보존
+- frequency tree의 correction 수는 남은 handler budget, displacement-action budget,
+  global budget과 hard cap 3 중 최솟값으로 제한
 - branch 경로에는 run ID, diagnostic/parent SHA 및 recovery round에서 만든 identity를
   넣어 후속 invocation이 이전 branch를 덮어쓰지 않음
 - 선택 결과는 immutable branch path와 각 stage SHA를 가리키는

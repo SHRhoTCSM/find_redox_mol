@@ -10,9 +10,17 @@
 - SMD descriptor 또는 PCM method/ε/Lebedev 기록
 - SCF 수렴 여부와 ΔSCF 부호/산식
 - geometry optimizer가 보고한 convergence
-- fragment integrity의 기본 거리 검사 결과 기록(현재 validator 자동 hard gate는 아님)
+- fragment integrity의 기본 거리 검사 결과 기록. Stage 5는 reference intact를
+  요구하고 target fragmentation도 명시적 override 없이는 차단하지만, 이 거리 기반
+  report 자체가 chemical product identity를 완전히 증명하지는 않음
 
-이 gate를 통과한 결과는 **동일 equilibrium-continuum Hamiltonian의 electronic ΔSCF 계산**으로 사용할 수 있다. stage 3/4는 physical solution vertical이 아니라 equilibrium-solvent fixed-geometry 값이다. 아직 Gibbs free energy, 절대 redox potential 또는 experimental onset으로 사용할 수는 없다.
+Stage 1–4 gate만 통과한 결과는 **동일 equilibrium-continuum Hamiltonian의
+electronic ΔSCF 계산**으로 사용할 수 있다. Stage 3은 physical solution vertical이
+아니라 equilibrium-solvent fixed-geometry 값이고, Stage 4는 target-state relaxed
+electronic 값이다. Schema-v2 Stage 5까지 통과하고 checksum-linked reference
+profile이 적용되면 single-conformer direct PCM/SMD RRHO/qRRHO Gibbs potential은
+보고할 수 있다. 다만 이는 conformer ensemble이나 paper gas-cycle을 포함하지 않으므로
+논문 Table 4/5 재현값 또는 experimental onset으로 승격할 수 없다.
 
 ## 2. 실행 전 gate
 
@@ -56,7 +64,13 @@ python scripts/validations/validate_benchmark_manifest.py \
 - Li coordination, ligand loss, ring opening, cluster fragmentation 기록
 - relaxed state에서 최종 gradient와 Hessian 확인
 
-현재 자동 spin inference는 parity만 사용하고 ground state를 찾지 않는다. stage 1/5도 geomeTRIC convergence는 확인하지만 최종 clean SCF stability, force threshold, Hessian을 publication gate로 자동 확인하지 않는다.
+현재 자동 spin inference는 parity만 사용하고 ground state를 찾지 않는다. Stage 1과
+Stage 4는 geomeTRIC convergence와 geometry-point SCF gate를 확인하고, schema-v2
+Stage 5는 center-gradient threshold, Hessian antisymmetry 및 strictly-positive
+projected-frequency gate를 자동 확인한다. 다만 최종 clean SCF **stability analysis**,
+multiplicity scan과 global-minimum/conformer completeness는 publication gate로 자동
+증명하지 않는다. 위의 여러 multiplicity/seed 요구는 현재 runner가 자동 생성하는
+작업이 아니라 사용자가 준비하고 결과를 함께 감사해야 하는 release criterion이다.
 
 ## 3. 수치수렴 gate
 
@@ -146,25 +160,29 @@ Table 4의 C-PCM/SMD 차이는 model sensitivity로 비교한다. 동일 common 
 
 PySCF bench-parity score는 공개 구현과 같은 raw `pyscf.hessian.thermo.thermo` RRHO로 만든다. Production robustness의 별도 project qRRHO는 `nu_ref=100 cm^-1`, numerical cutoff `1 cm^-1`, frequency scale `1.0`, `T=298.15 K`, `p=1 atm`으로 사전 고정한다. 같은 Hessian에서 `nu_ref=50/100/150 cm^-1`를 다시 조립하되 각 값은 별도 checksum-linked profile JSON이어야 하고 50/150은 `project_sensitivity`다. 최종 1전자 redox potential의 `nu_ref` spread가 `<=0.05 V`이면 PASS, `>0.05`이고 `<=0.10 V`이면 WARN과 범위 보고, `>0.10 V` 또는 순위/부호 변경이면 단일 production potential을 FAIL 처리한다. 이는 논문 허용오차가 아니라 이 프로젝트의 engineering release rule이다. raw RRHO와 qRRHO의 차이 자체는 FAIL 기준이 아니며 서로 다른 model dependence로 별도 보고하고 같은 benchmark score에 섞지 않는다.
 
-하나라도 없으면 `electronic EA/IP` 또는, schema-v2 direct lane의 경우
-`invalid_missing_required_reference_profile`로 중단하고 전위를 보고하지 않는다.
-Schema-v2 validator는 upstream path/SHA, state artifact identity/checksum, signed
-frequency와 mode count, thermal signature 및 Gibbs/alias 재계산을 검사한다.
-필수 profile calibration과 그 부호식 재계산은 구현되었지만 conformer ensemble,
-paper-specific FeCp 계산 cycle 및 exact source input은 아직 없다. 따라서 v2 결과는
-single-conformer direct-PCM potential이며 paper absolute-potential 승격 gate를 통과하지 않는다.
+Frequency/Hessian, thermal model 또는 필수 reference profile처럼 **실행 hard gate**가
+없으면 schema-v2 runner는 preflight 또는 Stage 5에서 fail closed하고 전위를 쓰지
+않는다. 특정 status 문자열은 driver/error 위치에 따라 다르므로 이 문서가 하나를
+보장하지 않는다. 반면 conformer ensemble은 아직 executable hard gate가
+아니므로, 단일 conformer Stage-5 결과가 성공할 수는 있지만 publication-level
+ensemble potential로 승격할 수 없다. Schema-v2 validator는 upstream path/SHA,
+state artifact identity/checksum, signed frequency와 mode count, thermal signature 및
+Gibbs/alias 재계산을 검사한다. 필수 profile calibration과 그 부호식 재계산은
+구현되었지만 Boltzmann conformer ensemble, paper-specific FeCp 계산 cycle 및 exact
+source input은 아직 없다. 따라서 현재 결과는 single-conformer direct-solution
+potential이며 paper absolute-potential 승격 gate를 통과하지 않는다.
 
 release profile은 다음처럼 분리한다.
 
 | profile | 필수 artifact | 보고 가능한 값 |
 |---|---|---|
 | `electronic_only` | converged state energy, compatible method/state/geometry signature | HOMO/LUMO, qualified electronic ΔSCF |
-| `thermochemistry_complete` | gas minimum/frequency, RRHO/qRRHO, standard state, conformer ensemble | state/reaction Gibbs components |
+| `thermochemistry_complete` | 선택 phase와 일치하는 minimum/frequency, RRHO/qRRHO, standard state, conformer ensemble | state/reaction Gibbs components |
 | `paper_absolute_potential` | 위 전부 + solvation pair + reference calibration + exact paper comparability | declared scale의 298 K potential |
 
 validator는 요청 profile의 artifact가 하나라도 없으면 PASS를 주지 않아야 한다.
 
-현재 schema-v2 CLI는 solvent object가 없는 `gas` Hamiltonian과 gas
+`scripts/run_redox_pipeline_v2.py`의 schema-v2 CLI는 solvent object가 없는 `gas` Hamiltonian과 gas
 Hessian/RRHO·qRRHO를 지원한다. 다만 이 direct-repository gas terminal은
 gas reaction ΔG까지만 보고하며 기준전극 calibration과 전극전위는 `null`이다.
 ChemRxiv Table 4/5의 gas-geometry thermodynamic cycle을 재현하려면 여기에
@@ -204,21 +222,25 @@ Legacy `validate_redox_outputs.py`는 주로 schema-v1 JSON/hash/energy bookkeep
 - 논문 method accuracy
 - `integrity.intact`와 `fragment_warnings`의 자동 release 판정
 
-Stage 1–4 output 경로는 tag 기반이라 다른 method로 같은 tag를 재실행하면 과거 artifact가 바뀔 수 있다. Stage-5 state는 identity-addressed이지만 publication run 전에는 여전히 method-signature별 별도 project root 또는 immutable archive를 사용한다. `scripts/validations/` 아래 stale pipeline/stage5 copy는 검증 대상이 아니며 main `scripts/` entrypoint만 쓴다.
+Stage 1–4 output 경로는 tag 기반이라 다른 method로 같은 tag를 재실행하면 과거 artifact가 바뀔 수 있다. Stage-5 state는 identity-addressed이지만 publication run 전에는 여전히 method-signature별 별도 project root 또는 immutable archive를 사용한다. Production entrypoint는 main `scripts/` 아래 파일이며 `scripts/validations/`에는 validator와 비교 도구만 둔다.
 
 ## 8. 테스트 실행
 
 ```bash
 cd gpu4pyscf_redox_project
 python scripts/validations/validate_benchmark_manifest.py
-pytest -m unit
+pytest -q tests/unit
 # 실제 pilot을 먼저 실행한 뒤:
 python scripts/validations/validate_redox_outputs_v2.py \
   --results-root validation_runs/composite_pcm_pilot/results_v2 \
   --tag <tag> --direction reduction
 ```
 
-`pytest.ini`에는 `smoke/integration/gpu` marker가 선언되어 있지만 현재 해당 계산 test가 없다. 그러므로 이 세 marker 명령은 아직 계산 유효성 증거가 아니며, [README.md](README.md)의 pilot을 고정 fixture로 만든 다음 구현한다.
+Test marker는 tracked `tests/conftest.py`에서 등록하므로 ignored/local
+`pytest.ini`에 의존하지 않는다. 현재 `smoke/integration/gpu` 계산 test는 없으며,
+따라서 이 marker 이름 자체는 아직 계산 유효성 증거가 아니다. 전체 unit suite의
+portable 실행 명령은 위의 `pytest -q tests/unit`이다. 실제 GPU/PySCF pilot은
+[README.md](README.md)의 실행 절차를 따라 별도로 검증한다.
 
 현재 unit test는 다음을 고정한다.
 
