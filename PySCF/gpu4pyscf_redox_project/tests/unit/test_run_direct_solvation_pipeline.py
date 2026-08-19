@@ -794,7 +794,10 @@ def test_geometry_checkpoint_helper_inherits_the_job_lock_fd(
     )
     observed = {}
 
-    def fake_lock_kwargs(fd):
+    real_lock_kwargs = runner._job_lock_subprocess_kwargs
+
+    def fake_lock_kwargs(fd, *, platform_name=None):
+        assert platform_name is None
         assert fd == 17
         return {"pass_fds": (fd,)}
 
@@ -813,7 +816,7 @@ def test_geometry_checkpoint_helper_inherits_the_job_lock_fd(
         job_lock_fd=17,
     ) is None
     assert observed["pass_fds"] == (17,)
-    assert runner._job_lock_subprocess_kwargs(None, platform_name="posix") == {}
+    assert real_lock_kwargs(None, platform_name="posix") == {}
 
 
 def test_force_one_retires_active_frequency_pointer_before_canonical_run(
@@ -1791,6 +1794,7 @@ def test_shared_reference_frequency_warning_propagates_to_later_direction(
                 "stage_result_sha256": {
                     str(key): runner.file_sha256(value)
                     for key, value in selected.items()
+                    if value.is_file()
                 },
             },
         )

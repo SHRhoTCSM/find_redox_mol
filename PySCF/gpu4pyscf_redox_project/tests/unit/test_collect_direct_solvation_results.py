@@ -11,7 +11,7 @@ from collect_direct_solvation_results import (
     collect,
 )
 from direct_solvation_retry import file_sha256
-from direct_solvation_metadata import load_workflow_manifest
+from direct_solvation_metadata import METADATA_SCHEMA, load_workflow_manifest
 
 
 def _write(path: Path, value: dict) -> None:
@@ -26,6 +26,7 @@ def _metadata(tmp_path: Path, tag: str) -> Path:
     _write(
         path,
         {
+            "schema_version": METADATA_SCHEMA,
             "tag": tag,
             "xyz_path": str(xyz),
             "reference_charge": 1,
