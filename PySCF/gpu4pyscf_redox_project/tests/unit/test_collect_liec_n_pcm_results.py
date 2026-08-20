@@ -12,6 +12,11 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 import collect_liec_n_pcm_results as collect  # noqa: E402
 
 
+def test_liec_table4_benchmark_is_reduction_only() -> None:
+    assert collect._benchmark_case_id(1, "reduction") == "pcm_smd_liec1_cpcm"
+    assert collect._benchmark_case_id(1, "oxidation") is None
+
+
 def test_load_benchmark_rows_accepts_utf8_bom(tmp_path: Path) -> None:
     benchmark_csv = tmp_path / "benchmark_cases.csv"
     benchmark_csv.write_text(
@@ -766,6 +771,255 @@ def test_collects_radical_assignment_and_visualization_paths(tmp_path: Path) -> 
     assert fields["radical_population_svg"] == "/run/populations.svg"
     assert fields["radical_pymol_script"] == "/run/spin_somo.pml"
     assert fields["radical_cube_paths"] == ["/run/spin.cube", "/run/somo.cube"]
+
+
+def test_radical_analysis_follows_authenticated_frequency_recovery_stage4(
+    tmp_path: Path,
+) -> None:
+    tag = "LiEC1_conf03_SSIP_000020_0002"
+    job_root = tmp_path / "jobs" / tag
+    branch = (
+        job_root
+        / "frequency_recovery"
+        / "reduction"
+        / "recovery_round_00"
+        / "mode_0000_plus"
+    )
+    selected_paths = _write_authenticated_chain(branch, tag)
+    selected_radical = (
+        selected_paths[4].parent.parent
+        / "radical_analysis"
+        / "json"
+        / f"{tag}.radical_analysis.json"
+    )
+    stale_canonical_radical = (
+        job_root
+        / "results_stage4"
+        / "reduction"
+        / "radical_analysis"
+        / "json"
+        / f"{tag}.radical_analysis.json"
+    )
+
+    def write_radical(path: Path, fragment_id: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "stage": "radical_fragment_analysis",
+                    "tag": tag,
+                    "status": "success",
+                    "direction": "reduction",
+                    "radical_fragment_assignment": {
+                        "classification": "localized",
+                        "dominant_radical_fragment": {
+                            "fragment_id": fragment_id,
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    write_radical(selected_radical, "selected_branch")
+    write_radical(stale_canonical_radical, "stale_canonical")
+
+    stage4 = json.loads(selected_paths[4].read_text(encoding="utf-8"))
+    stage4.update(
+        {
+            "radical_analysis_requested": True,
+            "radical_analysis": {
+                "status": "success",
+                "analysis_json_path": str(selected_radical),
+            },
+        }
+    )
+    selected_paths[4].write_text(json.dumps(stage4), encoding="utf-8")
+    stage5 = json.loads(selected_paths[5].read_text(encoding="utf-8"))
+    stage5["input_adiabatic_json_sha256"] = collect._file_sha256(selected_paths[4])
+    selected_paths[5].write_text(json.dumps(stage5), encoding="utf-8")
+
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "stage_result_paths": {
+                    str(stage): str(path) for stage, path in selected_paths.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in selected_paths.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fields = collect._radical_analysis_fields(job_root, tag, "reduction")
+
+    assert fields["radical_analysis_status"] == "success"
+    assert fields["radical_dominant_fragment_id"] == "selected_branch"
+    assert fields["radical_analysis_json"] == str(selected_radical.resolve())
+
+    diagnostics = collect._pipeline_failure_diagnostics(
+        job_root,
+        tag,
+        "reduction",
+        "success",
+    )
+    assert diagnostics["stage1_status"] == "success"
+    assert diagnostics["stage2_status"] == "success"
+    assert diagnostics["stage3_status"] == "optional_not_requested_or_missing"
+    assert diagnostics["stage4_status"] == "success"
+    assert diagnostics["stage5_status"] == "success"
+    assert diagnostics["failure_stage"] is None
+
+
+def test_optional_stage3_is_bound_to_authenticated_selected_stage2(
+    tmp_path: Path,
+) -> None:
+    tag = "LiEC2_conf01_SSIP"
+    job_root = tmp_path / "jobs" / tag
+    canonical = _write_authenticated_chain(job_root, tag)
+    target_branch = _write_authenticated_chain(
+        job_root / "frequency_recovery" / "target_only",
+        tag,
+    )
+
+    # Target-only recovery keeps the canonical reference/Stage 2 but replaces
+    # Stage 4/5.  Rebind those branch artifacts to the canonical Stage 2.
+    stage4 = json.loads(target_branch[4].read_text(encoding="utf-8"))
+    stage4["input_frontier_json"] = str(canonical[2])
+    stage4["input_frontier_json_sha256"] = collect._file_sha256(canonical[2])
+    target_branch[4].write_text(json.dumps(stage4), encoding="utf-8")
+    stage5 = json.loads(target_branch[5].read_text(encoding="utf-8"))
+    stage5["input_frontier_json"] = str(canonical[2])
+    stage5["input_frontier_json_sha256"] = collect._file_sha256(canonical[2])
+    stage5["input_adiabatic_json_sha256"] = collect._file_sha256(target_branch[4])
+    target_branch[5].write_text(json.dumps(stage5), encoding="utf-8")
+    selected = {
+        1: canonical[1],
+        2: canonical[2],
+        4: target_branch[4],
+        5: target_branch[5],
+    }
+
+    stage3_path = (
+        job_root
+        / "results_stage3"
+        / "reduction"
+        / "json"
+        / f"{tag}.fixed_geometry_reduction.json"
+    )
+    stage3_path.parent.mkdir(parents=True, exist_ok=True)
+    stage3_success = {
+        "stage": "stage3_fixed_geometry_redox",
+        "status": "success",
+        "tag": tag,
+        "direction": "reduction",
+        "input_frontier_json": str(canonical[2]),
+        "input_frontier_json_sha256": collect._file_sha256(canonical[2]),
+    }
+    stage3_path.write_text(json.dumps(stage3_success), encoding="utf-8")
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "stage_result_paths": {
+                    str(stage): str(path) for stage, path in selected.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in selected.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    current = collect._optional_stage3_diagnostic(job_root, tag, "reduction")
+    assert current["artifact_status"] == "success"
+
+    stage3_path.write_text(
+        json.dumps(
+            {
+                "stage": "stage3_fixed_geometry_redox",
+                "status": "failed",
+                "tag": tag,
+                "direction": "reduction",
+                "input_path": str(canonical[2]),
+                "error": {"type": "SCFConvergenceError", "message": "failed"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    nonblocking_failure = collect._pipeline_failure_diagnostics(
+        job_root,
+        tag,
+        "reduction",
+        "success",
+    )
+    assert nonblocking_failure["stage3_status"] == "failed"
+    assert nonblocking_failure["failure_stage"] is None
+    stage3_path.write_text(json.dumps(stage3_success), encoding="utf-8")
+
+    # A recovered reference selects a different Stage 2.  The canonical Stage
+    # 3 remains visible as stale provenance, not as a current success.
+    reference_branch = _write_authenticated_chain(
+        job_root / "frequency_recovery" / "reference_changed",
+        tag,
+    )
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "selection_policy": "new_common_reference_pending_direction_recompute",
+                "stage_result_paths": {
+                    str(stage): str(reference_branch[stage]) for stage in (1, 2)
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(reference_branch[stage])
+                    for stage in (1, 2)
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    pending = collect._optional_stage3_diagnostic(job_root, tag, "reduction")
+    assert pending["artifact_status"] == "stale_upstream"
+
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "stage_result_paths": {
+                    str(stage): str(path)
+                    for stage, path in reference_branch.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in reference_branch.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale = collect._optional_stage3_diagnostic(job_root, tag, "reduction")
+    assert stale["artifact_status"] == "stale_upstream"
+    assert "selected Stage 2" in stale["upstream_error"]
 
 
 def test_marks_spin_zero_radical_analysis_as_skipped(tmp_path: Path) -> None:

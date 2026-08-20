@@ -205,13 +205,25 @@ python scripts/collect_direct_solvation_results.py \
   --output-json runs/direct_solution/summary.json
 ```
 
-Li+(EC)n 전용 benchmark 열까지 필요한 경우에는 다음 compatibility collector를 쓴다.
+Li+(EC)n 전용 benchmark 열과 사람이 바로 읽을 수 있는 stage 표가 필요하면 wrapper를
+쓴다.
 
 ```bash
-python scripts/collect_liec_n_pcm_results.py \
-  --project-root runs/liec_n_pcm \
-  --output-json runs/liec_n_pcm/summary.json
+bash result_liec_n_pcm.sh
 ```
+
+이 명령은 `summary.json`, conformer별 Stage 1/2/3/4/5 상태와 전위를 담은
+`summary_stage_status.csv`, n별 독립 reference/target minimum을 담은
+`summary_sampled_minima.csv`를 쓴다. `matplotlib`가 있으면 같은 상태표를
+`summary_stage_status.png`로도 만든다. PNG dependency가 없거나 rendering이 실패해도
+JSON/CSV 수집은 보존한다. Stage 3은 optional/nonblocking이므로 상태는 표시하지만 전체
+success 판정에는 넣지 않는다. 각 CSV에는 `direction`을 기록하며, LiEC Table-4 비교는
+원 논문의 reduction observable에만 적용하고 oxidation에서는 명시적으로 비워 둔다.
+
+Frequency-recovery branch와 canonical artifact가 함께 남아 있을 때 collector는
+authenticated `active_paths.<direction>.json`이 선택한 정확한 Stage 4 결과와 그 하위
+radical artifact만 사용한다. Job 전체 glob에서 같은 tag의 radical JSON을 임의 선택하지
+않는다.
 
 Stage 4의 open-shell target에는 standard Löwdin을 primary assignment로, meta-Löwdin을
 cross-check로 저장한다. Fragment별 spin/SOMO population, SOMO cube, spin-density cube,

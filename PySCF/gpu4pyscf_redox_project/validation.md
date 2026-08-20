@@ -265,6 +265,13 @@ GPU4PySCF density fitting + UKS + IEF-PCM 조합에서 `atom`/`huckel`/projectio
 - current success skip, same-policy terminal no-op, old-policy terminal의 일회 pristine
   migration과 migration 전후 동일한 cumulative `budget_lineage_id`
 
+Collector 회귀는 authenticated frequency-recovery Stage 4와 stale canonical Stage 4가
+동시에 있을 때 selected radical JSON만 읽는지, Stage 3 실패가 nonblocking 상태로만
+표시되는지, 그리고 conformer/minimum CSV에 stage status·전위·실패 원인이 보존되는지를
+검사한다. Retry coordinator 회귀는 FORCE=0 durable decision의 중첩 `FrozenDict`가
+latest job/run summary 경계에서 재귀적으로 plain JSON으로 변환되고 임의 객체는 계속
+fail-closed인지 검사한다.
+
 현재 unit test는 다음을 고정한다.
 
 - 요청한 XC/basis 밖의 active set 금지

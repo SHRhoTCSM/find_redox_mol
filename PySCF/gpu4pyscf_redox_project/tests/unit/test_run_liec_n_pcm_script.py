@@ -7,6 +7,20 @@ import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "run_liec_n_pcm.sh"
+RESULT_SCRIPT = Path(__file__).resolve().parents[2] / "result_liec_n_pcm.sh"
+
+
+@pytest.mark.unit
+def test_liec_result_wrapper_writes_json_csv_minima_and_optional_png() -> None:
+    text = RESULT_SCRIPT.read_text(encoding="utf-8")
+
+    assert "set -euo pipefail" in text
+    assert "scripts/collect_liec_n_pcm_results.py" in text
+    assert "scripts/render_liec_n_pcm_summary.py" in text
+    assert 'SUMMARY_JSON="${PROJECT_ROOT}/summary.json"' in text
+    assert 'SUMMARY_CSV="${PROJECT_ROOT}/summary_stage_status.csv"' in text
+    assert 'MINIMA_CSV="${PROJECT_ROOT}/summary_sampled_minima.csv"' in text
+    assert 'SUMMARY_PNG="${PROJECT_ROOT}/summary_stage_status.png"' in text
 
 
 @pytest.mark.unit

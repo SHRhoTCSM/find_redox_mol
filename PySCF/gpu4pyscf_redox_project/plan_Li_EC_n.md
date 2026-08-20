@@ -209,9 +209,7 @@ electronic guess를 명시적으로 gate할 수 있다.
 ## 6. 결과 수집
 
 ```bash
-python scripts/collect_liec_n_pcm_results.py \
-  --project-root runs/liec_n_pcm \
-  --output-json runs/liec_n_pcm/summary.json
+bash result_liec_n_pcm.sh
 ```
 
 Collector는 manifest의 12개 expected row를 기준으로 missing, failed, stale, partial 및
@@ -226,6 +224,18 @@ state에서 독립 선택한다. 따라서 전위 조립에 서로 다른 confor
 - radical classification, dominant fragment, standard/meta-Löwdin agreement
 - radical JSON, SVG, PyMOL, SOMO 및 spin-density cube path
 - n=1..4의 method-matched paper comparison 열
+
+`summary_stage_status.csv`는 conformer별 blocking Stage 1/2/4/5, optional Stage 3,
+overall status, 실패 원인과 electronic/RRHO/qRRHO 전위를 한 행에 둔다.
+`summary_sampled_minima.csv`는 n별 독립 reference/target minimum과 선택 tag를 둔다.
+`matplotlib`가 설치된 환경에서는 색상 상태표 `summary_stage_status.png`도 생성하며,
+plot dependency 문제는 JSON/CSV 수집을 실패시키지 않는다.
+두 CSV는 direction을 명시하고 reduction-only Table-4 benchmark를 oxidation 결과에
+잘못 결합하지 않는다.
+
+Active frequency-recovery pointer가 선택한 Stage 4와 canonical Stage 4가 동시에 있어도
+radical JSON은 선택된 Stage 4 tree에 결합해서 읽는다. 따라서 stale canonical radical
+artifact가 있다고 해서 중복 artifact 오류를 내거나 잘못된 assignment를 섞지 않는다.
 
 `benchmark_cases.csv`의 C-PCM 값과 현재 IEF-PCM direct-solution 결과는 모델과
 thermodynamic cycle이 완전히 같지 않다. 차이는 sensitivity 지표이며 strict numerical
@@ -250,6 +260,9 @@ runs/liec_n_pcm/
     pipeline/active_paths.reduction.json
   pipeline/direct_solvation_summary.json
   summary.json                       # collector --output-json
+  summary_stage_status.csv           # conformer별 Stage 상태와 계산값
+  summary_sampled_minima.csv         # n별 독립 state minimum
+  summary_stage_status.png           # matplotlib가 있을 때 생성
 ```
 
 실제 active path는 authenticated pointer를 따른다. Fixed canonical path에 오래된 JSON이

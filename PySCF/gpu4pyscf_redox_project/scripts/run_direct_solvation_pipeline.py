@@ -34,6 +34,7 @@ from direct_solvation_retry import (
     AttemptCompletion,
     CorrectionAction,
     CorrectionRecord,
+    FrozenDict,
     RetryEngine,
     RetryPolicy,
     RetryStateStore,
@@ -141,11 +142,35 @@ def _merge_frequency_pointer_safety(
     return combined
 
 
+def _json_default(value: Any) -> Any:
+    """Serialize only the retry engine's validated immutable JSON wrapper."""
+
+    if isinstance(value, FrozenDict):
+        return value.to_dict()
+    raise TypeError(
+        f"Object of type {type(value).__name__} is not JSON serializable"
+    )
+
+
+def _plain_json_mapping(value: Any) -> Dict[str, Any]:
+    """Return retry metadata without leaving nested ``FrozenDict`` values."""
+
+    if isinstance(value, Mapping):
+        return FrozenDict(value).to_dict()
+    return {}
+
+
 def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     temporary.write_text(
-        json.dumps(dict(value), indent=2, ensure_ascii=False, allow_nan=False),
+        json.dumps(
+            dict(value),
+            indent=2,
+            ensure_ascii=False,
+            allow_nan=False,
+            default=_json_default,
+        ),
         encoding="utf-8",
     )
     os.replace(temporary, path)
@@ -2547,11 +2572,7 @@ class StageExecutor:
                         if selection.parent_completion is not None
                         else {}
                     )
-                    decision_payload = (
-                        dict(decision_value)
-                        if isinstance(decision_value, Mapping)
-                        else {}
-                    )
+                    decision_payload = _plain_json_mapping(decision_value)
                     return StageOutcome(
                         "frequency_recovery_required",
                         request,
@@ -2627,11 +2648,7 @@ class StageExecutor:
                     if selection.parent_completion is not None
                     else {}
                 )
-                decision_payload = (
-                    dict(decision_value)
-                    if isinstance(decision_value, Mapping)
-                    else {}
-                )
+                decision_payload = _plain_json_mapping(decision_value)
                 previous_status = str(decision_payload.get("status") or "blocked")
                 if previous_status not in {"blocked", "exhausted", "not_applicable"}:
                     previous_status = "blocked"
@@ -4744,7 +4761,15 @@ def main() -> int:
     )
     summary_path = project_root / "pipeline" / "latest_run_summary.json"
     if args.dry_run:
-        print(json.dumps(summary, indent=2, ensure_ascii=False, allow_nan=False))
+        print(
+            json.dumps(
+                summary,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+                default=_json_default,
+            )
+        )
     else:
         _atomic_json(summary_path, summary)
         print(summary_path)

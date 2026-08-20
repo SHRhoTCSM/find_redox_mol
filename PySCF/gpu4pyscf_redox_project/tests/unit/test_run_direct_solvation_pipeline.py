@@ -103,6 +103,36 @@ def _write_result(path: Path, value) -> None:
         path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def test_atomic_json_thaws_nested_retry_metadata_but_rejects_unknown_types(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "nested_retry.json"
+    payload = {
+        "decision": runner.FrozenDict(
+            {
+                "status": "retry",
+                "events": [{"details": {"guesses": ["minao", "atom"]}}],
+            }
+        )
+    }
+
+    runner._atomic_json(target, payload)
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "decision": {
+            "status": "retry",
+            "events": [{"details": {"guesses": ["minao", "atom"]}}],
+        }
+    }
+
+    rejected = tmp_path / "unsupported.json"
+    with pytest.raises(
+        TypeError, match="Object of type object is not JSON serializable"
+    ):
+        runner._atomic_json(rejected, {"unsupported": object()})
+    assert not rejected.exists()
+
+
 def test_dry_run_preserves_existing_result_retry_tree_and_collector_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -673,11 +703,14 @@ def test_nonzero_exit_preserves_structured_imaginary_frequency_failure(
         )
         return SimpleNamespace(returncode=1)
 
+    job = _job(tmp_path)
+    job_root = tmp_path / "job"
+    protocol = _protocol(tmp_path)
     monkeypatch.setattr(runner.subprocess, "run", failed_frequency)
     outcome = runner.StageExecutor(
-        job=_job(tmp_path),
-        job_root=tmp_path / "job",
-        protocol=_protocol(tmp_path),
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
         force=0,
         run_id="run-structured-frequency",
         retry_policy=RetryPolicy(),
@@ -688,6 +721,32 @@ def test_nonzero_exit_preserves_structured_imaginary_frequency_failure(
     assert outcome.action is not None
     assert outcome.action.handler == "FrequencyFlatteningHandler"
     assert outcome.result["error"]["type"] == "ImaginaryFrequencyError"
+
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("durable frequency correction must be replayed without QC")
+        ),
+    )
+    replayed = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="replay-structured-frequency",
+        retry_policy=RetryPolicy(),
+        dry_run=False,
+    ).run(request, {5: request.result_json})
+
+    assert replayed.status == "frequency_recovery_required"
+    assert replayed.action is not None
+    assert replayed.action.handler == "FrequencyFlatteningHandler"
+    replayed_decision = json.loads(
+        json.dumps(replayed.decision, allow_nan=False)
+    )
+    assert replayed_decision["action"]["handler"] == "FrequencyFlatteningHandler"
+    assert isinstance(replayed_decision["events"][0]["details"], dict)
 
 
 def test_shared_frequency_ledger_gates_before_leaf_correction_is_appended(
@@ -1573,6 +1632,12 @@ def test_force_zero_terminal_failure_never_gets_a_free_checkpoint_retry(
         outcome.status in {"blocked", "exhausted", "not_applicable"}
         for outcome in outcomes
     )
+    for outcome in outcomes:
+        persisted_decision = json.loads(
+            json.dumps(outcome.decision, allow_nan=False)
+        )
+        assert persisted_decision["status"] == outcome.status
+        assert isinstance(persisted_decision.get("events", []), list)
     assert len(list((job_root / "retry_engine").rglob("attempt.json"))) == 1
 
 

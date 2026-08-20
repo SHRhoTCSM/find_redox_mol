@@ -42,6 +42,14 @@ BENCHMARK_CASE_ID_BY_N = {
     3: "pcm_smd_liec3_cpcm",
     4: "pcm_smd_liec4_cpcm",
 }
+
+
+def _benchmark_case_id(n: int, direction: str) -> Optional[str]:
+    """Return the paper row only for its reduction observable."""
+
+    return BENCHMARK_CASE_ID_BY_N.get(n) if direction == "reduction" else None
+
+
 HARTREE_TO_EV = 27.211386245988
 BLOCKING_STAGE_ORDER = ("stage1", "stage2", "stage4", "stage5")
 
@@ -317,16 +325,16 @@ def _authenticated_active_pointer_safety(
     }
 
 
-def _active_pointer_pending_direction_recompute(
+def _authenticated_pending_reference_paths(
     job_root: Path, tag: str, direction: str
-) -> bool:
+) -> Dict[int, Path]:
     pointer_path = job_root / "pipeline" / f"active_paths.{direction}.json"
     if not pointer_path.is_file():
-        return False
+        return {}
     try:
         pointer = _load_json(pointer_path)
     except (OSError, ValueError, json.JSONDecodeError):
-        return False
+        return {}
     if not (
         isinstance(pointer, Mapping)
         and pointer.get("status") == "selected_frequency_recovery"
@@ -335,11 +343,11 @@ def _active_pointer_pending_direction_recompute(
         and pointer.get("selection_policy")
         == "new_common_reference_pending_direction_recompute"
     ):
-        return False
+        return {}
     selected = pointer.get("stage_result_paths")
     hashes = pointer.get("stage_result_sha256")
     if not isinstance(selected, Mapping) or not isinstance(hashes, Mapping):
-        return False
+        return {}
     trusted_root = job_root.expanduser().resolve()
     reference_paths: Dict[int, Path] = {}
     for stage, expected_name in {
@@ -349,12 +357,12 @@ def _active_pointer_pending_direction_recompute(
         raw_path = selected.get(str(stage))
         expected_sha = hashes.get(str(stage))
         if not isinstance(raw_path, str) or not isinstance(expected_sha, str):
-            return False
+            return {}
         candidate = Path(raw_path).expanduser().resolve()
         try:
             candidate.relative_to(trusted_root)
         except ValueError:
-            return False
+            return {}
         try:
             valid = (
                 candidate.is_file()
@@ -364,13 +372,13 @@ def _active_pointer_pending_direction_recompute(
         except OSError:
             valid = False
         if not valid:
-            return False
+            return {}
         reference_paths[stage] = candidate
     try:
         stage1 = _load_json(reference_paths[1])
         stage2 = _load_json(reference_paths[2])
     except (OSError, ValueError, json.JSONDecodeError):
-        return False
+        return {}
     if (
         _artifact_contract_reason(
             stage1,
@@ -385,7 +393,7 @@ def _active_pointer_pending_direction_recompute(
             tag=tag,
         )
     ):
-        return False
+        return {}
     opt_path, reason = _resolve_hashed_input(
         stage2,
         reference_paths[2],
@@ -393,7 +401,15 @@ def _active_pointer_pending_direction_recompute(
         path_key="input_opt_json",
         sha_key="input_opt_json_sha256",
     )
-    return reason is None and opt_path == reference_paths[1]
+    if reason is not None or opt_path != reference_paths[1]:
+        return {}
+    return reference_paths
+
+
+def _active_pointer_pending_direction_recompute(
+    job_root: Path, tag: str, direction: str
+) -> bool:
+    return bool(_authenticated_pending_reference_paths(job_root, tag, direction))
 
 
 def _resolve_hashed_input(
@@ -698,28 +714,54 @@ def _radical_json_path(
     job_root: Path,
     tag: str,
     direction: str,
+    stage4_path: Optional[Path],
     stage4_data: Optional[Mapping[str, Any]],
 ) -> Optional[Path]:
-    exact = (
-        job_root
-        / "results_stage4"
-        / direction
+    # Radical analysis is an output of one concrete Stage-4 execution.  Derive
+    # its location from the Stage-4 result selected above instead of searching
+    # the whole job tree: a frequency-recovery run legitimately leaves both a
+    # canonical artifact and one or more nested branch artifacts behind.
+    if stage4_path is not None:
+        selected_stage4 = stage4_path.resolve()
+        direction_root = selected_stage4.parent.parent
+        stage4_root = direction_root.parent
+        summary = (
+            stage4_data.get("radical_analysis")
+            if isinstance(stage4_data, Mapping)
+            else None
+        )
+        raw_summary_path = (
+            summary.get("analysis_json_path")
+            if isinstance(summary, Mapping)
+            else None
+        )
+        if isinstance(raw_summary_path, str) and raw_summary_path.strip():
+            summary_path = Path(raw_summary_path).expanduser()
+            if not summary_path.is_absolute():
+                summary_path = selected_stage4.parent / summary_path
+            summary_path = summary_path.resolve()
+            try:
+                summary_path.relative_to(stage4_root)
+            except ValueError:
+                pass
+            else:
+                if (
+                    summary_path.name == f"{tag}.radical_analysis.json"
+                    and summary_path.is_file()
+                ):
+                    return summary_path
+    else:
+        # Legacy jobs without a Stage-4 result may still expose the canonical
+        # radical artifact.  Keep that compatibility without searching stale
+        # frequency-recovery branches.
+        direction_root = (job_root / "results_stage4" / direction).resolve()
+    selected = (
+        direction_root
         / "radical_analysis"
         / "json"
         / f"{tag}.radical_analysis.json"
     )
-    candidates = [exact]
-    if stage4_data is not None:
-        summary = stage4_data.get("radical_analysis")
-        if isinstance(summary, dict) and summary.get("analysis_json_path"):
-            candidates.append(Path(str(summary["analysis_json_path"])).expanduser())
-    if not exact.is_file():
-        candidates.extend(
-            job_root.glob(
-                f"results_stage4/**/radical_analysis/json/{tag}.radical_analysis.json"
-            )
-        )
-    return _unique_existing_path(candidates, f"radical-analysis {tag}")
+    return selected if selected.is_file() else None
 
 
 def _job_root_for_result(
@@ -783,6 +825,91 @@ def _blocking_stage_paths(
         if candidate is not None:
             paths[key] = (candidate, paths[key][1])
     return paths
+
+
+def _optional_stage3_diagnostic(
+    job_root: Path, tag: str, direction: str
+) -> Dict[str, Any]:
+    """Report canonical Stage 3 only when it is bound to selected Stage 2.
+
+    Frequency recovery intentionally runs Stage 1/2/4/5 or Stage 4/5, never
+    Stage 3.  A target-only recovery can therefore keep the canonical Stage 3,
+    while a recovered reference makes that same artifact stale.  The stored
+    Stage-2 path and checksum distinguish those cases without making this
+    optional diagnostic block the workflow.
+    """
+
+    pending_reference = _authenticated_pending_reference_paths(
+        job_root, tag, direction
+    )
+    selected_stage2 = (
+        pending_reference[2]
+        if pending_reference
+        else _blocking_stage_paths(job_root, tag, direction)["stage2"][0]
+    )
+    path = (
+        job_root.resolve()
+        / "results_stage3"
+        / direction
+        / "json"
+        / f"{tag}.fixed_geometry_{direction}.json"
+    )
+    if not path.is_file():
+        return {
+            "stage_label": "stage3",
+            "path": str(path.resolve()),
+            "exists": False,
+            "artifact_status": "optional_not_requested_or_missing",
+        }
+    diagnostic = _stage_artifact_diagnostic(
+        "stage3",
+        path,
+        "stage3_fixed_geometry_redox",
+        tag,
+        direction,
+    )
+    if diagnostic.get("contract_errors"):
+        diagnostic["artifact_status"] = "invalid_contract"
+        return diagnostic
+    if diagnostic["artifact_status"] in {"unreadable_json", "invalid_json_root"}:
+        return diagnostic
+    try:
+        payload = _load_json(path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return diagnostic
+    raw_input = payload.get("input_frontier_json")
+    if not isinstance(raw_input, str) or not raw_input.strip():
+        # Failed Stage-3 payloads predate the success-only hashed input fields.
+        raw_input = payload.get("input_path")
+    if not isinstance(raw_input, str) or not raw_input.strip():
+        diagnostic["artifact_status"] = "stale_upstream"
+        diagnostic["upstream_error"] = "Stage 3 does not identify its Stage-2 input"
+        return diagnostic
+    recorded_stage2 = Path(raw_input).expanduser()
+    if not recorded_stage2.is_absolute():
+        recorded_stage2 = path.parent / recorded_stage2
+    recorded_stage2 = recorded_stage2.resolve()
+    selected_stage2 = selected_stage2.resolve()
+    if recorded_stage2 != selected_stage2:
+        diagnostic["artifact_status"] = "stale_upstream"
+        diagnostic["upstream_error"] = (
+            f"Stage 3 used {recorded_stage2}, selected Stage 2 is {selected_stage2}"
+        )
+        return diagnostic
+    if payload.get("status") == "success":
+        recorded_sha = payload.get("input_frontier_json_sha256")
+        try:
+            current_sha = _file_sha256(selected_stage2)
+        except OSError as exc:
+            diagnostic["artifact_status"] = "stale_upstream"
+            diagnostic["upstream_error"] = f"Cannot hash selected Stage 2: {exc}"
+            return diagnostic
+        if not isinstance(recorded_sha, str) or recorded_sha != current_sha:
+            diagnostic["artifact_status"] = "stale_upstream"
+            diagnostic["upstream_error"] = (
+                "Stage-3 input_frontier_json_sha256 does not match selected Stage 2"
+            )
+    return diagnostic
 
 
 def _text_tail(value: Any, max_lines: int) -> list[str]:
@@ -865,7 +992,7 @@ def _stage_artifact_diagnostic(
         )
     if payload.get("tag") != tag:
         contract_errors.append(f"tag={payload.get('tag')!r}, expected {tag!r}")
-    if stage_label in ("stage4", "stage5") and payload.get("direction") not in (
+    if stage_label in ("stage3", "stage4", "stage5") and payload.get("direction") not in (
         None,
         direction,
     ):
@@ -1002,6 +1129,7 @@ def _pipeline_failure_diagnostics(
     empty: Dict[str, Any] = {
         "stage1_status": "not_locatable",
         "stage2_status": "not_locatable",
+        "stage3_status": "not_locatable",
         "stage4_status": "not_locatable",
         "stage5_status": "not_locatable",
         "failure_stage": None,
@@ -1042,6 +1170,8 @@ def _pipeline_failure_diagnostics(
             job_root, tag, direction
         ).items()
     }
+    stage3_diagnostic = _optional_stage3_diagnostic(job_root, tag, direction)
+    stage_diagnostics["stage3"] = stage3_diagnostic
     log = _run_log_diagnostic(job_root, log_tail_lines)
     result = dict(empty)
     result.update(
@@ -1050,6 +1180,7 @@ def _pipeline_failure_diagnostics(
             for stage in BLOCKING_STAGE_ORDER
         }
     )
+    result["stage3_status"] = stage3_diagnostic["artifact_status"]
     result.update(
         {
             "stage_diagnostics": stage_diagnostics,
@@ -1232,10 +1363,12 @@ def _radical_analysis_fields(
             return fields
 
     # Only a successful/current stage 4 that requested analysis, or a legacy
-    # stage 4 without request metadata, may consume a discovered artifact.
+    # stage 4 without request metadata, may consume its branch-bound artifact.
     # This ordering prevents stale JSON from overriding failed/not-requested/
     # skipped state in the authoritative stage-4 result.
-    radical_path = _radical_json_path(job_root, tag, direction, stage4_data)
+    radical_path = _radical_json_path(
+        job_root, tag, direction, stage4_path, stage4_data
+    )
     if radical_path is None:
         if stage4_data is None:
             fields["radical_analysis_status"] = "stage4_missing"
@@ -1761,7 +1894,11 @@ def main() -> int:
         "--benchmark-csv",
         default=str(Path(__file__).resolve().parents[1] / "validation_data" / "benchmark_cases.csv"),
     )
-    parser.add_argument("--direction", default="reduction")
+    parser.add_argument(
+        "--direction",
+        choices=("reduction", "oxidation"),
+        default="reduction",
+    )
     parser.add_argument("--n-values", type=int, nargs="+", default=[1, 2, 3, 4])
     parser.add_argument(
         "--diagnostic-log-tail-lines",
@@ -1795,13 +1932,14 @@ def main() -> int:
             expected_job = expected_jobs_by_n.get(n, {}).get(expected_tag or "")
             row: Dict[str, Any] = {
                 "n": n,
+                "direction": args.direction,
                 "conformer": (
                     _conformer_label(stage5_json)
                     if stage5_json
                     else _conformer_label_from_tag(expected_tag or "")
                 ),
                 "tag": expected_tag,
-                "case_id": BENCHMARK_CASE_ID_BY_N.get(n),
+                "case_id": _benchmark_case_id(n, args.direction),
             }
             job_root = _job_root_for_result(
                 project_root, n, expected_job, stage5_json
@@ -1922,7 +2060,12 @@ def main() -> int:
                 )
             else:
                 row["paper_V_vs_Li"] = None
-                row["note"] = "No CPCM benchmark row for this n (reference-only)"
+                row["note"] = (
+                    "LiEC Table-4 CPCM benchmark is reduction-only and is not "
+                    "applicable to oxidation."
+                    if args.direction == "oxidation"
+                    else "No CPCM benchmark row for this n (reference-only)"
+                )
 
             table.append(row)
 
@@ -2032,7 +2175,7 @@ def main() -> int:
 
     sampled_state_minima = []
     for n in sorted(args.n_values):
-        case_id = BENCHMARK_CASE_ID_BY_N.get(n)
+        case_id = _benchmark_case_id(n, args.direction)
         try:
             minimum = _sampled_state_minima(
                 n,
@@ -2049,6 +2192,12 @@ def main() -> int:
                 "sampled_minimum_not_guaranteed": True,
                 "aggregation_error": f"{type(exc).__name__}: {exc}",
             }
+        minimum.setdefault("direction", args.direction)
+        if args.direction == "oxidation":
+            minimum["benchmark_comparison_note"] = (
+                "LiEC Table-4 CPCM benchmark is reduction-only; oxidation comparison "
+                "is not applicable."
+            )
         sampled_state_minima.append(minimum)
 
     summary_header = [
