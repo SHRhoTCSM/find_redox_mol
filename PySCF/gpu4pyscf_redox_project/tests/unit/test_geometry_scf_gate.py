@@ -185,6 +185,7 @@ def test_geometry_scanner_never_evaluates_gradient_when_retry_fails() -> None:
 
     assert mf.energy_scanner.gradient_calls == 0
     assert caught.value.context == {
+        "scf_phase": "geometry_evaluation",
         "geometry_evaluation": 1,
         "gradient_evaluated": False,
     }

@@ -614,14 +614,14 @@ def test_scf_retry_does_not_repeat_an_identical_extended_profile(
         dry_run=False,
     ).run(request, {2: request.result_json})
 
-    # The normal attempt gets exactly one stronger extended-profile retry.
-    # Stabilization and fresh-density actions are not advertised because the
-    # current adapter cannot execute them differently from that same profile.
-    assert outcome.status == "blocked"
+    # Non-Stage-4 requests get exactly one bounded extended-profile retry.
+    # Repeating the same failure exhausts that action instead of launching an
+    # identical third calculation.
+    assert outcome.status == "exhausted"
     assert len(calls) == 2
     assert "DIRECT_SOLVATION_SCF_RETRY_PROFILE" not in calls[0][1]
     assert calls[1][1]["DIRECT_SOLVATION_SCF_RETRY_PROFILE"] == "extended"
-    assert "missing prerequisites" in outcome.decision["reason"]
+    assert "increase_scf_iterations budget exhausted" in outcome.decision["reason"]
 
 
 def test_nonzero_exit_preserves_structured_imaginary_frequency_failure(
