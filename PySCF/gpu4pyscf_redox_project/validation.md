@@ -63,6 +63,11 @@ python scripts/validations/validate_benchmark_manifest.py \
 - 서로 다른 seed/conformer에서 같은 minimum basin을 재현
 - Li coordination, ligand loss, ring opening, cluster fragmentation 기록
 - relaxed state에서 최종 gradient와 Hessian 확인
+- Stage 4 recovery가 사용된 경우 `scf_recovery` provenance에서 v3 strategy와
+  `apply_to_phase`를 확인한다. Lower-basis이면 geometry의 `def2-SVP→def2-SVPD` 또는
+  final SP의 `def2-TZVP→def2-TZVPD` source/target basis, electron-count audit와
+  `lower_basis_energy_accepted=false`를 확인하고, 실제 gradient/final energy SCF가
+  production Hamiltonian의 zero-shift/zero-damping DIIS로 수렴했는지 확인
 
 현재 자동 spin inference는 parity만 사용하고 ground state를 찾지 않는다. Stage 1과
 Stage 4는 geomeTRIC convergence와 geometry-point SCF gate를 확인하고, schema-v2
@@ -79,6 +84,7 @@ multiplicity scan과 global-minimum/conformer completeness는 publication gate�
 | 검사 | 초기 목표 | 의미 |
 |---|---:|---|
 | 동일 fixed geometry/restart replay | `≤1e-7 Ha` | deterministic/backend reproducibility |
+| Stage 4 recovery 후 production cleanup replay | `≤1e-7 Ha` | seed가 아니라 accepted production DIIS energy의 재현성 |
 | CPU↔GPU electronic energy | 목표 `1e-7`, 최대 `1e-6 Ha` | backend parity |
 | 저장 ΔSCF 산식 | `≤1e-8 eV` | JSON 산식 |
 | grid level 3→4/5 redox Δ | `≤0.01 eV` | quadrature sensitivity |
@@ -242,6 +248,23 @@ Test marker는 tracked `tests/conftest.py`에서 등록하므로 ignored/local
 portable 실행 명령은 위의 `pytest -q tests/unit`이다. 실제 GPU/PySCF pilot은
 [README.md](README.md)의 실행 절차를 따라 별도로 검증한다.
 
+Stage 4 SCF recovery의 unit test는 handler ordering, geometry/final-SP phase별 action
+materialization, 두 lower-basis density projection/electron count, one-shot Newton
+seed와 mandatory target cleanup, 그리고 `FORCE=0` v3 terminal-policy migration
+state를 검사한다. OOM/preemption resource action이 active SCF remedy와 최신 checkpoint를
+함께 보존하는 adapter regression도 포함한다. 그러나 이것은
+GPU4PySCF density fitting + UKS + IEF-PCM 조합에서 `atom`/`huckel`/projection/Newton이
+실제로 수렴한다는 증거가 아니다. Release pilot에서는 각 strategy를 강제로 한 번씩
+실행하고 다음을 보존한다.
+
+- inner canonical damping/shift/de-shift와 마지막 zero-shift cleanup attempt history
+- geometry `SVP→SVPD`와 final-SP `TZVP→TZVPD` source log, projected electron count와
+  production cleanup energy 및 phase routing
+- Newton/CIAH seed energy가 최종 energy로 채택되지 않았다는 provenance
+- 성공 result의 ordinary production DIIS final SPE 및 radical artifact
+- current success skip, same-policy terminal no-op, old-policy terminal의 일회 pristine
+  migration과 migration 전후 동일한 cumulative `budget_lineage_id`
+
 현재 unit test는 다음을 고정한다.
 
 - 요청한 XC/basis 밖의 active set 금지
@@ -254,6 +277,8 @@ portable 실행 명령은 위의 `pytest -q tests/unit`이다. 실제 GPU/PySCF 
 - calculation log의 effective-method JSON block
 - EA/IP 부호와 resume/state invalidation
 - standard-state/ensemble helper의 정의
+- Stage 4 SCF recovery ordering/phase materialization, 두 projected density validation,
+  Newton-seed cleanup 및 bounded FORCE=0 v3 recovery-policy migration
 
 ## Schema-v2 hard gates
 

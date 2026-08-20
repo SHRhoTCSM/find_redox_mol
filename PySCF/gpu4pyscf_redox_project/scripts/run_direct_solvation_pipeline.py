@@ -40,6 +40,11 @@ from direct_solvation_retry import (
     StageEvidence,
     file_sha256,
 )
+from scf_recovery import (
+    FRESH_GUESS_CANDIDATES,
+    SCF_RECOVERY_POLICY_VERSION,
+    SUPPORTED_FRESH_GUESSES,
+)
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -276,6 +281,10 @@ class Protocol:
     allow_extreme_charge: bool
     max_center_gradient_au: float
     max_hessian_antisymmetry: float
+    scf_recovery_fresh_guesses: Tuple[str, ...] = FRESH_GUESS_CANDIDATES
+    scf_recovery_seed_basis: Optional[str] = "def2-svp"
+    scf_recovery_final_seed_basis: Optional[str] = "def2-tzvp"
+    scf_recovery_newton: bool = True
 
     def identity(self) -> Dict[str, Any]:
         return {
@@ -303,6 +312,11 @@ class Protocol:
             ),
             "max_center_gradient_au": self.max_center_gradient_au,
             "max_hessian_antisymmetry": self.max_hessian_antisymmetry,
+            "scf_recovery_policy_version": SCF_RECOVERY_POLICY_VERSION,
+            "scf_recovery_fresh_guesses": list(self.scf_recovery_fresh_guesses),
+            "scf_recovery_seed_basis": self.scf_recovery_seed_basis,
+            "scf_recovery_final_seed_basis": self.scf_recovery_final_seed_basis,
+            "scf_recovery_newton": self.scf_recovery_newton,
             "run_stage3": self.run_stage3,
             "run_stage5": self.run_stage5,
             "radical_analysis": self.radical_analysis,
@@ -491,6 +505,85 @@ class FrequencyCorrectionLedger:
 
 class ActionExecutionError(RuntimeError):
     """Raised when the runner cannot faithfully execute a selected action."""
+
+
+_STAGE4_SCF_RECOVERY_OPTIONS = frozenset(
+    {
+        "--target-initial-guess",
+        "--target-density-seed-basis",
+        "--target-final-density-seed-basis",
+        "--target-scf-solver",
+        "--target-scf-recovery-phase",
+    }
+)
+
+
+def _stage4_scf_recovery_args(arguments: Sequence[str]) -> Tuple[str, ...]:
+    """Extract the numerical/root seed options that a resource retry must retain.
+
+    OOM and scheduler-preemption corrections change admission/resources, not
+    the SCF remedy being evaluated.  Reconstructing such a child from the base
+    Stage-4 command would silently consume an atom/Hueckel/projection/Newton
+    correction without actually completing it.
+    """
+
+    selected: List[str] = []
+    index = 0
+    values = tuple(arguments)
+    while index < len(values):
+        option = values[index]
+        if option in _STAGE4_SCF_RECOVERY_OPTIONS:
+            if index + 1 >= len(values) or values[index + 1].startswith("--"):
+                raise ActionExecutionError(
+                    f"Stage-4 SCF recovery option lacks its value: {option}"
+                )
+            selected.extend((option, values[index + 1]))
+            index += 2
+            continue
+        index += 1
+    return tuple(selected)
+
+
+def _preserve_scf_recovery_for_resource_retry(
+    plan: ActionPlan,
+    *,
+    request: StageRequest,
+    action: CorrectionAction,
+    previous_command_args: Sequence[str],
+    previous_environment: Mapping[str, str],
+    previous_exclusive: bool = False,
+) -> ActionPlan:
+    """Layer an OOM/preemption resource action over the active SCF remedy."""
+
+    if request.number != 4 or action.handler not in {
+        "OOMHandler",
+        "WalltimePreemptionHandler",
+    }:
+        return plan
+    recovery_args = _stage4_scf_recovery_args(previous_command_args)
+    if not recovery_args:
+        return plan
+    environment: Dict[str, str] = {}
+    retry_profile = previous_environment.get(
+        "DIRECT_SOLVATION_SCF_RETRY_PROFILE"
+    )
+    if isinstance(retry_profile, str) and retry_profile:
+        environment["DIRECT_SOLVATION_SCF_RETRY_PROFILE"] = retry_profile
+    environment.update(dict(plan.environment))
+    effective_exclusive = bool(previous_exclusive or plan.exclusive)
+    if effective_exclusive:
+        environment["DIRECT_SOLVATION_EXCLUSIVE_GPU"] = "1"
+    else:
+        environment.pop("DIRECT_SOLVATION_EXCLUSIVE_GPU", None)
+    return ActionPlan(
+        command_args=recovery_args + tuple(plan.command_args),
+        environment=environment,
+        input_artifacts=tuple(plan.input_artifacts),
+        pristine_input_artifacts=plan.pristine_input_artifacts,
+        restart_mode=plan.restart_mode,
+        exclusive=effective_exclusive,
+        restart_pristine_generation=plan.restart_pristine_generation,
+    )
 
 
 def _attempt_directory(state_root: Path, attempt: Attempt) -> Path:
@@ -1818,6 +1911,19 @@ def _action_plan(
     env: Dict[str, str] = {}
     extra_inputs: Tuple[ArtifactRecord, ...] = ()
 
+    def _stage4_scf_phase() -> str:
+        raw_phase = action.parameters.get("apply_to_phase", "both")
+        phase = str(raw_phase).strip().lower()
+        if phase not in {"geometry", "final_sp", "both"}:
+            raise ActionExecutionError(
+                f"unsupported Stage-4 SCF recovery phase: {raw_phase!r}"
+            )
+        return phase
+
+    def _stage4_scf_phase_args() -> List[str]:
+        phase = _stage4_scf_phase()
+        return ["--target-scf-recovery-phase", phase]
+
     if action_type in {"rebuild_input_and_provenance_manifest"}:
         refreshed = _refresh_input_artifacts(pristine_inputs)
         return ActionPlan(
@@ -1853,6 +1959,85 @@ def _action_plan(
             )
             args.extend(checkpoint_args)
             extra_inputs += checkpoint_inputs
+    elif action_type == "restart_with_fresh_density_guess":
+        if request.number != 4:
+            raise ActionExecutionError(
+                "fresh density recovery is implemented only for Stage 4"
+            )
+        guess = action.parameters.get("guess")
+        if not isinstance(guess, str) or guess not in SUPPORTED_FRESH_GUESSES:
+            raise ActionExecutionError(
+                f"unsupported bounded Stage-4 density guess: {guess!r}"
+            )
+        args.extend(["--target-initial-guess", guess])
+        args.extend(_stage4_scf_phase_args())
+        env["DIRECT_SOLVATION_SCF_RETRY_PROFILE"] = "standard"
+        checkpoint_args, checkpoint_inputs = _geometry_checkpoint_plan(
+            request,
+            attempt,
+            protocol,
+            state_root,
+            required=False,
+            job_lock_fd=job_lock_fd,
+        )
+        args.extend(checkpoint_args)
+        extra_inputs += checkpoint_inputs
+    elif action_type == "lower_level_density_guess_then_target_cleanup":
+        if request.number != 4:
+            raise ActionExecutionError(
+                "lower-basis density recovery is implemented only for Stage 4"
+            )
+        seed_basis = action.parameters.get("seed_basis")
+        final_seed_basis = action.parameters.get("final_seed_basis")
+        recovery_phase = _stage4_scf_phase()
+        has_geometry_seed = isinstance(seed_basis, str) and bool(seed_basis.strip())
+        has_final_seed = (
+            isinstance(final_seed_basis, str) and bool(final_seed_basis.strip())
+        ) or has_geometry_seed
+        if (
+            recovery_phase in {"geometry", "both"} and not has_geometry_seed
+        ) or (
+            recovery_phase == "final_sp" and not has_final_seed
+        ):
+            raise ActionExecutionError(
+                f"no lower-basis density seed is configured for {recovery_phase}"
+            )
+        if has_geometry_seed:
+            args.extend(["--target-density-seed-basis", seed_basis])
+        if isinstance(final_seed_basis, str) and final_seed_basis.strip():
+            args.extend(
+                ["--target-final-density-seed-basis", final_seed_basis]
+            )
+        args.extend(_stage4_scf_phase_args())
+        env["DIRECT_SOLVATION_SCF_RETRY_PROFILE"] = "standard"
+        checkpoint_args, checkpoint_inputs = _geometry_checkpoint_plan(
+            request,
+            attempt,
+            protocol,
+            state_root,
+            required=False,
+            job_lock_fd=job_lock_fd,
+        )
+        args.extend(checkpoint_args)
+        extra_inputs += checkpoint_inputs
+    elif action_type == "use_alternate_scf_solver":
+        if request.number != 4 or action.parameters.get("solver") != "newton":
+            raise ActionExecutionError(
+                "only the bounded Stage-4 Newton/CIAH seed is implemented"
+            )
+        args.extend(["--target-scf-solver", "newton"])
+        args.extend(_stage4_scf_phase_args())
+        env["DIRECT_SOLVATION_SCF_RETRY_PROFILE"] = "standard"
+        checkpoint_args, checkpoint_inputs = _geometry_checkpoint_plan(
+            request,
+            attempt,
+            protocol,
+            state_root,
+            required=False,
+            job_lock_fd=job_lock_fd,
+        )
+        args.extend(checkpoint_args)
+        extra_inputs += checkpoint_inputs
     elif action_type == "reinitialize_pcm_backend":
         # Every attempt is a new process, so all geometry-dependent PCM state
         # and caches are rebuilt without changing the physical PCM contract.
@@ -1906,7 +2091,15 @@ def _action_plan(
                 f"electronic guess_index {guess_index} exceeds the configured registry"
             )
         guess = str(guesses[guess_index])
-        if guess not in {"minao", "atom", "huckel", "hcore", "1e", "sap"}:
+        if guess not in {
+            "minao",
+            "atom",
+            "huckel",
+            "hcore",
+            "1e",
+            "sap",
+            "vsap",
+        }:
             raise ActionExecutionError(
                 f"configured Stage 4 electronic guess is unsupported: {guess!r}"
             )
@@ -1950,9 +2143,6 @@ def _action_plan(
         "restart_hessian_backend",
         "select_profile_compatible_hessian_backend",
         "stabilize_scf_and_deshift",
-        "restart_with_fresh_density_guess",
-        "use_alternate_scf_solver",
-        "lower_level_density_guess_then_target_cleanup",
         "stability_analysis_and_restart",
         "state_following_from_last_valid_checkpoint",
         "configured_lower_level_preoptimization",
@@ -1978,6 +2168,7 @@ def _reconcile_orphan_child_success(
     store: RetryStateStore,
     attempt: Attempt,
     request: StageRequest,
+    reason: str = "orphan_child_current_result_reconciled",
 ) -> Mapping[str, Any]:
     """Bind a child-produced current result to its unfinished attempt.
 
@@ -2013,7 +2204,7 @@ def _reconcile_orphan_child_success(
             status="success",
             result_artifacts=(result_record,),
             summary={
-                "reason": "orphan_child_current_result_reconciled",
+                "reason": reason,
                 "canonical_result_sha256": source_sha,
             },
         )
@@ -2046,6 +2237,44 @@ class StageExecutor:
         self.admission = admission
         self.frequency_correction_ledger = frequency_correction_ledger
         self.job_lock_fd = job_lock_fd
+
+    def _recovery_policy_identity(self, request: StageRequest) -> Dict[str, Any]:
+        """Return retry-adapter identity without changing scientific cache identity."""
+
+        return {
+            "adapter_revision": SCF_RECOVERY_POLICY_VERSION,
+            "stage": request.name,
+            "ordered_stage4_scf_actions": [
+                *(
+                    f"fresh_guess:{guess}"
+                    for guess in self.protocol.scf_recovery_fresh_guesses
+                ),
+                *(
+                    [
+                        "lower_basis_density:"
+                        f"geometry={self.protocol.scf_recovery_seed_basis}:"
+                        f"final_sp={self.protocol.scf_recovery_final_seed_basis}"
+                    ]
+                    if self.protocol.scf_recovery_seed_basis
+                    or self.protocol.scf_recovery_final_seed_basis
+                    else []
+                ),
+                *(["newton_ciah_seed"] if self.protocol.scf_recovery_newton else []),
+            ] if request.number == 4 else [],
+            "geometry_retry": {
+                "max": self.protocol.geometry_retry_max,
+                "steps": self.protocol.geometry_retry_steps,
+                "trend_window": self.protocol.geometry_trend_window,
+                "trust": self.protocol.geometry_retry_trust,
+                "tmax": self.protocol.geometry_retry_tmax,
+            },
+            "budgets": {
+                "max_total_corrections": self.engine.policy.max_total_corrections,
+                "max_same_failure": self.engine.policy.max_same_failure,
+                "handler_budgets": self.engine.policy.handler_budgets.to_dict(),
+                "action_budgets": self.engine.policy.action_budgets.to_dict(),
+            },
+        }
 
     def run(self, request: StageRequest, paths: Mapping[int, Path]) -> StageOutcome:
         current = _is_current(request, self.job, paths, self.protocol)
@@ -2168,6 +2397,34 @@ class StageExecutor:
                 current_result_valid=False,
             )
 
+        if self.force == 0 and effective_current:
+            # A fully authenticated canonical success remains authoritative even
+            # if an older retry lineage ended in failure (for example after a
+            # crash-window restore).  Bind it to a new immutable completion so
+            # collectors do not continue to prioritize the stale failure, and
+            # do not launch another QC subprocess.
+            reconciliation_attempt = store.create_attempt(
+                selection,
+                input_artifacts=request.input_artifacts,
+                metadata={"reconciliation": "authenticated_current_success"},
+                restart_mode="pristine",
+            )
+            reconciled = _reconcile_orphan_child_success(
+                store=store,
+                attempt=reconciliation_attempt,
+                request=request,
+                reason="authenticated_current_success_reconciled",
+            )
+            return StageOutcome(
+                "skipped_current",
+                request,
+                reconciled,
+                decision={
+                    "status": "success",
+                    "reason": "authenticated_current_success_reconciled",
+                },
+            )
+
         # A prior coordinator can die after it has marked an unfinished attempt
         # interrupted but before it creates the replacement attempt.  Preserve
         # that narrowly defined recovery privilege across another invocation;
@@ -2183,6 +2440,65 @@ class StageExecutor:
             == "coordinator_recovered_unfinished_attempt"
         ):
             recovered_unfinished_attempt = selection.parent_attempt
+
+        recovery_policy_identity = self._recovery_policy_identity(request)
+        terminal_policy_migration = False
+        # Recovery-policy upgrades may reopen only a completed QC failure.
+        # Cancellation and interruption are lifecycle states, not evidence
+        # that a newer numerical adapter should spend another calculation.
+        if (
+            self.force == 0
+            and request.number == 4
+            and recovered_unfinished_attempt is None
+            and selection.mode == "create_checkpoint"
+            and selection.parent_completion is not None
+            and selection.parent_completion.status == "failed"
+        ):
+            prior_decision = selection.parent_completion.summary.get(
+                "retry_decision", {}
+            )
+            prior_status = (
+                str(prior_decision.get("status", ""))
+                if isinstance(prior_decision, Mapping)
+                else ""
+            )
+            prior_policy = selection.parent_completion.summary.get(
+                "recovery_policy_identity"
+            )
+            prior_policy_value = (
+                prior_policy.to_dict()
+                if hasattr(prior_policy, "to_dict")
+                else dict(prior_policy)
+                if isinstance(prior_policy, Mapping)
+                else prior_policy
+            )
+            if (
+                (
+                    prior_status in {"blocked", "exhausted", "not_applicable"}
+                    or (not prior_status and prior_policy_value is None)
+                )
+                and prior_policy_value != recovery_policy_identity
+            ):
+                # A newly implemented adapter policy may reopen one bounded
+                # pristine Stage-4 attempt, but must preserve the cumulative
+                # correction budget lineage.  The policy is deliberately not
+                # part of scientific/current-result identity, so successes are
+                # never invalidated by a numerical recovery-code revision.
+                selection = store.select(
+                    force_mode=1,
+                    run_id=(
+                        f"{self.run_id}:terminal-policy-migration:"
+                        f"{SCF_RECOVERY_POLICY_VERSION}"
+                    ),
+                    case_id=self.job.case_id,
+                    stage=request.name,
+                    state_id=request.state_id,
+                    pristine_inputs=request.input_artifacts,
+                    metadata=identity_metadata,
+                    current_result_valid=False,
+                    continue_budget_lineage=True,
+                )
+                terminal_policy_migration = True
 
         correction: Optional[CorrectionAction] = None
         command_overrides: List[str] = []
@@ -2365,6 +2681,8 @@ class StageExecutor:
                 metadata={
                     "tag": self.job.tag,
                     "retry_generation_id": selection.generation_id,
+                    "terminal_policy_migration": terminal_policy_migration,
+                    "recovery_policy_identity": recovery_policy_identity,
                 },
                 restart_mode=attempt_restart_mode,
             )
@@ -2487,7 +2805,11 @@ class StageExecutor:
                         attempt_id=attempt.attempt_id,
                         status="success",
                         result_artifacts=(result_record,),
-                        summary={"returncode": 0},
+                        summary={
+                            "returncode": 0,
+                            "recovery_policy_identity": recovery_policy_identity,
+                            "terminal_policy_migration": terminal_policy_migration,
+                        },
                     )
                 )
                 return StageOutcome("success", request, result)
@@ -2535,9 +2857,25 @@ class StageExecutor:
                     request.electronic_state_policy.get("electronic_guesses")
                 ),
                 "verified_frequency_diagnostic": verified_frequency_seeds,
-                "backend_scf_iteration_control": True,
+                # The canonical target SCF already runs the complete bounded
+                # damping/shift/de-shift/zero-cleanup ladder.  Repeating the
+                # old 600/900-cycle profile is deliberately disabled.
+                "backend_scf_iteration_control": request.number != 4,
                 "backend_scf_stabilization_control": False,
-                "backend_fresh_density_guess": False,
+                "backend_fresh_density_guess": bool(
+                    request.number == 4
+                    and self.protocol.scf_recovery_fresh_guesses
+                ),
+                "configured_lower_level_guess_method": bool(
+                    request.number == 4
+                    and (
+                        self.protocol.scf_recovery_seed_basis
+                        or self.protocol.scf_recovery_final_seed_basis
+                    )
+                ),
+                "backend_alternate_scf_solver": bool(
+                    request.number == 4 and self.protocol.scf_recovery_newton
+                ),
                 "hessian_transient_failure": False,
                 "backend_memory_controls": False,
                 "profile_allows_pcm_numerical_refinement": False,
@@ -2559,6 +2897,23 @@ class StageExecutor:
                     "safe_checkpoint_path": str(request.trajectory_xyz)
                     if request.trajectory_xyz
                     else None,
+                    "scf_recovery_fresh_guesses": list(
+                        self.protocol.scf_recovery_fresh_guesses
+                    ) if request.number == 4 else [],
+                    "scf_recovery_seed_basis": (
+                        self.protocol.scf_recovery_seed_basis
+                        if request.number == 4
+                        else None
+                    ),
+                    "scf_recovery_final_seed_basis": (
+                        self.protocol.scf_recovery_final_seed_basis
+                        if request.number == 4
+                        else None
+                    ),
+                    "scf_recovery_newton": bool(
+                        request.number == 4 and self.protocol.scf_recovery_newton
+                    ),
+                    "scf_recovery_policy_version": SCF_RECOVERY_POLICY_VERSION,
                 },
                 capabilities=capabilities,
                 trajectory_summary=trajectory,
@@ -2652,6 +3007,8 @@ class StageExecutor:
                     summary={
                         "returncode": completed.returncode,
                         "retry_decision": decision_payload,
+                        "recovery_policy_identity": recovery_policy_identity,
+                        "terminal_policy_migration": terminal_policy_migration,
                     },
                 )
             )
@@ -2698,6 +3055,14 @@ class StageExecutor:
                     attempt_dir,
                     pristine_inputs,
                     job_lock_fd=self.job_lock_fd,
+                )
+                plan = _preserve_scf_recovery_for_resource_retry(
+                    plan,
+                    request=request,
+                    action=decision.action,
+                    previous_command_args=command_overrides,
+                    previous_environment=env_overrides,
+                    previous_exclusive=exclusive_next_attempt,
                 )
             except (ActionExecutionError, OSError, RuntimeError, ValueError) as exc:
                 store.append_correction(
@@ -3811,6 +4176,10 @@ _MANIFEST_PROTOCOL_FIELDS: Mapping[str, str] = {
     "allow_extreme_charge": "bool",
     "max_center_gradient_au": "float",
     "max_hessian_antisymmetry": "float",
+    "scf_recovery_fresh_guesses": "string_list",
+    "scf_recovery_seed_basis": "optional_str",
+    "scf_recovery_final_seed_basis": "optional_str",
+    "scf_recovery_newton": "bool",
 }
 _MANIFEST_EXECUTION_FIELDS: Mapping[str, str] = {
     "max_parallel": "int",
@@ -3968,6 +4337,12 @@ def _coerce_manifest_value(
         ):
             raise ValueError(f"{label} must be a list of non-empty strings")
         return list(value)
+    if kind == "optional_str":
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} must be null or a non-empty string")
+        return value.strip()
     if kind == "budget_mapping":
         if not isinstance(value, Mapping):
             raise ValueError(f"{label} must be an object")
@@ -4066,6 +4441,42 @@ def _protocol_from_args(args: argparse.Namespace) -> Protocol:
             "--python must resolve to the coordinator interpreter because "
             "stage-current software-version validation runs in-process"
         )
+    fresh_guesses = tuple(str(value).strip().lower() for value in args.scf_recovery_fresh_guesses)
+    if (
+        not fresh_guesses
+        or len(set(fresh_guesses)) != len(fresh_guesses)
+        or any(guess not in SUPPORTED_FRESH_GUESSES for guess in fresh_guesses)
+    ):
+        raise ValueError(
+            "--scf-recovery-fresh-guesses must be a non-empty, duplicate-free "
+            f"subset of {sorted(SUPPORTED_FRESH_GUESSES)}"
+        )
+    seed_basis_value = args.scf_recovery_seed_basis
+    seed_basis = (
+        None
+        if seed_basis_value is None
+        or str(seed_basis_value).strip().lower() in {"none", "off", "disabled"}
+        else str(seed_basis_value).strip()
+    )
+    if seed_basis is not None and seed_basis.lower() == str(args.opt_basis).lower():
+        raise ValueError(
+            "--scf-recovery-seed-basis must differ from the production optimization basis"
+        )
+    final_seed_basis_value = args.scf_recovery_final_seed_basis
+    final_seed_basis = (
+        None
+        if final_seed_basis_value is None
+        or str(final_seed_basis_value).strip().lower()
+        in {"none", "off", "disabled"}
+        else str(final_seed_basis_value).strip()
+    )
+    if (
+        final_seed_basis is not None
+        and final_seed_basis.lower() == str(args.final_basis).lower()
+    ):
+        raise ValueError(
+            "--scf-recovery-final-seed-basis must differ from the production final basis"
+        )
     return Protocol(
         python=str(Path(configured_python).resolve()),
         device=args.device,
@@ -4095,6 +4506,10 @@ def _protocol_from_args(args: argparse.Namespace) -> Protocol:
         allow_extreme_charge=args.allow_extreme_charge,
         max_center_gradient_au=args.max_center_gradient_au,
         max_hessian_antisymmetry=args.max_hessian_antisymmetry,
+        scf_recovery_fresh_guesses=fresh_guesses,
+        scf_recovery_seed_basis=seed_basis,
+        scf_recovery_final_seed_basis=final_seed_basis,
+        scf_recovery_newton=args.scf_recovery_newton,
     )
 
 
@@ -4135,6 +4550,41 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-extreme-charge", action="store_true")
     parser.add_argument("--max-center-gradient-au", type=float, default=3.0e-4)
     parser.add_argument("--max-hessian-antisymmetry", type=float, default=1.0e-5)
+    parser.add_argument(
+        "--scf-recovery-fresh-guesses",
+        nargs="*",
+        default=list(FRESH_GUESS_CANDIDATES),
+        help=(
+            "Ordered Stage-4 fresh density guesses after the canonical "
+            "damping/de-shift ladder (default: atom huckel; vsap is explicit opt-in)."
+        ),
+    )
+    parser.add_argument(
+        "--scf-recovery-seed-basis",
+        default="def2-svp",
+        help=(
+            "Cheaper basis used only to generate a projected Stage-4 density; "
+            "use 'none' to disable."
+        ),
+    )
+    parser.add_argument(
+        "--scf-recovery-final-seed-basis",
+        default="def2-tzvp",
+        help=(
+            "Cheaper same-cardinality basis used only to seed the final Stage-4 "
+            "single point (default: def2-TZVP -> def2-TZVPD); use 'none' to disable."
+        ),
+    )
+    parser.add_argument(
+        "--scf-recovery-newton",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable one bounded Newton/CIAH density-seed attempt as the last SCF "
+            "remedy. The backend capability is checked at runtime and the resulting "
+            "density must still pass production DIIS cleanup."
+        ),
+    )
     parser.add_argument("--max-total-corrections", type=int, default=20)
     parser.add_argument("--max-same-failure", type=int, default=6)
     parser.add_argument("--dry-run", action="store_true")

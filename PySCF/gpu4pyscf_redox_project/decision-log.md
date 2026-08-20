@@ -5,6 +5,55 @@
 [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md), 현재 scientific
 경계는 [protocol.md](protocol.md)를 우선한다.
 
+## 2026-08-20 — Stage 4 SCF recovery ladder와 terminal-policy migration 채택
+
+**결정:** Stage 4의 한 process 안에서는 기존 production SCF ladder인 ordinary DIIS
+→ mild/strong damping·level shift → de-shift → mandatory zero-shift/zero-damping
+cleanup을 유지한다. 이 ladder 전체가 실패한 뒤 outer `SCFConvergenceHandler`는
+기본 순서 `atom` fresh density → `huckel` fresh density → same-XC/same-PCM
+lower-basis density projection을 한 attempt에 하나씩 적용한다. Bounded Newton/CIAH
+density seed는 마지막 한 번의 기본 bounded remedy로 적용한다. Geometry evaluation의
+기본 source basis는 `def2-svp`,
+final single point의 기본 source basis는 `def2-tzvp`이며 각각 production
+`def2-SVPD`, `def2-TZVPD`로 density를 투영한다. Lower-basis와 Newton energy는
+모두 버리고, production-basis ordinary DIIS zero-shift/zero-damping cleanup을
+통과한 density/energy에만 gradient와 최종 결과를 허용한다.
+
+`stage4-scf-recovery-v3`는 structured `scf_context` 정보에 따라 correction을
+`geometry` 또는 `final_sp` failure phase에만 적용한다. Phase가 없는 과거
+artifact는 두 phase 중 어디서 실패했는지 증명할 수 없으므로 `both`로 fail-safe
+routing한다. 기본 fresh guess는 `atom` → `huckel`이다. `vsap`은 설치된
+GPU4PySCF UKS의 VSAP alias capability가 정상임을 runtime에서 확인할 수
+있을 때만 명시적 opt-in으로 허용하고 plain `sap`은 사용하지 않는다.
+
+**이유:** 동일한 SCF cycle cap만 150/300/600처럼 반복하는 것은 같은 density
+basin에서 계산량만 늘릴 수 있다. Fresh density, basis projection과 second-order seed는
+서로 다른 수치 진입점을 제공하면서 XC, PCM, geometry와 accepted production
+Hamiltonian은 보존한다. Density projection은 atom/geometry/charge/spin,
+Hermiticity와 electron count를 검증한다. Cheap functional preoptimization, smearing,
+`hcore/1e` 기본 guess, stability/MOM/state-following은 비용·물리적 의미 또는 현재 API
+경계 때문에 이 수치-convergence ladder에 넣지 않는다. GPU4PySCF의 구체 molecular
+SCF/DFT class에는 Newton override가 있지만 density fitting + UKS + IEF-PCM 조합의
+실제 호환성과 수렴 이득은 대표 GPU smoke에서 별도 확인한다.
+
+**FORCE 결정:** Recovery adapter revision은 scientific result identity나 geometry
+checkpoint identity에 넣지 않는다. 따라서 current success는 그대로 skip한다. 같은
+recovery policy로 terminal인 Stage 4 lineage는 다음 `FORCE=0`에서도 no-op이다. 다만
+과거 terminal completion의 `recovery_policy_identity`가 다르거나 없으면 새로 구현된
+strategy를 적용할 수 있도록 한 번만 pristine migration generation을 만들고,
+`continue_budget_lineage=true`로 과거 correction history와 누적 budget을 이어받는다.
+새 completion에 current policy identity를 기록하므로 같은 policy가 무료 migration을
+반복하지 않는다.
+인증된 canonical current success와 과거 failed retry lineage가 공존하면 QC
+subprocess를 재실행하지 않고 current result를 새 immutable success completion에
+바인딩하여 collector가 stale failure를 우선하지 않게 한다.
+
+**경계/검증 상태:** 이 기능은 numerical convergence recovery이지 SCF stability,
+lowest-energy root 또는 fragment localization 증명이 아니다. Stage 4 final
+Löwdin/SOMO/spin-density와 electronic-state gate는 계속 독립적으로 적용한다. Unit
+contract는 추가됐지만 GPU4PySCF/DF/UKS/IEF-PCM 실제 integration과 대표 실패 case의
+수렴률은 원격 GPU pilot에서 별도 검증해야 한다.
+
 ## 2026-08-20 — direct-solution retry branch의 현재 실행 경계 고정
 
 **결정:** 조성 독립 automatic retry의 canonical entrypoint는

@@ -7,12 +7,20 @@
 > 새 실행의 authoritative 계약은
 > [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)를 따른다.
 
-이 문서의 환경 변수, `GEOM_RETRY_MAX=2` 기본값과
-`results_stage*/geometry_retry/` layout은 **legacy shell engine**의 계약이다.
+이 문서의 환경 변수와 `results_stage*/geometry_retry/` layout은 **legacy shell
+engine**의 계약이다.
 Standalone `scripts/run_direct_solvation_pipeline.py`의 handler engine은 기본
 `--geometry-retry-max 3`과 `retry_engine/<stage>/<state>/` lineage를 사용한다.
-`run_liec_n_pcm.sh`은 `GEOM_RETRY_MAX`를 handler CLI로 전달하므로 기본값 2를
-유지한다. 두 engine의 attempt/budget 파일을 같은 것으로 해석하지 않는다.
+`run_liec_n_pcm.sh`의 `GEOM_RETRY_MAX` 기본값도 현재 3이며 handler CLI와 legacy
+loop에 전달된다. 두 engine의 attempt/budget 파일을 같은 것으로 해석하지 않는다.
+
+Stage 4의 `atom`/`huckel` fresh density, lower-basis density projection 및 Newton/CIAH
+seed는 handler engine의 **SCF recovery**이고 이 legacy geometry checkpoint 문서의
+기능이 아니다. Canonical damping/level-shift와 mandatory zero-shift cleanup을 포함한
+현재 계약은 [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md)의
+“handler priority and correction recipes”를 따른다. 그 v3 recovery는 structured
+failure phase를 읽어 geometry evaluation과 final single point를 분리하며, 기본
+projection도 각각 `def2-SVP→def2-SVPD`와 `def2-TZVP→def2-TZVPD`로 다르다.
 
 이 문서는 `run_liec_n_pcm.sh`의 stage1/reference 및 stage4/target geometry
 optimization이 실패했을 때 적용되는 checkpoint/retry 동작을 정의한다.
@@ -26,7 +34,7 @@ optimization이 실패했을 때 적용되는 checkpoint/retry 동작을 정의�
   실행에서 생성한 checkpoint를 사용해 제한된 횟수만 이어서 계산한다.
 - SCF가 수렴하지 않은 좌표에서 계산된 gradient는 사용하지 않는다.
 - OOM, 입력/provenance 오류, 일반 코드 오류를 geometry retry로 감추지 않는다.
-- 무한히 50 step을 추가하지 않고 기본 2회의 retry 후 fail closed한다.
+- 무한히 50 step을 추가하지 않고 기본 3회의 retry 후 fail closed한다.
 
 ## 기본 흐름
 
@@ -45,7 +53,7 @@ attempt 0: canonical initial geometry, MAXSTEPS (기본 200)
            |
            +-- 정체/판단 부족 --> trust=0.05, tmax=0.15, 50 step
                                       |
-                                      +-- 최대 2 retries 후 fail closed
+                                      +-- 최대 3 retries 후 fail closed
 ```
 
 `MAXSTEPS`에 도달했을 때 마지막 callback frame을 무조건 사용하지 않는다.
@@ -138,7 +146,7 @@ displacement branch만 실행한다.
 | 변수 | 기본값 | 의미 |
 |---|---:|---|
 | `AUTO_GEOM_RETRY` | `1` | geometry retry 활성화 |
-| `GEOM_RETRY_MAX` | `2` | 최초 attempt 이후 최대 retry 횟수 |
+| `GEOM_RETRY_MAX` | `3` | 최초 attempt 이후 최대 retry 횟수 |
 | `GEOM_CONTINUE_STEPS` | `50` | retry 한 번당 geometry step |
 | `GEOM_TREND_WINDOW` | `20` | 진행/정체 및 seed 선택에 사용하는 최근 frame 수 |
 | `GEOM_RETRY_TRUST` | `0.05` | 정체 retry의 initial trust radius |
@@ -151,7 +159,7 @@ displacement branch만 실행한다.
 ```bash
 FORCE=0 \
 AUTO_GEOM_RETRY=1 \
-GEOM_RETRY_MAX=2 \
+GEOM_RETRY_MAX=3 \
 GEOM_CONTINUE_STEPS=50 \
 GEOM_TREND_WINDOW=20 \
 MAX_PARALLEL=1 \

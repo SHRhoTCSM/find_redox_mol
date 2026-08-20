@@ -113,6 +113,19 @@ def test_progress_prefers_gradient_or_energy_evidence(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_growing_gradient_overrides_decreasing_energy(tmp_path: Path) -> None:
+    trajectory = tmp_path / "trajectory.xyz"
+    _write_trajectory(trajectory, [-10.0, -10.01, -10.02], [0.1, 0.2, 0.5])
+
+    progress = analyze_recent_progress(read_xyz_trajectory(trajectory), window=3)
+
+    assert progress["energy_delta_hartree"] < 0.0
+    assert progress["gradient_rms_ratio_last_over_first"] == pytest.approx(5.0)
+    assert progress["classification"] == "oscillating"
+    assert progress["optimizer_adjustment"] == "reduced_trust_continuation"
+
+
+@pytest.mark.unit
 def test_retry_failure_classifier_is_bounded() -> None:
     assert classify_failure(
         {

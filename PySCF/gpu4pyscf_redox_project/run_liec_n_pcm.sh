@@ -26,10 +26,14 @@ set -euo pipefail
 #   FINAL_XC=wb97x-d3bj FINAL_BASIS=def2-tzvpd   # stage2+ single-point level (paper-matching basis)
 #   PCM_METHOD=IEF-PCM PCM_EPS=33.6 PCM_LEBEDEV_ORDER=29
 #   MAXSTEPS=200                                  # stage1/stage4 geometry optimization step cap
-#   AUTO_GEOM_RETRY=1 GEOM_RETRY_MAX=2            # bounded retries after a failed attempt
+#   AUTO_GEOM_RETRY=1 GEOM_RETRY_MAX=3            # bounded geometry corrections
 #   GEOM_CONTINUE_STEPS=50 GEOM_TREND_WINDOW=20   # checkpoint continuation policy
 #   GEOM_RETRY_TRUST=0.05 GEOM_RETRY_TMAX=0.15    # used only when progress stalls
 #   ALLOW_LEGACY_GEOM_RETRY=0                       # explicit unsafe one-time import opt-in
+#   SCF_RECOVERY_FRESH_GUESSES="atom huckel"        # safe Stage4 GPU fresh-density order
+#   SCF_RECOVERY_SEED_BASIS=def2-svp                # density only; use none to disable
+#   SCF_RECOVERY_FINAL_SEED_BASIS=def2-tzvp          # final SP: TZVP -> TZVPD density
+#   SCF_RECOVERY_NEWTON=1                           # one bounded final Newton/CIAH seed
 #   DIRECTION=reduction THERMAL_MODEL=both
 #   RUN_STAGE5=1                                  # set to 0 while debugging electronic roots
 #   REFERENCE_PROFILE_JSON=profiles/reference_electrode.LiEC_PCM_33p6_vacuum1p4V.json
@@ -78,12 +82,16 @@ PCM_EPS="${PCM_EPS:-33.6}"
 PCM_LEBEDEV_ORDER="${PCM_LEBEDEV_ORDER:-29}"
 MAXSTEPS="${MAXSTEPS:-200}"
 AUTO_GEOM_RETRY="${AUTO_GEOM_RETRY:-1}"
-GEOM_RETRY_MAX="${GEOM_RETRY_MAX:-2}"
+GEOM_RETRY_MAX="${GEOM_RETRY_MAX:-3}"
 GEOM_CONTINUE_STEPS="${GEOM_CONTINUE_STEPS:-50}"
 GEOM_TREND_WINDOW="${GEOM_TREND_WINDOW:-20}"
 GEOM_RETRY_TRUST="${GEOM_RETRY_TRUST:-0.05}"
 GEOM_RETRY_TMAX="${GEOM_RETRY_TMAX:-0.15}"
 ALLOW_LEGACY_GEOM_RETRY="${ALLOW_LEGACY_GEOM_RETRY:-0}"
+SCF_RECOVERY_FRESH_GUESSES="${SCF_RECOVERY_FRESH_GUESSES:-atom huckel}"
+SCF_RECOVERY_SEED_BASIS="${SCF_RECOVERY_SEED_BASIS:-def2-svp}"
+SCF_RECOVERY_FINAL_SEED_BASIS="${SCF_RECOVERY_FINAL_SEED_BASIS:-def2-tzvp}"
+SCF_RECOVERY_NEWTON="${SCF_RECOVERY_NEWTON:-1}"
 DIRECTION="${DIRECTION:-reduction}"
 THERMAL_MODEL="${THERMAL_MODEL:-both}"
 RUN_STAGE5="${RUN_STAGE5:-1}"
@@ -130,6 +138,32 @@ if [[ "${ALLOW_LEGACY_GEOM_RETRY}" != "0" && "${ALLOW_LEGACY_GEOM_RETRY}" != "1"
 fi
 if [[ "${ALLOW_EXTREME_CHARGE}" != "0" && "${ALLOW_EXTREME_CHARGE}" != "1" ]]; then
   echo "ALLOW_EXTREME_CHARGE must be 0 or 1; got: ${ALLOW_EXTREME_CHARGE}" >&2
+  exit 2
+fi
+if [[ "${SCF_RECOVERY_NEWTON}" != "0" && "${SCF_RECOVERY_NEWTON}" != "1" ]]; then
+  echo "SCF_RECOVERY_NEWTON must be 0 or 1; got: ${SCF_RECOVERY_NEWTON}" >&2
+  exit 2
+fi
+read -r -a SCF_RECOVERY_GUESS_LIST <<< "${SCF_RECOVERY_FRESH_GUESSES}"
+if [[ "${#SCF_RECOVERY_GUESS_LIST[@]}" -eq 0 ]]; then
+  echo "SCF_RECOVERY_FRESH_GUESSES must contain at least one guess" >&2
+  exit 2
+fi
+for scf_guess in "${SCF_RECOVERY_GUESS_LIST[@]}"; do
+  case "${scf_guess}" in
+    atom|vsap|minao|huckel) ;;
+    *)
+      echo "Unsupported SCF recovery guess: ${scf_guess}" >&2
+      exit 2
+      ;;
+  esac
+done
+if [[ -z "${SCF_RECOVERY_SEED_BASIS}" ]]; then
+  echo "SCF_RECOVERY_SEED_BASIS must be a basis name or 'none'" >&2
+  exit 2
+fi
+if [[ -z "${SCF_RECOVERY_FINAL_SEED_BASIS}" ]]; then
+  echo "SCF_RECOVERY_FINAL_SEED_BASIS must be a basis name or 'none'" >&2
   exit 2
 fi
 EXTREME_CHARGE_ARGS=()
@@ -298,7 +332,7 @@ if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
 fi
 
 SELECTED_JOB_COUNT="${#JOB_ROWS[@]}"
-echo "LiECn run configuration: RETRY_ENGINE=${RETRY_ENGINE} FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX}"
+echo "LiECn run configuration: RETRY_ENGINE=${RETRY_ENGINE} FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX} SCF_RECOVERY=${SCF_RECOVERY_FRESH_GUESSES}/${SCF_RECOVERY_SEED_BASIS}/${SCF_RECOVERY_FINAL_SEED_BASIS}/newton:${SCF_RECOVERY_NEWTON}"
 
 # The composition-independent handler owns stage dispatch, typed evidence,
 # correction selection, retry state, and parallel admission.  The original
@@ -339,7 +373,15 @@ if [[ "${RETRY_ENGINE}" == "handler" ]]; then
     --radical-localization-margin "${RADICAL_LOCALIZATION_MARGIN}"
     --max-center-gradient-au "${MAX_CENTER_GRADIENT_AU}"
     --max-hessian-antisymmetry "${MAX_HESSIAN_ANTISYMMETRY}"
+    --scf-recovery-fresh-guesses "${SCF_RECOVERY_GUESS_LIST[@]}"
+    --scf-recovery-seed-basis "${SCF_RECOVERY_SEED_BASIS}"
+    --scf-recovery-final-seed-basis "${SCF_RECOVERY_FINAL_SEED_BASIS}"
   )
+  if [[ "${SCF_RECOVERY_NEWTON}" == "1" ]]; then
+    HANDLER_ARGS+=(--scf-recovery-newton)
+  else
+    HANDLER_ARGS+=(--no-scf-recovery-newton)
+  fi
   if [[ "${ALLOW_EXTREME_CHARGE}" == "1" ]]; then
     HANDLER_ARGS+=(--allow-extreme-charge)
   fi

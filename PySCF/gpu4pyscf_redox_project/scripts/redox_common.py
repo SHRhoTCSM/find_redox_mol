@@ -287,12 +287,23 @@ class _SCFConvergenceGatedGradientScanner:
     cleanup), and only then constructs/evaluates the nuclear gradient object.
     """
 
-    def __init__(self, mf: Any) -> None:
+    def __init__(
+        self,
+        mf: Any,
+        *,
+        initial_density: Optional[Any] = None,
+        initial_density_provenance: Optional[Mapping[str, Any]] = None,
+        initial_scf_solver: str = "diis",
+    ) -> None:
         self._energy_scanner = mf.as_scanner()
         # ``PySCFEngine`` and its diagnostics expect GradScanner-like fields.
         self.base = self._energy_scanner
         self.atmlst = None
         self.evaluations: List[Dict[str, Any]] = []
+        self._initial_density = initial_density
+        self._initial_density_provenance = dict(initial_density_provenance or {})
+        self._initial_scf_solver = str(initial_scf_solver)
+        self._initial_recovery_consumed = False
 
     @property
     def mol(self) -> Any:
@@ -313,10 +324,19 @@ class _SCFConvergenceGatedGradientScanner:
 
     def __call__(self, mol: Any) -> Tuple[float, np.ndarray]:
         evaluation = len(self.evaluations) + 1
+        use_initial_recovery = not self._initial_recovery_consumed
+        initial_density = self._initial_density if use_initial_recovery else None
+        solver = self._initial_scf_solver if use_initial_recovery else "diis"
+        # A projected density or Newton solve is a one-shot restart aid.  Once
+        # the first geometry is accepted, subsequent points should reuse the
+        # preceding production density with the ordinary target solver.
+        self._initial_recovery_consumed = True
         try:
             energy, scf_summary = run_scf_with_retry(
                 self._energy_scanner,
                 mol=mol,
+                initial_dm=initial_density,
+                solver=solver,
             )
         except SCFConvergenceError as exc:
             self.evaluations.append(
@@ -324,6 +344,12 @@ class _SCFConvergenceGatedGradientScanner:
                     "evaluation": evaluation,
                     "scf_converged": False,
                     "gradient_evaluated": False,
+                    "initial_density_provenance": (
+                        dict(self._initial_density_provenance)
+                        if use_initial_recovery and self._initial_density_provenance
+                        else None
+                    ),
+                    "initial_scf_solver": solver,
                     "attempts": [dict(attempt) for attempt in exc.attempts],
                 }
             )
@@ -332,6 +358,7 @@ class _SCFConvergenceGatedGradientScanner:
                 f"{evaluation}; no nuclear gradient was evaluated.",
                 exc.attempts,
                 context={
+                    "scf_phase": "geometry_evaluation",
                     "geometry_evaluation": evaluation,
                     "gradient_evaluated": False,
                 },
@@ -346,6 +373,12 @@ class _SCFConvergenceGatedGradientScanner:
                     "evaluation": evaluation,
                     "scf_converged": False,
                     "gradient_evaluated": False,
+                    "initial_density_provenance": (
+                        dict(self._initial_density_provenance)
+                        if use_initial_recovery and self._initial_density_provenance
+                        else None
+                    ),
+                    "initial_scf_solver": solver,
                     "attempts": attempts,
                 }
             )
@@ -354,6 +387,7 @@ class _SCFConvergenceGatedGradientScanner:
                 f"{evaluation}; no nuclear gradient was evaluated.",
                 attempts,
                 context={
+                    "scf_phase": "geometry_evaluation",
                     "geometry_evaluation": evaluation,
                     "gradient_evaluated": False,
                 },
@@ -369,6 +403,12 @@ class _SCFConvergenceGatedGradientScanner:
                 "evaluation": evaluation,
                 "scf_converged": True,
                 "gradient_evaluated": True,
+                "initial_density_provenance": (
+                    dict(self._initial_density_provenance)
+                    if use_initial_recovery and self._initial_density_provenance
+                    else None
+                ),
+                "initial_scf_solver": solver,
                 "attempts": [
                     dict(attempt) for attempt in scf_summary.get("attempts", [])
                 ],
@@ -426,6 +466,9 @@ def run_geometry_optimization(
     maxsteps: int,
     callback: Optional[Any] = None,
     optimizer_options: Optional[Mapping[str, Any]] = None,
+    initial_density: Optional[Any] = None,
+    initial_density_provenance: Optional[Mapping[str, Any]] = None,
+    initial_scf_solver: str = "diis",
 ) -> Tuple[Any, Dict[str, Any]]:
     """Run a geomeTRIC geometry optimization and require explicit convergence.
 
@@ -436,7 +479,14 @@ def run_geometry_optimization(
     """
     from pyscf.geomopt.geometric_solver import kernel as geometric_kernel
 
-    scf_gate = _SCFConvergenceGatedGradientScanner(mf)
+    if initial_scf_solver not in {"diis", "newton"}:
+        raise ValueError("initial_scf_solver must be 'diis' or 'newton'")
+    scf_gate = _SCFConvergenceGatedGradientScanner(
+        mf,
+        initial_density=initial_density,
+        initial_density_provenance=initial_density_provenance,
+        initial_scf_solver=initial_scf_solver,
+    )
     gated_method = _SCFConvergenceGatedMethod(mf, scf_gate)
     extra_options = dict(optimizer_options or {})
     unsupported = set(extra_options) - {"trust", "tmax", "coordsys"}
@@ -480,6 +530,12 @@ def run_geometry_optimization(
         "maxsteps": int(maxsteps),
         "convergence_thresholds": dict(GEOMETRIC_CONVERGENCE_THRESHOLDS),
         "optimizer_options": extra_options,
+        "initial_scf_recovery": {
+            "solver": initial_scf_solver,
+            "projected_density_supplied": initial_density is not None,
+            "density_provenance": dict(initial_density_provenance or {}),
+            "one_shot_first_geometry_only": True,
+        },
         "scf_convergence_gate": scf_gate.summary(),
     }
     if not converged:
@@ -1444,6 +1500,9 @@ def run_scf_with_retry(
     mf,
     *,
     mol: Optional[Any] = None,
+    initial_dm: Optional[Any] = None,
+    solver: str = "diis",
+    retry_profile: Optional[str] = None,
 ) -> Tuple[float, Dict[str, Any]]:
     """Run SCF with a staged stabilization/de-shifting ladder.
 
@@ -1454,9 +1513,13 @@ def run_scf_with_retry(
     level shift and damping are reduced in steps, and the function returns only
     after a final zero-shift/zero-damping SCF has converged.
     """
+    if solver not in {"diis", "newton"}:
+        raise ValueError("SCF solver must be 'diis' or 'newton'")
     attempts: List[Dict[str, Any]] = []
-    retry_profile = os.environ.get(
-        "DIRECT_SOLVATION_SCF_RETRY_PROFILE", "standard"
+    retry_profile = str(
+        retry_profile
+        if retry_profile is not None
+        else os.environ.get("DIRECT_SOLVATION_SCF_RETRY_PROFILE", "standard")
     ).strip().lower()
     if retry_profile not in {"standard", "extended"}:
         raise ValueError(
@@ -1471,23 +1534,31 @@ def run_scf_with_retry(
         else 1
     )
 
-    def _record_attempt(purpose: str, energy_hartree: float) -> None:
+    def _record_attempt(
+        purpose: str,
+        energy_hartree: float,
+        *,
+        owner: Optional[Any] = None,
+        solver_name: str = "diis",
+    ) -> None:
+        source = mf if owner is None else owner
         attempt: Dict[str, Any] = {
             "attempt": len(attempts) + 1,
             "purpose": purpose,
-            "converged": bool(getattr(mf, "converged", False)),
+            "solver": solver_name,
+            "converged": bool(getattr(source, "converged", False)),
             "energy_hartree": float(energy_hartree),
-            "level_shift": float(getattr(mf, "level_shift", 0.0) or 0.0),
-            "damp": float(getattr(mf, "damp", 0.0) or 0.0),
-            "max_cycle": int(getattr(mf, "max_cycle", 0) or 0),
-            "diis_space": int(getattr(mf, "diis_space", 0) or 0),
+            "level_shift": float(getattr(source, "level_shift", 0.0) or 0.0),
+            "damp": float(getattr(source, "damp", 0.0) or 0.0),
+            "max_cycle": int(getattr(source, "max_cycle", 0) or 0),
+            "diis_space": int(getattr(source, "diis_space", 0) or 0),
             "diis_start_cycle": int(
-                getattr(mf, "diis_start_cycle", 1)
-                if getattr(mf, "diis_start_cycle", 1) is not None
+                getattr(source, "diis_start_cycle", 1)
+                if getattr(source, "diis_start_cycle", 1) is not None
                 else 1
             ),
         }
-        cycles = getattr(mf, "cycles", None)
+        cycles = getattr(source, "cycles", None)
         if cycles is not None:
             try:
                 attempt["cycles"] = int(cycles)
@@ -1501,6 +1572,17 @@ def run_scf_with_retry(
         value = float(mf.kernel(dm0=dm0))
         _record_attempt(purpose, value)
         return value
+
+    def _reset_for_density(molecule: Optional[Any]) -> None:
+        if molecule is None:
+            return
+        reset = getattr(mf, "reset", None)
+        if callable(reset):
+            reset(molecule)
+        else:
+            # Unit-test doubles and older scanner wrappers may not expose a
+            # public reset method.  The production PySCF scanner does.
+            mf.mol = molecule
 
     def _set_controls(
         *,
@@ -1522,8 +1604,73 @@ def run_scf_with_retry(
             # so spending more cycles on its first physical (unshifted) SCF is
             # preferable to immediately perturbing the Fock operator.
             mf.max_cycle = max(original_max_cycle, 150)
-        energy = float(mf(mol) if mol is not None else mf.kernel())
-        _record_attempt("default", energy)
+        if solver == "newton":
+            _reset_for_density(mol)
+            newton_factory = getattr(mf, "newton", None)
+            if not callable(newton_factory):
+                raise SCFConvergenceError(
+                    "The configured backend does not expose a Newton/SOSCF solver.",
+                    [
+                        {
+                            "attempt": 1,
+                            "purpose": "newton_seed",
+                            "solver": "newton",
+                            "converged": False,
+                            "error_type": "SCFRecoveryCapabilityError",
+                            "error_message": "mf.newton is unavailable",
+                        }
+                    ],
+                )
+            try:
+                newton_mf = newton_factory()
+                newton_mf.max_cycle = max(
+                    int(getattr(newton_mf, "max_cycle", 0) or 0), 100
+                )
+                newton_energy = float(newton_mf.kernel(dm0=initial_dm))
+                _record_attempt(
+                    "newton_seed",
+                    newton_energy,
+                    owner=newton_mf,
+                    solver_name="newton_ciah",
+                )
+            except SCFConvergenceError:
+                raise
+            except Exception as exc:
+                raise SCFConvergenceError(
+                    "Newton/SOSCF recovery failed before target-solver cleanup.",
+                    [
+                        {
+                            "attempt": 1,
+                            "purpose": "newton_seed",
+                            "solver": "newton_ciah",
+                            "converged": False,
+                            "error_type": type(exc).__name__,
+                            "error_message": str(exc),
+                        }
+                    ],
+                ) from exc
+            if not bool(getattr(newton_mf, "converged", False)):
+                raise SCFConvergenceError(
+                    "Newton/SOSCF recovery did not converge.", attempts
+                )
+            newton_density = newton_mf.make_rdm1()
+            _reset_for_density(mol)
+            _set_controls(
+                level_shift=0.0,
+                damp=0.0,
+                max_cycle=max(original_max_cycle, 300),
+                diis_space=max(original_diis_space, 16),
+                diis_start_cycle=original_diis_start_cycle,
+            )
+            energy = float(mf.kernel(dm0=newton_density))
+            _record_attempt("newton_target_cleanup", energy)
+        elif initial_dm is not None:
+            _reset_for_density(mol)
+            energy = float(mf.kernel(dm0=initial_dm))
+            _record_attempt("provided_density_initial", energy)
+        else:
+            energy = float(mf(mol) if mol is not None else mf.kernel())
+            _record_attempt("default", energy)
 
         initial_is_unshifted = (
             abs(float(getattr(mf, "level_shift", 0.0) or 0.0)) < 1.0e-15
@@ -1534,6 +1681,8 @@ def run_scf_with_retry(
                 "converged": True,
                 "attempts": attempts,
                 "retry_profile": retry_profile,
+                "solver": solver,
+                "initial_density_supplied": initial_dm is not None,
             }
 
         stabilized_at = 0.0
@@ -1562,17 +1711,6 @@ def run_scf_with_retry(
                     diis_start_cycle=max(original_diis_start_cycle, 8),
                 )
                 energy = _kernel_from_latest_density("strong_stabilization")
-                if not bool(getattr(mf, "converged", False)) and retry_profile == "extended":
-                    _set_controls(
-                        level_shift=0.8,
-                        damp=0.6,
-                        max_cycle=max(original_max_cycle, 900),
-                        diis_space=max(original_diis_space, 20),
-                        diis_start_cycle=max(original_diis_start_cycle, 12),
-                    )
-                    energy = _kernel_from_latest_density("extended_stabilization")
-                    if bool(getattr(mf, "converged", False)):
-                        stabilized_at = 0.8
                 if not bool(getattr(mf, "converged", False)):
                     raise SCFConvergenceError(
                         "SCF did not converge after the configured stabilization retries.",
@@ -1636,6 +1774,8 @@ def run_scf_with_retry(
             "converged": True,
             "attempts": attempts,
             "retry_profile": retry_profile,
+            "solver": solver,
+            "initial_density_supplied": initial_dm is not None,
         }
     finally:
         # Do not leak retry-only iteration controls into the next geometry

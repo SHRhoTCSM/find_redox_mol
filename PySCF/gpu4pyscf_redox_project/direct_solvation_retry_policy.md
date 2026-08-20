@@ -177,11 +177,19 @@ restart artifact path/SHA 및 exclusive-GPU 여부를 `applied_action_plan.json`
 
 ### FORCE semantics
 
-- `FORCE=0`: exact input artifact path/SHA와 protocol identity가 같은 failed/interrupted
-  lineage를 이어간다. 단, terminal failure에 새 attempt를 무료로 추가하지 않고,
-  이미 durable하게 budget에 계상된 correction plan이 있거나 새 handler decision이
-  retry를 허용할 때만 진행한다. current success는 strict stage validator가 path/SHA,
+- `FORCE=0`: exact input artifact path/SHA와 protocol identity가 같은 retry state를
+  읽는다. 같은 invocation의 새 handler decision, coordinator가 중단되기 전에 durable하게
+  계상·저장한 correction plan의 exact replay, 또는 unfinished-attempt reconciliation만
+  진행하며 terminal failure에 새 attempt를 무료로 추가하지 않는다. current success는
+  strict stage validator가 path/SHA,
   method, PCM, charge/spin, geometry 및 SCF-gradient gate까지 확인한 경우에만 skip한다.
+  같은 recovery policy로 이미 `blocked`/`exhausted`/`not_applicable`인 terminal
+  completion은 다음 invocation에서도 no-op이다. 예외적으로 Stage 4 adapter의
+  `recovery_policy_identity`가 과거 terminal completion과 달라진 경우에는 새로 구현된
+  수치 recovery를 적용하기 위해 **한 번만** pristine migration generation을 만든다.
+  이 migration은 `continue_budget_lineage=true`로 이전 generation의 누적
+  correction history/budget을 이어받으며, 완료 기록에 새 policy identity를 남기므로
+  같은 policy로 다시 무료 migration하지 않는다.
 - `FORCE=1`: invocation마다 새 pristine generation을 만든다. attempt 0은 과거
   checkpoint를 사용하지 않는다. 같은 invocation 안에서 발생한 correction은 새
   generation의 verified checkpoint를 사용할 수 있다.
@@ -190,9 +198,24 @@ restart artifact path/SHA 및 exclusive-GPU 여부를 `applied_action_plan.json`
 - 성공 completion이 있지만 canonical result가 없거나 corrupt/stale이면 새 pristine
   recovery generation을 만든다.
 
+Recovery adapter revision은 scientific/current-result identity와 geometry checkpoint의
+물리 identity에 넣지 않는다. 따라서 current success는 SCF recovery code가 갱신되어도
+그 이유만으로 재계산하지 않으며, old-policy terminal Stage 4만 위의 bounded migration
+대상이 된다. Migration attempt는 Stage 2가 가리키는 canonical target 시작 geometry에서
+pristine하게 시작하고, 과거 generation의 optimizer Hessian/trust/density를 몰래
+복원하지 않는다.
+
+인증된 canonical current success와 과거 failed retry lineage가 공존하면 QC
+subprocess를 다시 실행하지 않는다. 대신 current result를 새 immutable success
+completion에 바인딩하여 collector가 stale failure를 최신 상태로 오인하지 않게 한다.
+
 geometry continuation은 최근 SCF-converged/gradient-evaluated trajectory에서 safe
 frame을 선택한다. 마지막 trial frame을 무조건 쓰지 않는다. 좌표만 이어받으며 BFGS
 Hessian, trust history, SCF density는 복원하지 않는다.
+최근 window의 마지막/처음 gradient RMS 비가 `>=1.20`이면 energy가 감소했더라도
+stationarity 방향의 progress로 보지 않고 `oscillating`으로 분류해 reduced-trust
+continuation을 선택한다. Energy 감소만으로 발산하는 gradient를 정상 진행으로
+오판하지 않기 위한 규칙이다.
 
 ## handler priority and correction recipes
 
@@ -212,7 +235,7 @@ branch는 별도의 shared tree ledger를 사용하여 handler/action/global lim
 | `PCMBackendHandler` | solvent response/PCM solver/backend 오류 | fresh PCM object 재생성 → PCM numerical stabilization |
 | `HessianCapabilityHandler` | unsupported/incomplete Hessian component | compatible backend 선택 → transient Hessian 재시도 |
 | `CoordinateSystemHandler` | linear bend/torsion/internal coordinate 오류 | internal coordinate 재생성 → Cartesian optimizer |
-| `SCFConvergenceHandler` | structured SCF failure/cleanup failure | cycle 증가 → stabilization/de-shift → alternate solver/guess |
+| `SCFConvergenceHandler` | structured SCF failure/cleanup failure | non-Stage-4: bounded cycle 확장; Stage 4: fresh atom → Hückel → lower-basis density projection → Newton/CIAH seed |
 | `ElectronicStateHandler` | required radical fragment/root mismatch | stability/state-following capability → configured initial guesses |
 | `GeometryStagnationHandler` | recent gradient/energy/step 정체 | trust radius 축소 → initial Hessian rebuild → low-level preopt capability |
 | `GeometryMaxStepsHandler` | max-step이며 최근 progress 존재 | safe checkpoint에서 50-step continuation |
@@ -223,6 +246,48 @@ SCF correction의 최종 반환 조건은 level shift와 damping이 모두 0인 
 SCF 수렴은 root identity를 증명하지 않으므로 `ElectronicStateHandler`와 Stage 4
 Loewdin/SOMO/spin-density validation은 별도이다.
 
+Stage 4의 outer handler는 동일한 cycle 증가를 반복하지 않는다. 각 stage process의
+canonical `run_scf_with_retry`가 먼저 다음 inner ladder를 모두 수행하기 때문이다.
+
+1. ordinary unshifted DIIS
+2. 미수렴 시 `level_shift=damp=0.2`의 mild stabilization
+3. 계속 미수렴 시 `level_shift=damp=0.5`의 strong stabilization
+4. 필요한 intermediate de-shift와 mandatory zero-shift/zero-damping cleanup
+
+이 inner ladder가 실패한 새 Stage 4 process에만 outer handler가 기본 순서
+`atom` → `huckel` → lower-basis density projection → Newton/CIAH seed를 적용한다.
+Newton/CIAH는 마지막 한 번의 bounded remedy다.
+Fresh guess 순서와 geometry/final-SP lower basis, Newton 활성화 여부는 각각
+`--scf-recovery-fresh-guesses`, `--scf-recovery-seed-basis`,
+`--scf-recovery-final-seed-basis`, `--[no-]scf-recovery-newton`으로 바꿀 수 있다.
+한 attempt에는 이 strategy 중 하나만 적용한다.
+
+Recovery policy `stage4-scf-recovery-v3`는 failure JSON의
+`error.scf_context.scf_phase`를 읽어 geometry evaluation 실패는 `geometry`, final
+single-point 실패는 `final_sp`에만 correction을 적용한다. Phase를 증명하지 못하는
+legacy/unstructured failure는 같은 remedy를 `both`에 적용한다. Phase routing은 strategy
+순서나 accepted production Hamiltonian을 바꾸지 않는다.
+
+- `atom`/`huckel`: 서로 다른 backend 초기 density에서 같은 production Hamiltonian을
+  다시 푸는 안전 기본 순서다. `minao`와 `vsap`도 명시적으로 구성할 수 있지만,
+  `vsap`은 GPU4PySCF UKS의 VSAP alias가 정상인지 런타임에서 확인된 경우에만 쓰는
+  opt-in이다. GPU recovery는 CPU PySCF용 plain `sap`을 선택하지 않는다.
+- lower-basis projection: 같은 XC/PCM/device/geometry/charge/spin에서 더 싼 basis의
+  density를 수렴시킨 후 `pyscf.scf.addons.project_dm_nr2nr`로 AO density만 투영한다.
+  기본 geometry 경로는 `def2-SVP`→`def2-SVPD`, final-SP 경로는
+  `def2-TZVP`→`def2-TZVPD`다. Atom/geometry/state, Hermiticity와 electron count를
+  검사하며 lower-basis energy는 최종 energy나 gradient로 채택하지 않는다.
+- Newton/CIAH: 마지막 bounded attempt에서 한 번 density seed를 만든다. Newton energy를
+  결과로 채택하지 않고, ordinary production DIIS와 zero-shift cleanup이 다시 수렴한
+  뒤에만 gradient를 허용한다. 최종 Stage 4 single-point energy도 항상 ordinary DIIS
+  ladder에서 다시 계산한다. GPU4PySCF의 구체 molecular SCF/DFT class에는 Newton
+  override가 있지만 density fitting + UKS + IEF-PCM 조합은 대표 GPU smoke에서
+  호환성과 수렴 이득을 별도 확인한다.
+
+이 recovery는 **수치적 SCF 수렴 가능성**을 높이는 기능이다. 안정성 분석, MOM,
+state following 또는 원하는 fragment에 SOMO/spin이 위치했다는 증명이 아니므로
+`ElectronicStateHandler`, stability audit와 radical artifact gate를 대체하지 않는다.
+
 ### 현재 PySCF adapter가 실제 실행하는 correction
 
 handler class와 ordered recipe는 12종 모두 정의·registry 등록되어 있지만, backend capability가
@@ -231,16 +296,26 @@ handler class와 ordered recipe는 12종 모두 정의·registry 등록되어 �
 
 - input/provenance 재바인딩과 corrupt stage-owned artifact 격리·재생성
 - OOM의 GPU-exclusive 재예약, walltime/preemption의 검증된 geometry checkpoint 재개
+- Stage 4 SCF correction child의 OOM/preemption에는 active density/Newton remedy 인자와
+  cleanup 환경을 보존하고, geometry checkpoint만 새로 인증해 resource action과 합성
 - 새 process에서 PCM cache-free 재시작
-- SCF iteration 확장 profile 1회와 마지막 zero-shift/zero-damping cleanup
-- configured Stage-4 electronic guess(`minao`, `atom`, `huckel`, `hcore`, `1e`, `sap`)
+- non-Stage-4 SCF의 bounded extended profile 1회와 모든 SCF attempt의 마지막
+  zero-shift/zero-damping cleanup
+- Stage-4 fresh density guess(`atom`, `huckel`; configurable `minao`, capability-gated `vsap`)
+- 동일 XC/PCM의 cheaper-basis density 생성, production-basis projection 및
+  production cleanup. Geometry 기본은 `def2-SVP`→`def2-SVPD`, final-SP 기본은
+  `def2-TZVP`→`def2-TZVPD`이며 seed energy는 폐기
+- Stage-4 bounded Newton/CIAH density seed와 ordinary DIIS production cleanup;
+  density fitting + UKS + IEF-PCM GPU integration smoke 필요
+- structured SCF context의 geometry/final-SP phase만 재시도하는 v3 routing;
+  legacy/unstructured context는 `both`로 fail-safe routing
 - safe geometry checkpoint continuation, reduced trust radius, Cartesian coordinates
 - most-negative non-positive mode의 양쪽 displacement branch 재최적화. 한 round에서
   한 mode만 처리하고, 새 Stage 5가 다시 실패하면 남은 budget 안에서 다음 round를 연다.
 
 반면 scheduler walltime 자체 증가, backend memory batching, PCM 수치 parameter 변경,
 Hessian transient/alternate-backend retry, optimizer exact-Hessian/`calc_fc` 주입,
-MOM/state-following/stability solver, fresh-density/alternate SCF solver, optimizer
+MOM/state-following/stability solver, cheap-functional preoptimization, optimizer
 initial-Hessian rebuild는 현재 stage API가 faithful하게 노출하지 않는다. 해당 action은
 prerequisite가 false이거나 adapter에서 명시적으로 `blocked`가 되며 계산을 동일
 조건으로 무의미하게 반복하지 않는다. 즉 12개 handler class의 존재는 각 handler의

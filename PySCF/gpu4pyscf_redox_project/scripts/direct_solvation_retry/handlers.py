@@ -586,52 +586,104 @@ class SCFConvergenceHandler(ErrorHandler):
 
     def corrections(self, event, evidence, attempt, history):
         cleanup = {"require_target_hamiltonian_cleanup": True, "require_zero_shift_final_scf": True}
-        return (
-            self._action(
-                event,
-                "increase_scf_iterations",
-                "Allow a converging SCF more cycles without changing its physical Hamiltonian.",
-                parameters={**cleanup, "max_cycle_multiplier": 2.0, "maximum_cycles": 600},
-                prerequisites=("backend_scf_iteration_control",),
-            ),
-            self._action(
-                event,
-                "stabilize_scf_and_deshift",
-                "Use damping, delayed DIIS, and level shifting only as a continuation aid, followed by mandatory unshifted cleanup.",
-                parameters={
-                    **cleanup,
-                    "level_shift_sequence_hartree": [0.5, 0.2, 0.1, 0.0],
-                    "damping_sequence": [0.5, 0.2, 0.1, 0.0],
-                    "delayed_diis": True,
-                },
-                prerequisites=("backend_scf_stabilization_control",),
-            ),
-            self._action(
-                event,
-                "use_alternate_scf_solver",
-                "Switch to a backend-validated second-order/Newton solver, then reconverge with the target solver and Hamiltonian.",
-                parameters={**cleanup, "preferred_solvers": ["newton", "soscf"], "target_cleanup": True},
-                prerequisites=("backend_alternate_scf_solver",),
-            ),
-            self._action(
-                event,
-                "restart_with_fresh_density_guess",
-                "Discard a repeatedly unstable density because state reordering can make checkpoint reuse counterproductive.",
-                parameters={**cleanup, "guess_policy": "fresh_backend_default"},
-                prerequisites=("backend_fresh_density_guess",),
-            ),
-            self._action(
-                event,
-                "lower_level_density_guess_then_target_cleanup",
-                "Generate a density with a configured cheaper method, but accept only a fully converged target-Hamiltonian result.",
-                parameters={
-                    **cleanup,
-                    "guess_source": "configured_lower_level_method",
-                    "accept_lower_level_energy": False,
-                },
-                prerequisites=("configured_lower_level_guess_method",),
-            ),
+        if attempt.stage != "stage4_adiabatic_relaxation":
+            return (
+                self._action(
+                    event,
+                    "increase_scf_iterations",
+                    "Use one bounded extended-cycle attempt for non-Stage-4 SCF failures.",
+                    parameters={
+                        **cleanup,
+                        "max_cycle_multiplier": 2.0,
+                        "maximum_cycles": 600,
+                    },
+                    prerequisites=("backend_scf_iteration_control",),
+                ),
+            )
+        raw_context = event.details.get("scf_context", {})
+        context = raw_context if isinstance(raw_context, Mapping) else {}
+        raw_phase = str(context.get("scf_phase", "")).strip().lower()
+        if raw_phase == "final_single_point":
+            recovery_phase = "final_sp"
+        elif raw_phase == "geometry_evaluation" or "geometry_evaluation" in context:
+            recovery_phase = "geometry"
+        else:
+            # Legacy/unstructured SCF failures do not prove which Stage-4
+            # subphase failed.  Applying the selected remedy to both subphases
+            # is safer than silently repeating an ineffective retry.
+            recovery_phase = "both"
+        cleanup = {**cleanup, "apply_to_phase": recovery_phase}
+        raw_guesses = evidence.metadata.get("scf_recovery_fresh_guesses", ())
+        guesses = (
+            tuple(str(value) for value in raw_guesses)
+            if isinstance(raw_guesses, Sequence) and not isinstance(raw_guesses, str)
+            else ()
         )
+        used_fresh = history.count_action(
+            self.name, "restart_with_fresh_density_guess"
+        )
+        candidates = []
+        if used_fresh < len(guesses):
+            guess = guesses[used_fresh]
+            candidates.append(
+                self._action(
+                    event,
+                    "restart_with_fresh_density_guess",
+                    "Start a new Stage-4 process from a different bounded PySCF density guess.",
+                    parameters={
+                        **cleanup,
+                        "guess": guess,
+                        "guess_index": used_fresh,
+                        "configured_guess_count": len(guesses),
+                    },
+                    prerequisites=("backend_fresh_density_guess",),
+                    max_applications=len(guesses),
+                )
+            )
+        seed_basis = evidence.metadata.get("scf_recovery_seed_basis")
+        final_seed_basis = evidence.metadata.get("scf_recovery_final_seed_basis")
+        has_geometry_seed = isinstance(seed_basis, str) and bool(seed_basis)
+        has_final_seed = (
+            isinstance(final_seed_basis, str) and bool(final_seed_basis)
+        ) or has_geometry_seed
+        lower_seed_is_applicable = (
+            recovery_phase == "geometry" and has_geometry_seed
+        ) or (
+            recovery_phase == "final_sp" and has_final_seed
+        ) or (
+            recovery_phase == "both" and has_geometry_seed
+        )
+        if lower_seed_is_applicable:
+            candidates.append(
+                self._action(
+                    event,
+                    "lower_level_density_guess_then_target_cleanup",
+                    "Converge only a cheaper-basis density, project it, and require production-basis cleanup before any gradient.",
+                    parameters={
+                        **cleanup,
+                        "seed_basis": seed_basis,
+                        "final_seed_basis": final_seed_basis,
+                        "accept_lower_level_energy": False,
+                        "projection": "pyscf.scf.addons.project_dm_nr2nr",
+                    },
+                    prerequisites=("configured_lower_level_guess_method",),
+                )
+            )
+        if bool(evidence.metadata.get("scf_recovery_newton")):
+            candidates.append(
+                self._action(
+                    event,
+                    "use_alternate_scf_solver",
+                    "Use Newton/CIAH once as a density seed, then require ordinary zero-shift production cleanup.",
+                    parameters={
+                        **cleanup,
+                        "solver": "newton",
+                        "target_cleanup": True,
+                    },
+                    prerequisites=("backend_alternate_scf_solver",),
+                )
+            )
+        return tuple(candidates)
 
 
 class ElectronicStateHandler(ErrorHandler):

@@ -374,3 +374,23 @@ def test_stage4_radical_analysis_is_opt_in_with_explicit_cube_controls():
     assert enabled.radical_output_dir == "radical"
     assert enabled.radical_cube_resolution_bohr == pytest.approx(0.3)
     assert enabled.radical_cube_margin_bohr == pytest.approx(4.0)
+
+
+def test_stage4_parser_accepts_phase_specific_scf_recovery_controls():
+    args = build_stage4_parser().parse_args(
+        [
+            "frontier.json",
+            "--direction",
+            "reduction",
+            "--target-density-seed-basis",
+            "def2-svp",
+            "--target-final-density-seed-basis",
+            "def2-tzvp",
+            "--target-scf-recovery-phase",
+            "final_sp",
+        ]
+    )
+
+    assert args.target_density_seed_basis == "def2-svp"
+    assert args.target_final_density_seed_basis == "def2-tzvp"
+    assert args.target_scf_recovery_phase == "final_sp"

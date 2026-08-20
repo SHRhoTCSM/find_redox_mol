@@ -13,6 +13,7 @@ import run_direct_solvation_pipeline as runner
 from direct_solvation_metadata import WorkflowJob
 from direct_solvation_retry import (
     Attempt,
+    AttemptCompletion,
     CorrectionAction,
     RetryPolicy,
     RetryStateStore,
@@ -317,6 +318,108 @@ def test_force_zero_reconciles_orphan_child_success_before_current_skip(
     )
     assert retry_state is not None
     assert retry_state["status"] == "success"
+
+
+def test_force_zero_reconciles_current_stage4_success_over_latest_failed_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request(tmp_path, number=4)
+    job = _job(tmp_path)
+    job_root = tmp_path / "job"
+    protocol = _protocol(tmp_path)
+    policy = RetryPolicy(handler_budgets={"SCFConvergenceHandler": 0})
+    subprocess_calls = 0
+
+    monkeypatch.setattr(
+        runner,
+        "_is_current",
+        lambda request_value, *args: (
+            runner._safe_load(request_value.result_json).get("status") == "success"
+        ),
+    )
+
+    def terminal_scf(command, **kwargs):
+        nonlocal subprocess_calls
+        subprocess_calls += 1
+        _write_result(
+            request.result_json,
+            {
+                "stage": request.name,
+                "status": "failed",
+                "tag": job.tag,
+                "error": {
+                    "type": "SCFConvergenceError",
+                    "message": "SCF did not converge",
+                },
+            },
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(runner.subprocess, "run", terminal_scf)
+    first = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="failed-lineage-source",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert first.status == "exhausted"
+    assert subprocess_calls == 1
+
+    # Model a valid canonical result restored after the retry lineage recorded
+    # a terminal failure.  FORCE=0 must bind that success immutably instead of
+    # allowing the stale retry completion to trigger another QC calculation.
+    _write_result(
+        request.result_json,
+        {"stage": request.name, "status": "success", "tag": job.tag},
+    )
+    canonical_sha = runner.file_sha256(request.result_json)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("authenticated current Stage4 success must not rerun QC")
+        ),
+    )
+
+    second = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="current-success-reconciliation",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+
+    assert second.status == "skipped_current"
+    assert second.decision["reason"] == "authenticated_current_success_reconciled"
+    assert subprocess_calls == 1
+    state_root = job_root / "retry_engine" / request.name / request.state_id
+    attempts = sorted(state_root.rglob("attempt.json"))
+    completions = sorted(state_root.rglob("completion.json"))
+    assert len(attempts) == 2
+    assert len(completions) == 2
+    latest_completion = json.loads(completions[-1].read_text(encoding="utf-8"))
+    assert latest_completion["status"] == "success"
+    assert latest_completion["summary"]["canonical_result_sha256"] == canonical_sha
+    snapshot = Path(latest_completion["result_artifacts"][0]["path"])
+    assert runner.file_sha256(snapshot) == canonical_sha
+
+    third = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="current-success-followup",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert third.status == "skipped_current"
+    assert subprocess_calls == 1
+    assert len(list(state_root.rglob("attempt.json"))) == 2
 
 
 def test_failed_result_artifact_is_a_tuple_and_scf_retry_completes(
@@ -1473,6 +1576,270 @@ def test_force_zero_terminal_failure_never_gets_a_free_checkpoint_retry(
     assert len(list((job_root / "retry_engine").rglob("attempt.json"))) == 1
 
 
+def test_force_zero_reopens_legacy_stage4_terminal_once_for_new_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request(tmp_path, number=4)
+    job = _job(tmp_path)
+    job_root = tmp_path / "job"
+    protocol = _protocol(tmp_path)
+    policy = RetryPolicy(handler_budgets={"SCFConvergenceHandler": 0})
+    calls = 0
+
+    monkeypatch.setattr(
+        runner,
+        "_is_current",
+        lambda request_value, *args: (
+            runner._safe_load(request_value.result_json).get("status") == "success"
+        ),
+    )
+
+    def terminal_scf(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        _write_result(
+            request.result_json,
+            {
+                "stage": request.name,
+                "status": "failed",
+                "tag": job.tag,
+                "error": {
+                    "type": "SCFConvergenceError",
+                    "message": "SCF did not converge",
+                },
+            },
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(runner.subprocess, "run", terminal_scf)
+    first = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="legacy-policy-source",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert first.status == "exhausted"
+
+    # Model a terminal lineage produced before recovery-policy identity was
+    # persisted.  The new adapter may reopen it once, while preserving the
+    # original correction budget lineage.
+    completion_path = next((job_root / "retry_engine").rglob("completion.json"))
+    completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    completion["summary"].pop("recovery_policy_identity", None)
+    completion["summary"].pop("retry_decision", None)
+    completion_path.write_text(json.dumps(completion), encoding="utf-8")
+    assert "recovery_policy_identity" not in completion["summary"]
+    assert "retry_decision" not in completion["summary"]
+
+    def migrated_success(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        _write_result(
+            request.result_json,
+            {"stage": request.name, "status": "success", "tag": job.tag},
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runner.subprocess, "run", migrated_success)
+    second = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="new-policy-migration",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert second.status == "success"
+    assert calls == 2
+
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("current Stage4 success must remain skipped")
+        ),
+    )
+    third = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="same-policy-followup",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert third.status == "skipped_current"
+
+    generations = sorted((job_root / "retry_engine").rglob("generation.json"))
+    assert len(generations) == 2
+    manifests = [json.loads(path.read_text(encoding="utf-8")) for path in generations]
+    assert manifests[1]["budget_lineage_id"] == manifests[0]["budget_lineage_id"]
+
+
+def test_force_zero_failed_policy_migration_is_not_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = _request(tmp_path, number=4)
+    job = _job(tmp_path)
+    job_root = tmp_path / "job"
+    protocol = _protocol(tmp_path)
+    policy = RetryPolicy(handler_budgets={"SCFConvergenceHandler": 0})
+    calls = 0
+
+    monkeypatch.setattr(runner, "_is_current", lambda *args: False)
+
+    def terminal_scf(command, **kwargs):
+        nonlocal calls
+        calls += 1
+        _write_result(
+            request.result_json,
+            {
+                "stage": request.name,
+                "status": "failed",
+                "tag": job.tag,
+                "error": {
+                    "type": "SCFConvergenceError",
+                    "message": "SCF did not converge",
+                },
+            },
+        )
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(runner.subprocess, "run", terminal_scf)
+    first = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="legacy-terminal",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert first.status == "exhausted"
+
+    completion_path = next((job_root / "retry_engine").rglob("completion.json"))
+    completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    completion["summary"].pop("recovery_policy_identity", None)
+    completion["summary"].pop("retry_decision", None)
+    completion_path.write_text(json.dumps(completion), encoding="utf-8")
+
+    second = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="new-policy-terminal",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert second.status == "exhausted"
+    assert calls == 2
+    migrated_completions = sorted(
+        (job_root / "retry_engine").rglob("completion.json")
+    )
+    migrated_completion = json.loads(
+        migrated_completions[-1].read_text(encoding="utf-8")
+    )
+    assert migrated_completion["summary"]["recovery_policy_identity"][
+        "adapter_revision"
+    ] == "stage4-scf-recovery-v3"
+
+    third = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id="same-policy-terminal",
+        retry_policy=policy,
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+    assert third.status == "exhausted"
+    assert calls == 2
+    assert len(list((job_root / "retry_engine").rglob("generation.json"))) == 2
+    assert len(list((job_root / "retry_engine").rglob("attempt.json"))) == 2
+
+
+@pytest.mark.parametrize("completion_status", ["cancelled", "interrupted"])
+def test_force_zero_does_not_migrate_legacy_nonfailure_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    completion_status: str,
+) -> None:
+    request = _request(tmp_path, number=4)
+    job = _job(tmp_path)
+    job_root = tmp_path / "job"
+    protocol = _protocol(tmp_path)
+    state_root = job_root / "retry_engine" / request.name / request.state_id
+    store = RetryStateStore(state_root)
+    identity_metadata = {
+        "tag": job.tag,
+        "case_id": job.case_id,
+        "conformer_id": job.conformer_id,
+        "direction": request.direction,
+        "protocol": protocol.retry_identity(
+            request.number,
+            direction=request.direction,
+            electronic_state_policy=request.electronic_state_policy,
+        ),
+    }
+    selection = store.select(
+        force_mode=0,
+        run_id=f"legacy-{completion_status}",
+        case_id=job.case_id,
+        stage=request.name,
+        state_id=request.state_id,
+        pristine_inputs=request.input_artifacts,
+        metadata=identity_metadata,
+        current_result_valid=False,
+    )
+    attempt = store.create_attempt(selection)
+    store.complete_attempt(
+        AttemptCompletion(
+            attempt_id=attempt.attempt_id,
+            status=completion_status,
+            # Deliberately model a legacy completion with neither migration
+            # field.  Absence alone must never turn cancellation/preemption
+            # into authorization for a new QC calculation.
+            summary={},
+        )
+    )
+
+    monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError(
+                f"legacy {completion_status} completion must not launch QC"
+            )
+        ),
+    )
+
+    outcome = runner.StageExecutor(
+        job=job,
+        job_root=job_root,
+        protocol=protocol,
+        force=0,
+        run_id=f"nonfailure-followup-{completion_status}",
+        retry_policy=RetryPolicy(),
+        dry_run=False,
+    ).run(request, {2: request.result_json, 4: request.result_json})
+
+    assert outcome.status == "blocked"
+    assert len(list(state_root.rglob("generation.json"))) == 1
+    assert len(list(state_root.rglob("attempt.json"))) == 1
+    completions = list(state_root.rglob("completion.json"))
+    assert len(completions) == 1
+    persisted = json.loads(completions[0].read_text(encoding="utf-8"))
+    assert persisted["status"] == completion_status
+    assert "retry_decision" not in persisted["summary"]
+    assert "recovery_policy_identity" not in persisted["summary"]
+
+
 def test_geometry_checkpoint_artifacts_are_bound_to_retry_attempt_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1595,6 +1962,186 @@ def test_first_electronic_guess_correction_uses_first_configured_guess(
         tmp_path / "attempt-indexed",
     )
     assert indexed_plan.command_args[-1] == "atom"
+
+
+@pytest.mark.parametrize(
+    ("action_type", "parameters", "expected_args"),
+    [
+        (
+            "restart_with_fresh_density_guess",
+            {"guess": "atom", "apply_to_phase": "final_sp"},
+            ["--target-initial-guess", "atom"],
+        ),
+        (
+            "lower_level_density_guess_then_target_cleanup",
+            {"seed_basis": "def2-svp", "apply_to_phase": "final_sp"},
+            ["--target-density-seed-basis", "def2-svp"],
+        ),
+        (
+            "use_alternate_scf_solver",
+            {"solver": "newton", "apply_to_phase": "final_sp"},
+            ["--target-scf-solver", "newton"],
+        ),
+    ],
+)
+def test_stage4_scf_actions_materialize_distinct_bounded_commands(
+    tmp_path: Path,
+    action_type: str,
+    parameters: dict,
+    expected_args: list[str],
+) -> None:
+    request = _request(tmp_path, number=4)
+    attempt = Attempt(
+        run_id="run-stage4-scf",
+        case_id="case01",
+        stage=request.name,
+        state_id=request.state_id,
+        generation=0,
+        attempt_index=0,
+        force_mode=0,
+        restart_mode="pristine",
+        input_artifacts=request.input_artifacts,
+        metadata={"tag": "case01_conf01"},
+    )
+    action = CorrectionAction(
+        handler="SCFConvergenceHandler",
+        action_type=action_type,
+        event_id=f"event-{action_type}",
+        reason="test",
+        parameters=parameters,
+    )
+
+    plan = runner._action_plan(
+        action,
+        request,
+        attempt,
+        _protocol(tmp_path),
+        tmp_path / "state",
+        StageEvidence(),
+        tmp_path / "attempt",
+    )
+
+    assert list(plan.command_args[:2]) == expected_args
+    assert list(plan.command_args[2:4]) == [
+        "--target-scf-recovery-phase",
+        "final_sp",
+    ]
+    assert plan.environment == {"DIRECT_SOLVATION_SCF_RETRY_PROFILE": "standard"}
+
+
+@pytest.mark.parametrize("handler", ["OOMHandler", "WalltimePreemptionHandler"])
+def test_resource_retry_preserves_active_stage4_scf_recovery_plan(
+    tmp_path: Path,
+    handler: str,
+) -> None:
+    request = _request(tmp_path, number=4)
+    resource_action = CorrectionAction(
+        handler=handler,
+        action_type=(
+            "reschedule_exclusive_accelerator"
+            if handler == "OOMHandler"
+            else "resume_after_preemption"
+        ),
+        event_id=f"event-{handler}",
+        reason="test resource-only retry",
+    )
+    resource_plan = runner.ActionPlan(
+        command_args=(
+            "--restart-xyz",
+            "new-safe.xyz",
+            "--restart-checkpoint-json",
+            "new-safe.json",
+        ),
+        environment=(
+            {"DIRECT_SOLVATION_EXCLUSIVE_GPU": "1"}
+            if handler == "OOMHandler"
+            else {}
+        ),
+        input_artifacts=request.input_artifacts,
+        restart_mode="checkpoint",
+        exclusive=handler == "OOMHandler",
+    )
+
+    combined = runner._preserve_scf_recovery_for_resource_retry(
+        resource_plan,
+        request=request,
+        action=resource_action,
+        previous_command_args=(
+            "--target-scf-solver",
+            "newton",
+            "--target-scf-recovery-phase",
+            "geometry",
+            "--restart-xyz",
+            "old-safe.xyz",
+            "--restart-checkpoint-json",
+            "old-safe.json",
+        ),
+        previous_environment={
+            "DIRECT_SOLVATION_SCF_RETRY_PROFILE": "standard",
+            "UNRELATED_TRANSIENT_SETTING": "must-not-leak",
+        },
+        # Model SCF -> OOM(exclusive) -> preemption.  The walltime layer must
+        # retain exclusive admission as well as the original SCF remedy.
+        previous_exclusive=handler == "WalltimePreemptionHandler",
+    )
+
+    assert combined.command_args == (
+        "--target-scf-solver",
+        "newton",
+        "--target-scf-recovery-phase",
+        "geometry",
+        "--restart-xyz",
+        "new-safe.xyz",
+        "--restart-checkpoint-json",
+        "new-safe.json",
+    )
+    assert "old-safe.xyz" not in combined.command_args
+    assert combined.environment == {
+        "DIRECT_SOLVATION_SCF_RETRY_PROFILE": "standard",
+        "DIRECT_SOLVATION_EXCLUSIVE_GPU": "1",
+    }
+    assert combined.restart_mode == "checkpoint"
+    assert combined.exclusive is True
+
+
+def test_geometry_lower_basis_action_requires_geometry_seed(tmp_path: Path) -> None:
+    request = _request(tmp_path, number=4)
+    attempt = Attempt(
+        run_id="run-stage4-geometry-seed-validation",
+        case_id="case01",
+        stage=request.name,
+        state_id=request.state_id,
+        generation=0,
+        attempt_index=0,
+        force_mode=0,
+        restart_mode="pristine",
+        input_artifacts=request.input_artifacts,
+        metadata={"tag": "case01_conf01"},
+    )
+    action = CorrectionAction(
+        handler="SCFConvergenceHandler",
+        action_type="lower_level_density_guess_then_target_cleanup",
+        event_id="event-geometry-final-seed-only",
+        reason="test adapter fail-closed phase validation",
+        parameters={
+            "final_seed_basis": "def2-tzvp",
+            "apply_to_phase": "geometry",
+        },
+    )
+
+    with pytest.raises(
+        runner.ActionExecutionError,
+        match="no lower-basis density seed is configured for geometry",
+    ):
+        runner._action_plan(
+            action,
+            request,
+            attempt,
+            _protocol(tmp_path),
+            tmp_path / "state",
+            StageEvidence(),
+            tmp_path / "attempt",
+        )
 
 
 def test_two_directions_share_stage1_and_stage2_and_stage3_is_nonblocking(
@@ -2351,7 +2898,14 @@ def test_manifest_defaults_apply_but_explicit_cli_wins(tmp_path: Path) -> None:
     args = parser.parse_args(argv)
     manifest = SimpleNamespace(
         path=tmp_path / "manifest.json",
-        protocol={"opt_xc": "manifest-functional", "pcm_eps": 33.6},
+        protocol={
+            "opt_xc": "manifest-functional",
+            "pcm_eps": 33.6,
+            "scf_recovery_fresh_guesses": ["atom", "huckel"],
+            "scf_recovery_seed_basis": "def2-svp",
+            "scf_recovery_final_seed_basis": "def2-tzvp",
+            "scf_recovery_newton": False,
+        },
         retry_policy={"max_total_corrections": 7},
         execution={"max_parallel": 3},
     )
@@ -2361,6 +2915,10 @@ def test_manifest_defaults_apply_but_explicit_cli_wins(tmp_path: Path) -> None:
     assert args.pcm_eps == 33.6
     assert args.max_total_corrections == 7
     assert args.max_parallel == 3
+    assert args.scf_recovery_fresh_guesses == ["atom", "huckel"]
+    assert args.scf_recovery_seed_basis == "def2-svp"
+    assert args.scf_recovery_final_seed_basis == "def2-tzvp"
+    assert args.scf_recovery_newton is False
 
 
 def test_protocol_rejects_a_different_stage_python_environment(tmp_path: Path) -> None:

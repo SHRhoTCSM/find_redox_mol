@@ -44,6 +44,9 @@ def test_liec_runner_maps_manifest_direction_and_handler_protocol() -> None:
         "--geometry-trend-window",
         "--thermal-model",
         "--reference-profile-json",
+        "--scf-recovery-fresh-guesses",
+        "--scf-recovery-seed-basis",
+        "--scf-recovery-final-seed-basis",
     ):
         assert option in text
     assert "HANDLER_ARGS+=(--run-stage3)" in text
@@ -105,13 +108,29 @@ def test_liec_runner_has_bounded_checkpointed_geometry_retry_contract() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
 
     assert 'AUTO_GEOM_RETRY="${AUTO_GEOM_RETRY:-1}"' in text
-    assert 'GEOM_RETRY_MAX="${GEOM_RETRY_MAX:-2}"' in text
+    assert 'GEOM_RETRY_MAX="${GEOM_RETRY_MAX:-3}"' in text
     assert 'GEOM_CONTINUE_STEPS="${GEOM_CONTINUE_STEPS:-50}"' in text
     assert 'GEOM_TREND_WINDOW="${GEOM_TREND_WINDOW:-20}"' in text
     assert "scripts/prepare_geometry_retry.py" in text
     assert text.count("prepare_geometry_retry") >= 5
     assert "--restart-checkpoint-json" in text
     assert "retry budget exhausted" in text
+
+
+@pytest.mark.unit
+def test_liec_runner_exposes_bounded_stage4_scf_recovery_controls() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+
+    assert 'SCF_RECOVERY_FRESH_GUESSES="${SCF_RECOVERY_FRESH_GUESSES:-atom huckel}"' in text
+    assert 'SCF_RECOVERY_SEED_BASIS="${SCF_RECOVERY_SEED_BASIS:-def2-svp}"' in text
+    assert (
+        'SCF_RECOVERY_FINAL_SEED_BASIS="'
+        '${SCF_RECOVERY_FINAL_SEED_BASIS:-def2-tzvp}"' in text
+    )
+    assert 'SCF_RECOVERY_NEWTON="${SCF_RECOVERY_NEWTON:-1}"' in text
+    assert "SCF_RECOVERY_NEWTON must be 0 or 1" in text
+    assert 'HANDLER_ARGS+=(--scf-recovery-newton)' in text
+    assert 'HANDLER_ARGS+=(--no-scf-recovery-newton)' in text
 
 
 @pytest.mark.unit

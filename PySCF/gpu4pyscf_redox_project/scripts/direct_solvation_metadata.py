@@ -21,7 +21,15 @@ MANIFEST_SCHEMA = "direct-solution-manifest-v1"
 METADATA_SCHEMA = "direct-solution-cluster-v1"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 VALID_DIRECTIONS = {"reduction", "oxidation"}
-VALID_ELECTRONIC_GUESSES = {"minao", "atom", "huckel", "hcore", "1e", "sap"}
+VALID_ELECTRONIC_GUESSES = {
+    "minao",
+    "atom",
+    "huckel",
+    "hcore",
+    "1e",
+    "sap",
+    "vsap",
+}
 VALID_ELECTRONIC_STATE_POLICY_KEYS = {
     "allowed_classifications",
     "allowed_dominant_fragment_ids",

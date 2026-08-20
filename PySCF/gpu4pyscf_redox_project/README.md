@@ -75,6 +75,38 @@ target artifact를 사용한다. `reduction`, `oxidation` 또는 둘 다 manifes
 성공이다. SCF 수렴 자체는 원하는 electronic root를 보장하지 않으므로 Stage 4의
 Löwdin/SOMO/spin-density 및 선택적 `electronic_state_policy` gate를 별도로 적용한다.
 
+Stage 4의 한 SCF 실행 안에서는 unshifted DIIS 뒤 `level_shift=damp=0.2`, 이어서
+`0.5`까지의 bounded stabilization을 시도하고, 필요한 경우 단계적으로 de-shift한 뒤
+반드시 `level_shift=damp=0` production-Hamiltonian cleanup을 통과한다. 이 canonical
+ladder 전체가 실패했을 때만 retry engine이 서로 다른 density 경로를 한 attempt에
+하나씩 적용한다.
+
+```text
+canonical damping/shift + zero cleanup
+  -> fresh atom density
+  -> fresh Hückel density (`huckel`)
+  -> phase-matched cheaper-basis density projection
+  -> one bounded Newton/CIAH density seed
+  -> each attempt requires ordinary production DIIS + zero cleanup
+  -> terminal failure
+```
+
+Recovery policy `stage4-scf-recovery-v3`는 structured SCF context를 읽어 geometry
+evaluation 실패에는 `geometry`, final single-point 실패에는 `final_sp` correction만
+적용한다. Phase가 없는 legacy failure는 `both`로 fail-safe routing한다. Geometry용
+기본 projection은 `def2-SVP`→`def2-SVPD`, final-SP용은
+`def2-TZVP`→`def2-TZVPD`다. 각 source energy는 진단값일 뿐 최종 energy나 gradient에
+사용하지 않는다. 같은 atom/geometry/charge/spin을 확인하고
+`pyscf.scf.addons.project_dm_nr2nr`로 AO density만 투영하며 Hermiticity와 electron
+count를 확인한다.
+
+기본 fresh 순서는 `atom`→`huckel`이다. `vsap`은 설치된 GPU4PySCF UKS의 VSAP alias
+capability가 확인된 경우에만 explicit opt-in이고 plain `sap`은 선택하지 않는다.
+Newton/CIAH는 기본으로 켜진 마지막 bounded density seed다. GPU4PySCF의 구체 molecular
+SCF/DFT class에는 Newton override가 있지만 density fitting + UKS + IEF-PCM 조합은
+대표 GPU smoke가 여전히 필요하다. 어느 경우에도 최종 Stage 4 energy와 모든 gradient는
+ordinary production DIIS zero-shift/zero-damping cleanup에서 얻는다.
+
 ## 조성 독립 metadata
 
 Manifest의 `case_id`는 같은 chemical case의 conformer를 묶고 `conformer_id`는 seed를
@@ -112,15 +144,27 @@ python scripts/direct_solvation_metadata.py inputs/direct_solution_manifest.json
 ## retry와 FORCE
 
 - `FORCE=0`: current success는 strict path/SHA/method/phase/state 검증 후 skip한다.
-  실패·중단 attempt는 검증된 SCF-converged checkpoint에서 같은 correction lineage를
-  이어간다. Input 또는 protocol identity가 바뀌면 stale checkpoint를 재사용하지
-  않고 새 pristine generation을 만든다.
+  같은 invocation의 handler-selected geometry correction이나 coordinator-interruption
+  복구는 검증된 SCF-converged checkpoint가 있을 때만 그 좌표를 사용하고, 없으면
+  stage의 pristine input에서 시작했다고 명시한다. 같은 recovery policy로 이미
+  `blocked`/`exhausted`/`not_applicable`인
+  terminal lineage에는 invocation마다 무료 attempt를 추가하지 않는다. 다만 Stage 4의
+  adapter recovery policy가 과거 terminal 기록보다 새로워졌다면 한 번만 pristine
+  migration generation을 열고 누적 correction budget lineage는 그대로 이어받는다.
+  Recovery-code revision은 scientific current-result identity가 아니므로 기존 current
+  success를 무효화하지 않는다. Input 또는 scientific protocol identity가 바뀌면 stale
+  checkpoint를 재사용하지 않고 새 pristine generation을 만든다. 인증된 canonical
+  current success가 과거 failed retry lineage와 공존하면 QC subprocess 없이 immutable
+  success completion에 재바인딩한 뒤 skip한다.
 - `FORCE=1`: invocation마다 prepared initial geometry에서 새 pristine generation을
   만든다. 같은 invocation 안의 correction만 그 generation의 checkpoint를 사용할 수
   있다.
 - 한 attempt에는 correction 하나만 적용한다. Handler/action/global budget이 소진되거나
   backend capability가 없으면 결과를 꾸며내지 않고 `blocked`/`exhausted`로 끝낸다.
 - OOM과 walltime handler는 resource/restart 정책만 바꾸며 chemistry를 바꾸지 않는다.
+  Stage 4 SCF remedy 도중 자원 실패가 나면 atom/Hueckel/projection/Newton 인자와
+  standard cleanup profile을 새 resource/checkpoint plan에 그대로 합성해, 이미 charge된
+  수치 처방이 기본 계산으로 소실되지 않게 한다.
 - Frequency flattening은 imaginary mode를 삭제하거나 절댓값 처리하지 않는다. Exact
   Hessian evidence에 기반해 mode의 양·음 방향 seed를 만들고 해당 state의 upstream
   optimization부터 다시 수행한다.

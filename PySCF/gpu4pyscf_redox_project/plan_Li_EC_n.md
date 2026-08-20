@@ -86,7 +86,11 @@ bash run_liec_n_pcm.sh runs/liec_n_pcm
 |---|---:|---|
 | `MAXSTEPS` | `200` | Stage 1/4 initial geometry step cap |
 | `GEOM_CONTINUE_STEPS` | `50` | max-step progress continuation step 수 |
-| `GEOM_RETRY_MAX` | `2` | legacy wrapper와 호환되는 bounded geometry retry 수 |
+| `GEOM_RETRY_MAX` | `3` | 최초 attempt 이후 허용하는 bounded geometry correction 수 |
+| `SCF_RECOVERY_FRESH_GUESSES` | `atom huckel` | Stage 4 canonical SCF 실패 뒤 안전한 GPU fresh-density 순서 |
+| `SCF_RECOVERY_SEED_BASIS` | `def2-svp` | geometry evaluation용 density seed basis; `none`이면 비활성화 |
+| `SCF_RECOVERY_FINAL_SEED_BASIS` | `def2-tzvp` | final SP용 density seed basis; `none`이면 비활성화 |
+| `SCF_RECOVERY_NEWTON` | `1` | 마지막 한 번의 bounded Newton/CIAH density seed; `0`이면 비활성화 |
 | `RUN_STAGE3` | `0` | fixed-geometry equilibrium-PCM 진단 실행 여부 |
 | `RUN_STAGE5` | `1` | Hessian/열화학/전위 실행 여부 |
 | `RUN_RADICAL_ANALYSIS` | `1` | Stage 4 in-process radical artifact 생성 |
@@ -103,11 +107,26 @@ Production retry에는 `RETRY_ENGINE=handler`를 사용한다. `legacy`는
 
 - input path/SHA, method, solvent, state와 upstream identity가 정확히 같은 current
   success는 skip한다.
-- failed/interrupted lineage는 최근 SCF-converged/gradient-evaluated safe geometry에서
-  이어간다.
+- 같은 invocation의 geometry correction이나 coordinator-interruption 복구는 최근
+  SCF-converged/gradient-evaluated safe geometry가 인증될 때만 그 좌표에서 이어가며,
+  checkpoint가 없으면 stage pristine input에서 시작했다고 기록한다.
+- durable correction child가 있으면 저장된 exact action plan을 재생한다. 같은 recovery
+  policy로 이미 `blocked`/`exhausted`/`not_applicable`인 terminal lineage에는 새
+  invocation마다 무료 attempt를 추가하지 않는다.
+- 과거 Stage 4 terminal completion의 recovery policy가 현재 adapter policy보다
+  오래됐거나 누락된 경우에만 한 번 pristine migration generation을 만든다. 이때도
+  이전 generation의 누적 correction history/budget lineage를 이어받는다. Current
+  success는 recovery-code revision만으로 무효화하지 않는다.
+- 인증된 canonical current success가 과거 failed retry lineage와 공존하면 QC
+  subprocess를 다시 실행하지 않고 immutable success completion에 재바인딩한 뒤 skip한다.
 - Input 또는 protocol identity가 바뀌면 이전 checkpoint를 재사용하지 않고 새
   pristine generation을 만든다.
 - 이미 소진된 correction budget을 새 invocation마다 초기화하지 않는다.
+
+따라서 기존 `LiEC3_conf01`/`LiEC4_conf03` Stage 4 terminal이 old-policy migration
+조건을 만족하고 Stage 1/2 artifact가 current이면 `FORCE=0`은 Stage 1/2를 다시 돌리지
+않고 Stage 2의 canonical target 시작 geometry에서 v3 Stage 4 migration을 한 번 연다.
+누적 correction budget은 그대로 이어받으므로 무제한 재시도는 아니다.
 
 ### `FORCE=1`
 
@@ -120,6 +139,48 @@ Geometry max-step에서 최근 energy/gradient가 개선되면 safe checkpoint�
 continuation을 먼저 시도한다. 정체/진동이면 trust radius, coordinate/Hessian capability
 등 해당 typed handler recipe로 넘어간다. SCF, PCM, OOM, walltime, artifact corruption 및
 electronic-state failure는 geometry failure로 뭉뚱그리지 않는다.
+최근 window의 마지막/처음 gradient RMS 비가 `>=1.20`이면 energy가 낮아졌더라도
+`oscillating`으로 분류하여 reduced-trust continuation으로 보낸다. 이는
+`LiEC4_conf03`처럼 energy-only 지표와 gradient 방향이 충돌하는 경우를 위한 규칙이다.
+
+### Stage 4 SCF recovery
+
+각 geometry point의 canonical SCF는 ordinary DIIS에서 시작하고, 미수렴 시 bounded
+damping/level shift를 `0.2`와 `0.5`로 적용한 뒤 de-shift하여 최종
+zero-shift/zero-damping cleanup을 강제한다. 이 inner ladder 전체가 실패해야 outer
+`SCFConvergenceHandler`가 다음 attempt를 고른다.
+
+```text
+fresh atom density
+  -> fresh Hückel density (`huckel`)
+  -> failure phase에 맞춘 density projection
+       geometry: def2-SVP -> def2-SVPD
+       final SP: def2-TZVP -> def2-TZVPD
+  -> one bounded Newton/CIAH density seed
+  -> ordinary production DIIS cleanup 실패 시 terminal
+```
+
+`stage4-scf-recovery-v3`는 structured SCF context가 geometry evaluation을 지목하면
+`geometry`, final single-point를 지목하면 `final_sp`에만 선택한 remedy를 적용한다.
+Phase가 없는 legacy failure만 `both`로 routing한다. 한 retry attempt에는 위 strategy
+하나만 들어간다. Lower-basis 계산은 같은
+XC/PCM/geometry/charge/spin을 사용하고 density의 Hermiticity/electron count를 검사한
+뒤 AO density만 투영한다. 그 energy는 전위, 최적화 gradient 또는 최종 Stage 4
+energy에 사용하지 않는다. 기본 fresh guess는 `atom`→`huckel`이고, `vsap`은 설치된
+GPU4PySCF UKS의 VSAP alias가 실제 동작하는 경우에만 opt-in이다. Plain `sap`은 GPU
+recovery에 사용하지 않는다.
+
+Newton/CIAH도 해당 phase의 마지막 bounded density seed일 뿐이며, 모든 gradient와
+final def2-TZVPD energy는 ordinary production DIIS cleanup이 수렴한 뒤에만 저장한다.
+GPU4PySCF의 구체 molecular SCF/DFT class에는 Newton override가 있지만 density fitting +
+UKS + IEF-PCM 조합의 실제 호환성과 수렴 이득은 representative GPU smoke에서 별도
+확인한다.
+
+이 ladder는 `LiEC3_conf01`처럼 첫 geometry evaluation에서 발생하는 수치 SCF 실패에
+대응한다. `LiEC4_conf03`처럼 optimizer max-step/stagnation이 주원인인 실패는 SCF
+strategy가 아니라 geometry checkpoint/trust/coordinate handler가 담당한다. 어느
+경우도 자동 수렴을 보장하지 않으며, SCF 수렴은 stability 또는 원하는 EC-localized
+root의 증명이 아니므로 radical/electronic-state gate는 그대로 적용한다.
 
 Stage 5에 non-positive projected frequency가 있으면 결과를 minimum으로 승인하지 않는다.
 Frequency handler는 exact Hessian evidence를 확인한 뒤 가장 음의 mode의 양·음 방향

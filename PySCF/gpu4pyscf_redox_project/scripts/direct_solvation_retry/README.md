@@ -120,6 +120,19 @@ attempt = store.create_attempt(
   after a terminal attempt it advances only through a handler-selected,
   budgeted correction. It does not grant a free checkpoint continuation on
   every invocation.
+- A current successful result is skipped independently of numerical recovery
+  adapter revision. A Stage-4 completion that is terminal under the *same*
+  recovery policy remains a no-op. If an older Stage-4 terminal completion has
+  a different or missing `recovery_policy_identity`, `FORCE=0` may open one
+  pristine policy-migration generation so newly implemented recovery actions
+  can run. That generation uses `continue_budget_lineage=True`; it inherits the
+  cumulative correction history and does not reset exhausted budgets. Its
+  completion records the new identity, preventing another free migration under
+  the same policy.
+- If an authenticated canonical success coexists with an older failed retry
+  lineage, the runner binds that result to a new immutable success completion
+  without launching another QC subprocess. This prevents a collector from
+  treating the stale failure as the latest state.
 - Every generation stores a signature over sorted pristine artifact
   declarations and physical identity metadata. A changed path/SHA/method/state
   identity creates a linked pristine generation rather than reusing stale work.
@@ -176,19 +189,60 @@ translation. In particular:
 - a profile that forbids a full numerical Hessian must not be weakened by a
   retry action;
 - OOM and preemption actions may alter resources, not chemistry.
+- If either interrupts an active Stage-4 SCF correction, the adapter carries
+  forward its density/projection/Newton options and cleanup environment while
+  rebinding only the newest authenticated geometry checkpoint.
 
 For the current `../run_direct_solvation_pipeline.py` adapter, implemented
 translations are input/provenance rebinding, artifact quarantine/regeneration,
 exclusive-GPU rescheduling, checkpoint resume after preemption, process-level
-PCM reinitialization, one extended-SCF profile, configured Stage-4 initial
-guesses, safe geometry continuation/reduced trust/Cartesian coordinates, and
-coordinator-managed `+/-` mode-displacement recovery. The following recipes
-remain deliberately blocked because no faithful stage API is exposed:
-walltime extension, memory batching, PCM-parameter tightening, alternate or
-transient Hessian backend selection, exact-Hessian/`calc_fc` optimizer restart,
-SCF stability/MOM/state following, fresh-density or alternate SCF solvers,
-lower-level preoptimization, and initial-Hessian rebuild. A handler class being
-registered therefore does not mean every recipe in that class is executable.
+PCM reinitialization, a bounded non-Stage-4 extended-SCF profile, safe geometry
+continuation/reduced trust/Cartesian coordinates, and coordinator-managed `+/-`
+mode-displacement recovery.
+
+Stage 4 has a separate SCF recovery ladder. Every individual process first
+runs the canonical production SCF ladder: ordinary DIIS, mild then strong
+damping/level shifting when necessary, gradual de-shifting, and mandatory
+zero-shift/zero-damping cleanup. Only if that complete ladder fails does the
+outer retry engine dispatch one physically distinct strategy per immutable
+attempt, by default in this order:
+
+1. fresh atomic density (`atom`);
+2. fresh Hückel density (`huckel`);
+3. same-XC/same-PCM phase-matched cheaper-basis density projected to the
+   production basis;
+4. one Newton/CIAH density seed.
+
+Policy `stage4-scf-recovery-v3` reads the structured SCF context and applies the
+selected action only to `geometry` for a geometry-evaluation failure or
+`final_sp` for a final-single-point failure. A legacy/unstructured failure that
+does not prove its subphase is routed to `both`. The default projected paths are
+`def2-SVP -> def2-SVPD` for geometry and `def2-TZVP -> def2-TZVPD` for the final
+single point.
+
+The projected density is accepted only after atom/geometry/charge/spin,
+Hermiticity, and electron-count checks. Its cheaper-basis energy is diagnostic
+only. Newton/CIAH is also a seed, not an accepted energy. Every gradient and the
+final Stage-4 energy still require an ordinary production-basis DIIS calculation
+with zero shift and zero damping. These actions improve numerical convergence;
+they do not prove stability or electronic-root/localization identity.
+
+`vsap` remains an explicit opt-in only when the installed GPU4PySCF UKS
+runtime exposes a working VSAP alias. It is not a default because affected
+upstream builds expose an inconsistent open-shell alias. Plain CPU-PySCF
+`sap` is never selected by the GPU recovery policy.
+
+Newton/CIAH is the enabled final bounded remedy and is still followed by
+ordinary production DIIS cleanup. GPU4PySCF provides concrete molecular
+SCF/DFT Newton overrides, but the exact density-fitting + UKS + IEF-PCM
+combination still requires a representative GPU integration smoke test.
+
+The following recipes remain deliberately blocked because no faithful stage API
+is exposed: walltime extension, memory batching, PCM-parameter tightening,
+alternate or transient Hessian backend selection, exact-Hessian/`calc_fc`
+optimizer restart, SCF stability/MOM/state following, cheap-functional
+preoptimization, and initial-Hessian rebuild. A handler class being registered
+therefore does not mean every recipe in that class is executable.
 
 Frequency recovery is special orchestration rather than a direct `_action_plan`
 translation. Each round selects the most-negative non-positive mode, runs both

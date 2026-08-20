@@ -131,6 +131,47 @@ PCM exact-match checklist:
 
 현재 코드는 3–5를 자동 완성하지 않는다. 특히 conformer search와 multiplicity scan은 외부에서 입력을 준비해야 한다.
 
+### 5.1 Stage 4 수치 SCF recovery와 과학적 경계
+
+Stage 4 geometry-point SCF는 production XC/basis/PCM에서 ordinary DIIS를 먼저
+시도한다. 미수렴 시 같은 process 안에서 bounded damping/level shift(`0.2`, `0.5`)와
+de-shift를 거쳐 마지막 zero-shift/zero-damping SCF가 수렴해야만 gradient를 계산한다.
+Cycle 수만 늘린 동일 attempt를 Stage 4 outer retry로 반복하지 않는다.
+
+Canonical ladder가 실패하면 composition이나 fragment 이름을 추론하지 않고 다음
+density 경로를 순서대로 한 attempt에 하나씩 적용한다.
+
+1. fresh atomic density
+2. fresh Hückel density (`huckel`)
+3. 같은 XC/PCM/geometry/state의 cheaper-basis density를 production basis로 투영
+4. bounded Newton/CIAH density seed
+
+Recovery policy `stage4-scf-recovery-v3`는 structured `scf_context`가 지목한 failure
+phase에만 선택한 remedy를 적용한다. Geometry evaluation은 `geometry`, final
+single-point는 `final_sp`이며, phase가 없는 legacy/unstructured failure만 `both`로
+fail-safe routing한다. Geometry projection의 기본 source/target은
+`def2-SVP`→`def2-SVPD`, final-SP projection은 `def2-TZVP`→`def2-TZVPD`다.
+`pyscf.scf.addons.project_dm_nr2nr`로 density만 옮기며 atom/geometry/charge/spin,
+Hermiticity와 electron count를 검증한다. Source energy는 diagnostic으로만 기록하고
+energy difference나 gradient에 넣지 않는다. 4도 Newton energy를 채택하는 계산이
+아니며, Newton density에서 ordinary production DIIS의 zero-shift cleanup을 다시
+통과한 뒤에만 gradient를 허용한다. 최종 Stage 4 SPE는 항상 ordinary production
+DIIS ladder로 별도 계산한다.
+
+기본 fresh guess는 `atom`→`huckel`이다. `minao`와 `vsap`은 명시적으로 구성할 수
+있지만, `vsap`은 설치된 GPU4PySCF UKS의 VSAP alias capability가 확인된 경우에만
+opt-in이고 plain CPU-PySCF `sap`은 GPU recovery에서 선택하지 않는다. Newton/CIAH는
+기본으로 켜진 마지막 bounded remedy지만, 실제 GPU4PySCF density fitting + UKS +
+IEF-PCM 조합의 호환성과 수렴 이득은 GPU smoke에서 별도 확인해야 한다.
+
+이 순서는 수치 convergence policy이고 electronic-state search policy가 아니다.
+Converged SCF가 stable/lower root인지, SOMO가 어느 fragment에 있는지는 stability,
+state-overlap, Löwdin/SOMO/spin-density evidence로 별도 판단한다. Cheap functional
+preoptimization, smearing, MOM/state following은 현재 production recovery에 포함하지
+않는다. PySCF의 일반 SCF convergence control과 density projection API는 각각
+[SCF 사용 문서](https://pyscf.org/user/scf.html)와
+[`pyscf.scf` API](https://pyscf.org/pyscf_api_docs/pyscf.scf.html)를 따른다.
+
 ## 6. 298 K solution redox potential
 
 redox potential 방법론의 장기 목표로는 gas geometry/frequency와 same-geometry
@@ -275,7 +316,7 @@ runtime dependency), SHA-256
 |---|---|
 | KS construction | PySCF RKS/UKS → density fitting → `to_gpu()` → gas/no attachment, PCM, or SMD attachment |
 | DFT grids | atom grid `(99,590)`; NLC grid `(50,194)` |
-| SCF | `conv_tol=1e-8`, `direct_scf_tol=1e-8`, `max_cycle=50`; retry details are logged and a shifted retry must finish with an unshifted cleanup SCF |
+| SCF | `conv_tol=1e-8`, `direct_scf_tol=1e-8`, initial `max_cycle=50`; canonical damping/shift retry details are logged and a shifted retry must finish with an unshifted cleanup SCF. Stage-4 v3 outer recovery changes only the failure phase's density path (`atom`, `huckel`, geometry `SVP→SVPD` or final-SP `TZVP→TZVPD` projection, bounded Newton seed), never the accepted production Hamiltonian |
 | density fitting | enabled; `def2-universal-jkfit` recorded in the resolved method |
 | continuum surface | PCM/SMD `lebedev_order=29` unless an explicit, profile-matched PCM order is supplied |
 | Hessian | GPU4PySCF `mf.Hessian().kernel()`, `auxbasis_response=2`; no project/full numerical Hessian or fallback |

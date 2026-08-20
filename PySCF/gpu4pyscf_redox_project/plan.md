@@ -44,6 +44,16 @@ pair와 reference calibration을 조립하는 Born–Haber-style potential은 �
 
 - 모든 geometry point에서 SCF가 수렴한 후에만 gradient 평가
 - shifted/damped retry 뒤 target Hamiltonian의 zero-shift cleanup SCF 강제
+- Stage 4 canonical damping/level-shift/de-shift ladder가 실패하면 outer handler가
+  fresh `atom` → fresh `huckel` → phase-matched lower-basis density projection을 서로
+  다른 attempt로 순차 선택하고 마지막에 bounded Newton/CIAH density seed를 한 번 시도
+- `stage4-scf-recovery-v3`의 structured phase routing: geometry failure는
+  `def2-SVP`→`def2-SVPD`, final-SP failure는 `def2-TZVP`→`def2-TZVPD` density를
+  사용하고 legacy/unstructured failure만 `both`에 적용
+- fresh guess 기본은 `atom`→`huckel`; `vsap`은 GPU4PySCF UKS alias capability가
+  확인된 경우에만 opt-in이고 plain `sap`은 사용하지 않음
+- lower-basis/Newton 결과는 density seed로만 사용하고 ordinary production DIIS의
+  zero-shift cleanup을 통과한 energy/gradient만 채택
 - Stage 4 final `mf_sp`에서 standard Löwdin primary 및 meta-Löwdin cross-check
 - fragment별 spin/SOMO population, SOMO cube, spin-density cube, SVG/PyMOL artifact
 - metadata의 `electronic_state_policy`에 따른 allowed/forbidden radical fragment gate
@@ -52,6 +62,9 @@ pair와 reference calibration을 조립하는 Born–Haber-style potential은 �
 
 - attempt당 correction 하나, append-only generation/attempt/correction provenance
 - `FORCE=0` strict resume와 `FORCE=1` pristine generation 의미 분리
+- `FORCE=0`에서 current success는 유지하고 같은-policy terminal은 no-op으로 두되,
+  old-policy Stage 4 terminal만 새 recovery policy로 한 번 pristine migration;
+  migration도 기존 누적 correction budget lineage를 유지
 - input path/SHA, method, phase, charge/spin 및 upstream identity가 바뀐 stale result 차단
 - Input/provenance, artifact corruption, SCF, electronic state, geometry max-step,
   geometry stagnation, coordinate, Hessian capability, frequency flattening, PCM,
@@ -94,11 +107,17 @@ Stage 4 radical artifact 및 Stage 5 열화학 계약을 검증한다. 실제 GP
 
 1. 작은 cluster 한 개로 Stage 1→2→4, radical artifact까지 smoke test
 2. 같은 case의 Stage 5 Hessian과 RRHO/qRRHO artifact 검증
-3. 의도적으로 SCF max-cycle, geometry max-step 및 imaginary mode를 유발한 recovery
-4. `FORCE=0` 재실행 시 current success skip 및 failed checkpoint resume
-5. `FORCE=1` 재실행 시 pristine generation과 새 lineage 확인
-6. 두 conformer를 동시에 실행해 lock/GPU admission/collector 검증
-7. reduction과 oxidation을 함께 실행해 공통 reference minimum 변경 시 stale-direction
+3. geometry evaluation과 final SP에서 각각 Stage 4 SCF 실패를 유발해 `atom`,
+   `huckel`, 두 phase별 lower-basis projection의 실제 GPU4PySCF/DF/UKS/IEF-PCM
+   호환성과 마지막 production DIIS cleanup을 순서대로 확인. Newton/CIAH도 concrete
+   GPU molecular override는 존재하지만 density fitting + UKS + IEF-PCM 조합을 별도
+   smoke에서 확인
+4. 의도적으로 geometry max-step 및 imaginary mode를 유발한 recovery
+5. `FORCE=0` 재실행 시 current success skip, unfinished/durable correction resume,
+   same-policy terminal no-op 및 old-policy Stage 4 terminal의 일회 migration 확인
+6. `FORCE=1` 재실행 시 pristine generation과 새 lineage 확인
+7. 두 conformer를 동시에 실행해 lock/GPU admission/collector 검증
+8. reduction과 oxidation을 함께 실행해 공통 reference minimum 변경 시 stale-direction
    invalidation 확인
 
 각 fixture는 input XYZ/metadata hash, command, environment/software version, stage JSON,
@@ -127,6 +146,13 @@ retry-state 및 collector summary를 함께 보존해야 한다.
 - reference couple 자체를 같은 thermodynamic cycle로 계산하는 자동 calibration
 - paper-exact cavity/radii 복원 또는 Gaussian/ORCA optimizer-identical reproduction
 - backend가 제공하지 않는 계산을 흉내 내는 numerical Hessian fallback
+- automatic stability/MOM/state-following으로 electronic root를 증명하는 workflow
+
+Stage 4 SCF recovery 모듈은 구현됐지만 실제 GPU4PySCF/DF/UKS/IEF-PCM 조합에서 위
+integration fixture가 아직 release evidence로 남아야 한다. 따라서 "모든 cluster의
+SCF 수렴 보장"으로 표현하지 않는다. 이 ladder가 수렴해도 원하는 SOMO/root와
+SCF stability는 별도 판정이다. Newton/CIAH까지 포함해 실제 GPU backend 조합의
+호환성과 수렴률은 smoke 전에 보장하지 않는다.
 
 특히 Stage 3의 fixed-geometry 값은 두 charge를 각각 equilibrium continuum에서
 재수렴한 screening ΔSCF다. 이는 느린 solvent polarization을 initial state에 고정한

@@ -13,12 +13,17 @@ import numpy as np
 
 from direct_solvation_recovery import validate_frequency_recovery_seed
 from radical_analysis import analyze_converged_radical
+from scf_recovery import (
+    SCF_RECOVERY_POLICY_VERSION,
+    build_lower_basis_density_seed,
+)
 from redox_common import (
     GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION,
     GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION,
     HARTREE2EV,
     OPT_SETTINGS,
     SCHEMA_VERSION_V2,
+    SCFConvergenceError,
     append_catalog_entry,
     atomic_write_json,
     build_mol,
@@ -48,6 +53,112 @@ from redox_common import (
 
 
 STAGE_NAME = "stage4_adiabatic_relaxation"
+
+
+def _stage4_scf_recovery_error(
+    exc: BaseException,
+    *,
+    phase: str,
+    strategy: str,
+) -> SCFConvergenceError:
+    """Preserve SCF evidence while identifying the failed Stage-4 subphase."""
+
+    if isinstance(exc, SCFConvergenceError):
+        attempts = [dict(attempt) for attempt in exc.attempts]
+        context = dict(exc.context)
+    else:
+        attempts = [
+            {
+                "attempt": 1,
+                "purpose": f"{strategy}_preparation",
+                "converged": False,
+                "error_type": type(exc).__name__,
+                "error_message": str(exc),
+            }
+        ]
+        context = {}
+    context.update(
+        {
+            "scf_phase": phase,
+            "scf_recovery_strategy": strategy,
+        }
+    )
+    return SCFConvergenceError(str(exc), attempts, context=context)
+
+
+def _require_initial_guess_capability(mf: Any, guess: str, *, phase: str) -> None:
+    """Fail as structured SCF evidence when a backend cannot build a guess."""
+
+    capability_key = "1e" if guess == "hcore" else guess
+    required = [f"init_guess_by_{capability_key}"]
+    if guess == "vsap":
+        required.append("get_vsap")
+    missing = [name for name in required if not callable(getattr(mf, name, None))]
+    if missing:
+        raise SCFConvergenceError(
+            f"Backend does not support initial guess {guess!r}; missing {missing}.",
+            [
+                {
+                    "attempt": 1,
+                    "purpose": "fresh_density_capability_check",
+                    "solver": "diis",
+                    "converged": False,
+                    "error_type": "SCFRecoveryCapabilityError",
+                    "error_message": f"missing backend methods: {missing}",
+                }
+            ],
+            context={
+                "scf_phase": phase,
+                "scf_recovery_strategy": "fresh_density_guess",
+                "initial_guess": guess,
+            },
+        )
+
+
+def _build_fresh_initial_density(
+    mf: Any,
+    mol: Any,
+    guess: str,
+    *,
+    phase: str,
+) -> tuple[Any, Dict[str, Any]]:
+    """Materialize a fresh guess now so backend failures remain classifiable."""
+
+    _require_initial_guess_capability(mf, guess, phase=phase)
+    generator = getattr(mf, "get_init_guess", None)
+    if not callable(generator):
+        raise SCFConvergenceError(
+            "Backend does not expose get_init_guess for fresh-density recovery.",
+            [
+                {
+                    "attempt": 1,
+                    "purpose": "fresh_density_capability_check",
+                    "solver": "diis",
+                    "converged": False,
+                    "error_type": "SCFRecoveryCapabilityError",
+                    "error_message": "mf.get_init_guess is unavailable",
+                }
+            ],
+            context={
+                "scf_phase": phase,
+                "scf_recovery_strategy": "fresh_density_guess",
+                "initial_guess": guess,
+            },
+        )
+    try:
+        density = generator(mol, key=guess)
+    except Exception as exc:
+        raise _stage4_scf_recovery_error(
+            exc,
+            phase=phase,
+            strategy=f"fresh_density_guess:{guess}",
+        ) from exc
+    return density, {
+        "strategy": "fresh_backend_density_guess",
+        "initial_guess": guess,
+        "scf_phase": phase,
+        "production_cleanup_required": True,
+    }
 
 
 def adiabatic_relaxation(
@@ -84,6 +195,10 @@ def adiabatic_relaxation(
     retry_generation_id: Optional[str] = None,
     allow_legacy_retry_checkpoint: bool = False,
     initial_guess: Optional[str] = None,
+    density_seed_basis: Optional[str] = None,
+    final_density_seed_basis: Optional[str] = None,
+    scf_solver: str = "diis",
+    scf_recovery_phase: str = "both",
     frequency_recovery_diagnostic_json: Optional[str] = None,
     frequency_recovery_seed_xyz: Optional[str] = None,
     frequency_recovery_parent_json: Optional[str] = None,
@@ -94,8 +209,40 @@ def adiabatic_relaxation(
         raise ValueError("opt_level must be 'low' or 'high'")
     if initial_geometry not in {"stage1_optimized", "raw_input"}:
         raise ValueError("initial_geometry must be 'stage1_optimized' or 'raw_input'")
-    if initial_guess not in {None, "minao", "atom", "huckel", "hcore", "1e", "sap"}:
+    if initial_guess not in {
+        None,
+        "minao",
+        "atom",
+        "huckel",
+        "hcore",
+        "1e",
+        "sap",
+        "vsap",
+    }:
         raise ValueError("Unsupported target-state initial guess")
+    if scf_solver not in {"diis", "newton"}:
+        raise ValueError("Unsupported target-state SCF solver")
+    if scf_recovery_phase not in {"geometry", "final_sp", "both"}:
+        raise ValueError(
+            "Target-state SCF recovery phase must be geometry, final_sp, or both"
+        )
+    if density_seed_basis is not None and not str(density_seed_basis).strip():
+        raise ValueError("Target density-seed basis must be non-empty")
+    if final_density_seed_basis is not None and not str(final_density_seed_basis).strip():
+        raise ValueError("Final-SP density-seed basis must be non-empty")
+    active_recovery_strategies = sum(
+        (
+            initial_guess is not None,
+            density_seed_basis is not None or final_density_seed_basis is not None,
+            scf_solver != "diis",
+        )
+    )
+    if active_recovery_strategies > 1:
+        raise ValueError(
+            "Use exactly one Stage-4 SCF recovery strategy per retry attempt"
+        )
+    apply_geometry_recovery = scf_recovery_phase in {"geometry", "both"}
+    apply_final_sp_recovery = scf_recovery_phase in {"final_sp", "both"}
 
     started_at = time.time()
     frontier_result = load_json(frontier_json)
@@ -110,6 +257,17 @@ def adiabatic_relaxation(
 
     retry_start: Optional[Dict[str, Any]] = None
     retry_identity: Optional[Dict[str, Any]] = None
+    recovery_request = {
+        "policy_version": SCF_RECOVERY_POLICY_VERSION,
+        "fresh_initial_guess": initial_guess,
+        "density_seed_basis": density_seed_basis,
+        "final_density_seed_basis": final_density_seed_basis,
+        "initial_solver": scf_solver,
+        "apply_to_phase": scf_recovery_phase,
+        "final_energy_solver": "diis",
+        "production_hamiltonian_cleanup_required": True,
+        "lower_basis_energy_accepted": False,
+    }
     try:
         if frontier_result.get("status") != "success":
             raise RuntimeError(f"Stage 2 result is not successful: {frontier_json}")
@@ -419,8 +577,50 @@ def adiabatic_relaxation(
             pcm_eps=optimization_method.get("pcm_eps"),
             pcm_lebedev_order=optimization_method.get("pcm_lebedev_order"),
         )
-        if initial_guess is not None:
-            mf_target_opt.init_guess = str(initial_guess)
+        geometry_fresh_density = None
+        geometry_fresh_density_provenance = None
+        if initial_guess is not None and apply_geometry_recovery:
+            (
+                geometry_fresh_density,
+                geometry_fresh_density_provenance,
+            ) = _build_fresh_initial_density(
+                mf_target_opt,
+                mol_target,
+                str(initial_guess),
+                phase="geometry_evaluation",
+            )
+        geometry_density_seed = None
+        geometry_density_seed_log_path = opt_log_path.with_name(
+            f"{opt_log_path.stem}.density_seed.log"
+        )
+        if density_seed_basis is not None and apply_geometry_recovery:
+            try:
+                geometry_density_seed = build_lower_basis_density_seed(
+                    elements=start_elems,
+                    xyz_angstrom=start_xyz,
+                    charge=int(target_state["charge"]),
+                    spin=int(target_state["spin"]),
+                    seed_basis=str(density_seed_basis),
+                    target_basis=str(optimization_method["basis"]),
+                    target_mol=mol_target,
+                    production_settings=optimization_method,
+                    device=device,
+                    solvent_model=str(optimization_method["solvent_model"]),
+                    pcm_method=optimization_method.get("pcm_method"),
+                    pcm_eps=optimization_method.get("pcm_eps"),
+                    pcm_lebedev_order=optimization_method.get("pcm_lebedev_order"),
+                    log_path=geometry_density_seed_log_path,
+                    geometry_sha256=geometry_sha256(start_elems, start_xyz),
+                    build_mol_fn=build_mol,
+                    make_mf_fn=make_mf,
+                    run_scf_fn=run_scf_with_retry,
+                )
+            except Exception as exc:
+                raise _stage4_scf_recovery_error(
+                    exc,
+                    phase="geometry_evaluation",
+                    strategy="lower_basis_density_projection",
+                ) from exc
         callback = (
             make_trajectory_callback(
                 trajectory_path, tag, geometry_attempt_id=geometry_attempt_id
@@ -441,6 +641,17 @@ def adiabatic_relaxation(
                 }.items()
                 if value is not None
             },
+            initial_density=(
+                geometry_density_seed.density_matrix
+                if geometry_density_seed is not None
+                else geometry_fresh_density
+            ),
+            initial_density_provenance=(
+                geometry_density_seed.provenance
+                if geometry_density_seed is not None
+                else geometry_fresh_density_provenance
+            ),
+            initial_scf_solver=(scf_solver if apply_geometry_recovery else "diis"),
         )
         elems_relaxed = [mol_relaxed.atom_symbol(i) for i in range(mol_relaxed.natm)]
         xyz_relaxed = np.asarray(mol_relaxed.atom_coords(unit="Angstrom"), dtype=float)
@@ -478,9 +689,91 @@ def adiabatic_relaxation(
             pcm_eps=final_settings.get("pcm_eps"),
             pcm_lebedev_order=final_settings.get("pcm_lebedev_order"),
         )
-        if initial_guess is not None:
-            mf_sp.init_guess = str(initial_guess)
-        target_energy, scf_summary = run_scf_with_retry(mf_sp)
+        final_fresh_density = None
+        final_fresh_density_provenance = None
+        if initial_guess is not None and apply_final_sp_recovery:
+            final_fresh_density, final_fresh_density_provenance = (
+                _build_fresh_initial_density(
+                    mf_sp,
+                    mol_sp,
+                    str(initial_guess),
+                    phase="final_single_point",
+                )
+            )
+        final_density_seed = None
+        effective_final_density_seed_basis = None
+        if (
+            density_seed_basis is not None or final_density_seed_basis is not None
+        ) and apply_final_sp_recovery:
+            # Prefer an explicitly configured same-cardinality seed basis
+            # (for example TZVP -> TZVPD).  Falling back to the optimization
+            # basis keeps older manifests usable, but the strict projected
+            # electron-count gate may reject that projection and move the
+            # handler to the next recovery action.
+            opt_basis_for_seed = str(optimization_method["basis"])
+            final_target_basis = str(final_settings["basis"])
+            effective_final_density_seed_basis = (
+                str(final_density_seed_basis)
+                if final_density_seed_basis is not None
+                else opt_basis_for_seed
+                if opt_basis_for_seed.strip().lower()
+                != final_target_basis.strip().lower()
+                else str(density_seed_basis)
+            )
+            final_density_seed_log_path = sp_log_path.with_name(
+                f"{sp_log_path.stem}.density_seed.log"
+            )
+            try:
+                final_density_seed = build_lower_basis_density_seed(
+                    elements=elems_relaxed,
+                    xyz_angstrom=xyz_relaxed,
+                    charge=int(target_state["charge"]),
+                    spin=int(target_state["spin"]),
+                    seed_basis=effective_final_density_seed_basis,
+                    target_basis=final_target_basis,
+                    target_mol=mol_sp,
+                    production_settings=final_settings,
+                    device=device,
+                    solvent_model=str(final_settings["solvent_model"]),
+                    pcm_method=final_settings.get("pcm_method"),
+                    pcm_eps=final_settings.get("pcm_eps"),
+                    pcm_lebedev_order=final_settings.get("pcm_lebedev_order"),
+                    log_path=final_density_seed_log_path,
+                    geometry_sha256=relaxed_hash,
+                    build_mol_fn=build_mol,
+                    make_mf_fn=make_mf,
+                    run_scf_fn=run_scf_with_retry,
+                )
+            except Exception as exc:
+                raise _stage4_scf_recovery_error(
+                    exc,
+                    phase="final_single_point",
+                    strategy="lower_basis_density_projection",
+                ) from exc
+        try:
+            target_energy, scf_summary = run_scf_with_retry(
+                mf_sp,
+                initial_dm=(
+                    final_density_seed.density_matrix
+                    if final_density_seed is not None
+                    else final_fresh_density
+                ),
+                solver=(scf_solver if apply_final_sp_recovery else "diis"),
+            )
+        except SCFConvergenceError as exc:
+            raise _stage4_scf_recovery_error(
+                exc,
+                phase="final_single_point",
+                strategy=(
+                    "lower_basis_density_projection"
+                    if final_density_seed is not None
+                    else "newton_ciah_then_target_cleanup"
+                    if scf_solver == "newton" and apply_final_sp_recovery
+                    else "fresh_backend_guess"
+                    if initial_guess is not None and apply_final_sp_recovery
+                    else "canonical_stabilization_ladder"
+                ),
+            ) from exc
         if not bool(getattr(mf_sp, "converged", False)):
             raise RuntimeError(
                 "Final target-state SCF is unconverged; radical artifacts cannot be exported."
@@ -617,6 +910,55 @@ def adiabatic_relaxation(
             ),
             "scf": scf_summary,
             "target_initial_guess": initial_guess or "backend_default",
+            "target_initial_guess_by_phase": {
+                "geometry": (
+                    initial_guess
+                    if initial_guess is not None and apply_geometry_recovery
+                    else "backend_default"
+                ),
+                "final_sp": (
+                    initial_guess
+                    if initial_guess is not None and apply_final_sp_recovery
+                    else "backend_default"
+                ),
+            },
+            "scf_recovery": {
+                **recovery_request,
+                "strategy": (
+                    "lower_basis_density_projection"
+                    if density_seed_basis is not None
+                    or final_density_seed_basis is not None
+                    else "newton_ciah_then_target_cleanup"
+                    if scf_solver == "newton"
+                    else "fresh_backend_guess"
+                    if initial_guess is not None
+                    else "canonical_stabilization_ladder"
+                ),
+                "density_seed_provenance": (
+                    dict(geometry_density_seed.provenance)
+                    if geometry_density_seed is not None
+                    else dict(final_density_seed.provenance)
+                    if final_density_seed is not None
+                    else None
+                ),
+                "density_seed_provenance_by_phase": {
+                    "geometry": (
+                        dict(geometry_density_seed.provenance)
+                        if geometry_density_seed is not None
+                        else None
+                    ),
+                    "final_sp": (
+                        dict(final_density_seed.provenance)
+                        if final_density_seed is not None
+                        else None
+                    ),
+                },
+                "fresh_density_provenance_by_phase": {
+                    "geometry": geometry_fresh_density_provenance,
+                    "final_sp": final_fresh_density_provenance,
+                },
+                "final_sp_effective_seed_basis": effective_final_density_seed_basis,
+            },
             "spin_square": spin_square_summary(mf_sp),
             "radical_analysis_requested": bool(save_radical_analysis),
             "radical_analysis": radical_analysis_summary,
@@ -646,6 +988,7 @@ def adiabatic_relaxation(
             failed["geometry_retry_identity"] = retry_identity
         failed["geometry_attempt_id"] = geometry_attempt_id
         failed["retry_generation_id"] = retry_generation_id
+        failed["scf_recovery"] = recovery_request
         atomic_write_json(json_path, failed)
         append_catalog_entry(output_dir, failed, json_path)
         raise
@@ -664,9 +1007,44 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spin", type=int, default=None, help="Override target spin=2S")
     parser.add_argument(
         "--target-initial-guess",
-        choices=("minao", "atom", "huckel", "hcore", "1e", "sap"),
+        choices=("minao", "atom", "huckel", "hcore", "1e", "sap", "vsap"),
         default=None,
         help="Bounded ElectronicStateHandler fallback; final state validation remains mandatory.",
+    )
+    parser.add_argument(
+        "--target-density-seed-basis",
+        default=None,
+        help=(
+            "Converge the target state in this cheaper basis, project only its "
+            "density to the production optimization basis, and require a fresh "
+            "production-Hamiltonian SCF before any gradient."
+        ),
+    )
+    parser.add_argument(
+        "--target-final-density-seed-basis",
+        default=None,
+        help=(
+            "Cheaper same-family basis used only for the final single-point "
+            "density seed (for example def2-TZVP -> def2-TZVPD)."
+        ),
+    )
+    parser.add_argument(
+        "--target-scf-solver",
+        choices=("diis", "newton"),
+        default="diis",
+        help=(
+            "Initial target-state solver. Newton/CIAH is a bounded last-resort "
+            "seed and is always followed by zero-shift target cleanup."
+        ),
+    )
+    parser.add_argument(
+        "--target-scf-recovery-phase",
+        choices=("geometry", "final_sp", "both"),
+        default="both",
+        help=(
+            "Apply the selected numerical SCF remedy only to the failed Stage-4 "
+            "subphase; legacy unclassified failures use both."
+        ),
     )
     parser.add_argument("--maxsteps", type=int, default=None)
     parser.add_argument(
@@ -775,6 +1153,10 @@ def main() -> None:
         charge_override=args.charge,
         spin_override=args.spin,
         initial_guess=args.target_initial_guess,
+        density_seed_basis=args.target_density_seed_basis,
+        final_density_seed_basis=args.target_final_density_seed_basis,
+        scf_solver=args.target_scf_solver,
+        scf_recovery_phase=args.target_scf_recovery_phase,
         maxsteps=args.maxsteps,
         initial_geometry=args.initial_geometry,
         solvent_model=args.solvent_model,

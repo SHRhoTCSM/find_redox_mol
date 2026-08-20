@@ -178,11 +178,20 @@ def analyze_recent_progress(
     )
 
     gradient_progress = gradient_ratio is not None and gradient_ratio <= 0.90
+    gradient_diverging = gradient_ratio is not None and gradient_ratio >= 1.20
     energy_progress = energy_delta is not None and energy_delta <= -1.0e-5
     nearly_static = median_step is not None and median_step <= 1.0e-4
     energy_flat = energy_delta is not None and abs(energy_delta) <= 1.0e-6
     gradient_flat = gradient_ratio is None or gradient_ratio >= 0.98
-    if gradient_progress or energy_progress:
+    # A lower electronic energy alone is not evidence that the optimizer is
+    # approaching stationarity.  In floppy clusters a trial sequence can keep
+    # lowering E while its gradient grows sharply (the LiEC4_conf03 failure is
+    # one observed example).  Gradient divergence therefore overrides the
+    # energy-only signal and routes the next attempt to reduced trust.
+    if gradient_diverging:
+        classification = "oscillating"
+        optimizer_adjustment = "reduced_trust_continuation"
+    elif gradient_progress or energy_progress:
         classification = "progressing"
         optimizer_adjustment = "normal_trust_continuation"
     elif nearly_static and energy_flat and gradient_flat:

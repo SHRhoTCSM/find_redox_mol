@@ -10,8 +10,10 @@ from direct_solvation_retry import (
     ArtifactRecord,
     Attempt,
     AttemptCompletion,
+    CorrectionAction,
     CorrectionHistory,
     CorrectionRecord,
+    FailureEvent,
     RetryEngine,
     RetryPolicy,
     RetryStateStore,
@@ -164,9 +166,12 @@ def test_default_registry_has_every_requested_handler_once() -> None:
                 "SCF did not converge after robust retry",
                 error_extra=True,
             ),
-            {"capabilities": {"backend_scf_iteration_control": True}},
+            {
+                "capabilities": {"backend_fresh_density_guess": True},
+                "metadata": {"scf_recovery_fresh_guesses": ["atom", "huckel"]},
+            },
             "SCFConvergenceHandler",
-            "increase_scf_iterations",
+            "restart_with_fresh_density_guess",
         ),
         (
             {
@@ -403,22 +408,29 @@ def test_orphaned_running_marker_uses_log_as_fallback_evidence() -> None:
         {"stage": "stage4_adiabatic_relaxation", "status": "running"},
         discover_artifacts=False,
         log_text="SCF did not converge after the final cleanup attempt",
-        capabilities={"backend_scf_iteration_control": True},
+        capabilities={"backend_fresh_density_guess": True},
+        metadata={"scf_recovery_fresh_guesses": ["atom", "huckel"]},
     )
     decision = RetryEngine().evaluate(evidence, _attempt())
     assert decision.status == "retry"
     assert decision.events[0].handler == "SCFConvergenceHandler"
 
 
-def test_engine_applies_one_correction_then_advances_recipe() -> None:
+def test_stage4_scf_recipe_advances_through_distinct_recovery_actions() -> None:
     result = _failed("SCFConvergenceError", "SCF did not converge")
     result["error"]["scf_context"] = {"attempts": [{"converged": False}]}
     evidence = StageEvidence.from_result(
         result,
         discover_artifacts=False,
         capabilities={
-            "backend_scf_iteration_control": True,
-            "backend_scf_stabilization_control": True,
+            "backend_fresh_density_guess": True,
+            "configured_lower_level_guess_method": True,
+            "backend_alternate_scf_solver": True,
+        },
+        metadata={
+            "scf_recovery_fresh_guesses": ["atom", "huckel"],
+            "scf_recovery_seed_basis": "def2-svp",
+            "scf_recovery_newton": True,
         },
     )
     attempt = _attempt()
@@ -426,18 +438,215 @@ def test_engine_applies_one_correction_then_advances_recipe() -> None:
 
     first = engine.evaluate(evidence, attempt)
     assert first.status == "retry"
-    assert first.action.action_type == "increase_scf_iterations"
-    history = CorrectionHistory().append(
-        CorrectionRecord(
-            source_attempt_id=attempt.attempt_id,
-            failure=first.events[0],
-            action=first.action,
+    assert first.action.action_type == "restart_with_fresh_density_guess"
+    assert first.action.parameters["guess"] == "atom"
+    history = CorrectionHistory()
+    decisions = [first]
+    for decision in decisions:
+        history = history.append(
+            CorrectionRecord(
+                source_attempt_id=attempt.attempt_id,
+                failure=decision.events[0],
+                action=decision.action,
+            )
         )
-    )
     second = engine.evaluate(evidence, attempt, history)
     assert second.status == "retry"
-    assert second.action.action_type == "stabilize_scf_and_deshift"
+    assert second.action.action_type == "restart_with_fresh_density_guess"
+    assert second.action.parameters["guess"] == "huckel"
     assert len(history.records) == 1
+    history = history.append(
+        CorrectionRecord(
+            source_attempt_id="source-huckel",
+            failure=second.events[0],
+            action=second.action,
+        )
+    )
+    third = engine.evaluate(evidence, attempt, history)
+    assert third.action.action_type == "lower_level_density_guess_then_target_cleanup"
+    history = history.append(
+        CorrectionRecord(
+            source_attempt_id="source-seed",
+            failure=third.events[0],
+            action=third.action,
+        )
+    )
+    fourth = engine.evaluate(evidence, attempt, history)
+    assert fourth.action.action_type == "use_alternate_scf_solver"
+    history = history.append(
+        CorrectionRecord(
+            source_attempt_id="source-newton",
+            failure=fourth.events[0],
+            action=fourth.action,
+        )
+    )
+    terminal = engine.evaluate(evidence, attempt, history)
+    assert terminal.status == "exhausted"
+    assert terminal.action is None
+
+
+def test_legacy_extended_scf_attempt_leaves_budget_for_all_v3_actions() -> None:
+    result = _failed("SCFConvergenceError", "SCF did not converge")
+    result["error"]["scf_context"] = {
+        "scf_phase": "geometry_evaluation",
+        "geometry_evaluation": 1,
+    }
+    evidence = StageEvidence.from_result(
+        result,
+        discover_artifacts=False,
+        capabilities={
+            "backend_fresh_density_guess": True,
+            "configured_lower_level_guess_method": True,
+            "backend_alternate_scf_solver": True,
+        },
+        metadata={
+            "scf_recovery_fresh_guesses": ["atom", "huckel"],
+            "scf_recovery_seed_basis": "def2-svp",
+            "scf_recovery_final_seed_basis": "def2-tzvp",
+            "scf_recovery_newton": True,
+        },
+    )
+    attempt = _attempt()
+    legacy_failure = FailureEvent(
+        handler="SCFConvergenceHandler",
+        category="scf_convergence",
+        stage=attempt.stage,
+        state_id=attempt.state_id,
+        message="legacy extended-cycle failure",
+        priority=830,
+    )
+    legacy_action = CorrectionAction(
+        handler="SCFConvergenceHandler",
+        action_type="increase_scf_iterations",
+        event_id=legacy_failure.event_id,
+        reason="legacy bounded extended profile",
+    )
+    history = CorrectionHistory(
+        (
+            CorrectionRecord(
+                source_attempt_id="legacy-source",
+                failure=legacy_failure,
+                action=legacy_action,
+                outcome="applied",
+            ),
+        )
+    )
+    engine = RetryEngine()
+
+    for index, expected in enumerate(
+        (
+            "restart_with_fresh_density_guess",
+            "restart_with_fresh_density_guess",
+            "lower_level_density_guess_then_target_cleanup",
+            "use_alternate_scf_solver",
+        )
+    ):
+        decision = engine.evaluate(evidence, attempt, history)
+        assert decision.status == "retry"
+        assert decision.action.action_type == expected
+        history = history.append(
+            CorrectionRecord(
+                source_attempt_id=f"v3-source-{index}",
+                failure=decision.events[0],
+                action=decision.action,
+                outcome="applied",
+            )
+        )
+
+    assert history.count_handler("SCFConvergenceHandler") == 5
+    terminal = engine.evaluate(evidence, attempt, history)
+    assert terminal.status == "exhausted"
+    assert terminal.action is None
+
+
+@pytest.mark.parametrize(
+    ("context", "expected_phase"),
+    [
+        ({"scf_phase": "geometry_evaluation", "geometry_evaluation": 1}, "geometry"),
+        ({"scf_phase": "final_single_point"}, "final_sp"),
+        ({"attempts": []}, "both"),
+    ],
+)
+def test_stage4_scf_handler_targets_the_failed_subphase(
+    context: dict, expected_phase: str
+) -> None:
+    result = _failed("SCFConvergenceError", "SCF did not converge")
+    result["error"]["scf_context"] = context
+    evidence = StageEvidence.from_result(
+        result,
+        discover_artifacts=False,
+        capabilities={"backend_fresh_density_guess": True},
+        metadata={"scf_recovery_fresh_guesses": ["atom"]},
+    )
+
+    decision = RetryEngine().evaluate(evidence, _attempt())
+
+    assert decision.status == "retry"
+    assert decision.action.action_type == "restart_with_fresh_density_guess"
+    assert decision.action.parameters["apply_to_phase"] == expected_phase
+
+
+def test_geometry_scf_failure_does_not_emit_lower_basis_action_from_final_seed_only() -> None:
+    result = _failed("SCFConvergenceError", "Geometry-point SCF did not converge")
+    result["error"]["scf_context"] = {
+        "scf_phase": "geometry_evaluation",
+        "geometry_evaluation": 1,
+    }
+    evidence = StageEvidence.from_result(
+        result,
+        discover_artifacts=False,
+        capabilities={"configured_lower_level_guess_method": True},
+        metadata={"scf_recovery_final_seed_basis": "def2-tzvp"},
+    )
+
+    decision = RetryEngine().evaluate(evidence, _attempt())
+
+    assert decision.status == "blocked"
+    assert decision.action is None
+    assert decision.events[0].handler == "SCFConvergenceHandler"
+    assert "no valid correction" in decision.reason
+
+
+def test_final_sp_scf_failure_emits_lower_basis_action_from_final_seed_only() -> None:
+    result = _failed("SCFConvergenceError", "Final single-point SCF did not converge")
+    result["error"]["scf_context"] = {"scf_phase": "final_single_point"}
+    evidence = StageEvidence.from_result(
+        result,
+        discover_artifacts=False,
+        capabilities={"configured_lower_level_guess_method": True},
+        metadata={"scf_recovery_final_seed_basis": "def2-tzvp"},
+    )
+
+    decision = RetryEngine().evaluate(evidence, _attempt())
+
+    assert decision.status == "retry"
+    assert decision.action.action_type == (
+        "lower_level_density_guess_then_target_cleanup"
+    )
+    assert decision.action.parameters["apply_to_phase"] == "final_sp"
+    assert decision.action.parameters["seed_basis"] is None
+    assert decision.action.parameters["final_seed_basis"] == "def2-tzvp"
+
+
+def test_non_stage4_scf_failure_keeps_one_bounded_extended_fallback() -> None:
+    result = _failed("SCFConvergenceError", "SCF did not converge")
+    result["stage"] = "stage2_frontier_screen_q"
+    result["error"]["scf_context"] = {"attempts": [{"converged": False}]}
+    evidence = StageEvidence.from_result(
+        result,
+        discover_artifacts=False,
+        capabilities={"backend_scf_iteration_control": True},
+    )
+    attempt = _attempt(
+        stage="stage2_frontier_screen_q",
+        state_id="reference_charge_q",
+    )
+
+    first = RetryEngine().evaluate(evidence, attempt)
+
+    assert first.status == "retry"
+    assert first.action.action_type == "increase_scf_iterations"
+    assert first.action.parameters["maximum_cycles"] == 600
 
 
 def test_handler_and_global_budgets_fail_closed() -> None:
@@ -446,7 +655,8 @@ def test_handler_and_global_budgets_fail_closed() -> None:
     evidence = StageEvidence.from_result(
         result,
         discover_artifacts=False,
-        capabilities={"backend_scf_iteration_control": True},
+        capabilities={"backend_fresh_density_guess": True},
+        metadata={"scf_recovery_fresh_guesses": ["atom"]},
     )
     attempt = _attempt()
     permissive = RetryEngine()
@@ -758,7 +968,8 @@ def test_state_store_persists_correction_history_idempotently(tmp_path: Path) ->
         StageEvidence.from_result(
             result,
             discover_artifacts=False,
-            capabilities={"backend_scf_iteration_control": True},
+            capabilities={"backend_fresh_density_guess": True},
+            metadata={"scf_recovery_fresh_guesses": ["atom"]},
         ),
         attempt,
     )

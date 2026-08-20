@@ -65,6 +65,31 @@ class _FakeEnergyScanner:
     def nuc_grad_method(self) -> _FakeGradient:
         return _FakeGradient(self)
 
+    def reset(self, mol):
+        self.mol = mol
+        return self
+
+
+class _FakeNewton:
+    def __init__(self, converged: bool = True) -> None:
+        self.converged = False
+        self.max_cycle = 50
+        self.level_shift = 0.0
+        self.damp = 0.0
+        self.diis_space = 8
+        self.diis_start_cycle = 1
+        self.cycles = 0
+        self._should_converge = converged
+
+    def kernel(self, dm0=None) -> float:
+        self.converged = self._should_converge
+        self.cycles = 4
+        return -2.0
+
+    @staticmethod
+    def make_rdm1() -> np.ndarray:
+        return np.asarray([[7.0]])
+
 
 class _FakeMF:
     def __init__(self, convergence_sequence: list[bool]) -> None:
@@ -178,6 +203,80 @@ def test_geometry_scanner_never_evaluates_gradient_when_cleanup_fails() -> None:
     assert mf.energy_scanner.gradient_calls == 0
     assert len(scanner.evaluations[0]["attempts"]) == 4
     assert scanner.evaluations[0]["attempts"][-1]["purpose"] == "zero_shift_cleanup"
+
+
+@pytest.mark.unit
+def test_projected_density_is_used_once_then_geometry_reuses_production_density() -> None:
+    mf = _FakeMF([True, True])
+    projected = np.asarray([[3.0]])
+    scanner = redox_common._SCFConvergenceGatedGradientScanner(
+        mf,
+        initial_density=projected,
+        initial_density_provenance={"strategy": "lower_basis_density_projection"},
+    )
+
+    scanner(SimpleNamespace(label="point-1"))
+    scanner(SimpleNamespace(label="point-2"))
+
+    assert mf.energy_scanner.calls[0]["kind"] == "retry"
+    assert np.array_equal(mf.energy_scanner.calls[0]["dm0"], projected)
+    assert mf.energy_scanner.calls[1]["kind"] == "geometry"
+    assert scanner.evaluations[0]["initial_density_provenance"]["strategy"] == (
+        "lower_basis_density_projection"
+    )
+    assert scanner.evaluations[1]["initial_density_provenance"] is None
+
+
+@pytest.mark.unit
+def test_newton_is_only_a_seed_and_requires_target_cleanup_before_gradient() -> None:
+    mf = _FakeMF([True])
+    mf.energy_scanner.newton = lambda: _FakeNewton(converged=True)
+    scanner = redox_common._SCFConvergenceGatedGradientScanner(
+        mf, initial_scf_solver="newton"
+    )
+
+    scanner(SimpleNamespace(label="point-1"))
+
+    attempts = scanner.evaluations[0]["attempts"]
+    assert [entry["purpose"] for entry in attempts] == [
+        "newton_seed",
+        "newton_target_cleanup",
+    ]
+    assert attempts[0]["solver"] == "newton_ciah"
+    assert attempts[1]["solver"] == "diis"
+    assert attempts[1]["level_shift"] == pytest.approx(0.0)
+    assert attempts[1]["damp"] == pytest.approx(0.0)
+    assert attempts[1]["max_cycle"] == 300
+    assert attempts[1]["diis_space"] == 16
+    assert attempts[1]["diis_start_cycle"] == 1
+    assert mf.energy_scanner.calls[0]["kind"] == "retry"
+    assert np.array_equal(mf.energy_scanner.calls[0]["dm0"], np.asarray([[7.0]]))
+    assert mf.energy_scanner.gradient_calls == 1
+    assert mf.energy_scanner.level_shift == pytest.approx(0.0)
+    assert mf.energy_scanner.damp == pytest.approx(0.0)
+    assert mf.energy_scanner.max_cycle == 50
+    assert mf.energy_scanner.diis_space == 8
+    assert mf.energy_scanner.diis_start_cycle == 1
+
+
+@pytest.mark.unit
+def test_newton_cleanup_failure_never_reaches_gradient() -> None:
+    mf = _FakeMF([False, False, False])
+    mf.energy_scanner.newton = lambda: _FakeNewton(converged=True)
+    scanner = redox_common._SCFConvergenceGatedGradientScanner(
+        mf, initial_scf_solver="newton"
+    )
+
+    with pytest.raises(redox_common.SCFConvergenceError, match="no nuclear gradient"):
+        scanner(SimpleNamespace(label="point-1"))
+
+    assert mf.energy_scanner.gradient_calls == 0
+    assert scanner.evaluations[0]["initial_scf_solver"] == "newton"
+    assert mf.energy_scanner.level_shift == pytest.approx(0.0)
+    assert mf.energy_scanner.damp == pytest.approx(0.0)
+    assert mf.energy_scanner.max_cycle == 50
+    assert mf.energy_scanner.diis_space == 8
+    assert mf.energy_scanner.diis_start_cycle == 1
 
 
 @pytest.mark.unit
