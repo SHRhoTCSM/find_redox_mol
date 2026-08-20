@@ -22,6 +22,10 @@ profile이 적용되면 single-conformer direct PCM/SMD RRHO/qRRHO Gibbs potenti
 보고할 수 있다. 다만 이는 conformer ensemble이나 paper gas-cycle을 포함하지 않으므로
 논문 Table 4/5 재현값 또는 experimental onset으로 승격할 수 없다.
 
+Frequency recovery의 `minimum_validated=true`도 이 범위를 넓히지 않는다. 이는 선택한
+state/geometry에서 재계산한 Stage 5 projected frequency가 모두 양수인 harmonic local
+minimum이라는 뜻이며 global conformer minimum 또는 lowest electronic root 판정이 아니다.
+
 ## 2. 실행 전 gate
 
 ### Gate A — method/test-set 호환성
@@ -68,6 +72,13 @@ python scripts/validations/validate_benchmark_manifest.py \
   final SP의 `def2-TZVP→def2-TZVPD` source/target basis, electron-count audit와
   `lower_basis_energy_accepted=false`를 확인하고, 실제 gradient/final energy SCF가
   production Hamiltonian의 zero-shift/zero-damping DIIS로 수렴했는지 확인
+- frequency-recovery exact phase가 사용된 경우 selected endpoint의 diagnostic/seed/
+  parent와 Stage 1→2→4→5 path/SHA chain, affected Stage 1/4 starting geometry/method/state,
+  production SCF gate, calculation-attempt token으로 분리된 immutable Hessian path/SHA,
+  capability policy v3의 authenticated owner와 CPSCF runtime controls, geomeTRIC
+  factory/kernel consumption proof, pre-Hessian seed freeze, 첫 optimizer geometry SHA
+  equality, 좌표 최대차 `<=1e-8 Å`와 energy 차 `<=1e-7 Eh`를 확인한다. 마지막에는
+  Stage 5가 독립적으로 모든 projected frequency `>0 cm^-1`을 재확인해야 한다.
 
 현재 자동 spin inference는 parity만 사용하고 ground state를 찾지 않는다. Stage 1과
 Stage 4는 geomeTRIC convergence와 geometry-point SCF gate를 확인하고, schema-v2
@@ -94,6 +105,63 @@ multiplicity scan과 global-minimum/conformer completeness는 publication gate�
 | 마지막 explicit shell 추가 | `≤0.10 eV` | cluster-size convergence |
 
 이 값은 release 초기 목표이며 논문값에 맞춘 사후 조정값이 아니다. 실패하면 단일값 대신 sensitivity range를 보고한다.
+
+### Frequency recovery v2 gate
+
+Recovery 성공을 승인할 때 다음을 모두 확인한다.
+
+- Stage 5 failure diagnostic의 모든 non-positive mode와 `±0.10 Å` seed path/SHA가
+  success cache 밖에 있고, current most-negative mode의 양쪽 sign을 예산 안에서
+  실제 upstream reoptimization했는가
+- `frequency_tree_correction_budget`이 남은 handler/displacement-action/global budget과
+  hard cap 3의 최솟값이며 `frequency_tree_corrections_used`가 durable session과
+  일치하는가
+- exact phase는 effective tree budget을 전부 소진한 뒤에만 시작했고,
+  `exact_hessian_correction_budget`이 protocol/action/handler/global 잔여량의 최솟값인
+  0/1인가
+- endpoint 선택이 target/Stage 4 progress priority → 동일 state 안의 closest-to-zero
+  worst frequency → lower center energy → endpoint ID 순이며, 서로 다른 charge state의
+  절대 energy를 비교하지 않았는가. `exact_hessian_endpoint_selection`과 durable plan에
+  priority/rank가 남고, 선택 seed가 terminal diagnostic의 most-negative mode `plus`
+  orientation인가(`plus` 자체는 mode-sign 임의성 때문에 물리적 선호를 뜻하지 않음)
+- reference endpoint는 Stage 1→2→4→5, target endpoint는 Stage 4→5로 route되고,
+  선택된 Stage 1/2/4/5 결과와 exact-Hessian proof가 active pointer의 SHA와 일치하는가
+- 공통 reference와 direction별 target이 모두 exact recovery인 경우
+  `exact_hessian_recoveries.{1,4}`의 source direction·endpoint·proof를 각각 검증하는가.
+  Pending common-reference pointer와 다른 direction replay에서도 Stage 1 artifact tamper를
+  fail closed하며, ledger 없는 legacy combined pointer를 신뢰하지 않는가
+- initial Hessian의 capability policy가 v3이고 `cpscf_conv_tol=1e-8`이 runtime
+  `conv_tol_cpscf=1e-8`로 적용됐으며 Hessian `max_cycle=100`, `level_shift=0`, owner
+  identity가 기록·검증됐는가. Artifact가 calculation-attempt token별로 고유하고 첫
+  optimizer geometry SHA가 pre-Hessian seed와 같고 좌표 최대차가 `<=1e-8 Å`, SCF
+  energy 차가 `<=1e-7 Eh`인 경우에만 gradient가 계산됐는가
+- exact request에 geometry checkpoint가 섞이지 않았는가. 선택적 SCF/OOM/preemption은
+  original frequency seed의 pristine replay이고 checkpoint-required geometry
+  correction은 새 seed/Hessian branch 없이 fail closed했는가
+- `FORCE=0` legacy migration은 검증된 displacement ledger를 보존해 한 번만 실행되고,
+  running exact plan은 재충전 없이 같은 plan으로 resume되며 terminal exact failure는
+  다시 실행되지 않는가
+- reference는 positive-frequency minimum이지만 target이 nonminimum인 Stage 5 failure가
+  전체 success로 승격되지 않고, reference state JSON/NPZ, Stage 1/2/4/5 chain, target
+  diagnostic 및 계산 당시 profile path/SHA/signature를 묶은 immutable partial proof를
+  남기는가
+- root 양쪽 sign의 full/reference-only candidate를 같은 reference Gibbs로 비교한 뒤
+  reference-only가 낮을 때 모든 direction에 pending pointer를 게시하고, 다음
+  `FORCE=0`이 selected Stage 1/2를 유지하면서 target Stage 4/5에 새 3+1 budget을 주는가
+- sign-launch 전 durable in-flight plan, partial pointer publication reconcile 및
+  `FORCE=1` supersede가 child/pointer 쓰기 경계의 crash 후에도 완료된 stage를 덮어쓰거나
+  correction을 다시 charge하거나 오래된 common reference를 부활시키지 않는가
+- whole Stage 5 reference recovery도 source full pointer와 모든 peer pending pointer를
+  하나의 durable intent로 먼저 기록하고, source pointer 직후 crash에서 job-entry
+  reconciliation이 peer를 완성해 mixed common-reference 상태를 남기지 않는가
+
+`minimum_validated=true`는 위 final frequency gate가 확인한 selected state/geometry의
+harmonic local minimum이다. 이는 global conformer minimum, 가장 안정한 electronic root,
+두 sign 밖의 모든 basin 또는 충분한 sampling을 증명하지 않는다. 한 sign만 성공한
+displacement branch는 local positive-frequency candidate를 가질 수 있어도
+`partial_sign_success=true`와 `minimum_not_guaranteed=true`를 유지한다.
+첫 optimizer energy 연속성은 즉각적인 root switch를 막는 수치 gate이지 SCF stability,
+lowest-root 또는 fragment-localized SOMO를 증명하는 검사는 아니다.
 
 ### 수치 gate, cross-code gate, scientific accuracy의 분리
 
@@ -199,7 +267,8 @@ same-geometry solution solvation single point와 cycle 조립이 더 필요하�
 
 - 선택 method/solvent lane에 호환 문헌셋이 없는데 paper-validated라고 주장할 때
 - SMD 결과를 PCM 문헌값에 또는 그 반대로 비교할 때
-- project-level/full numerical Hessian 또는 displaced-geometry fallback을 사용할 때
+- project-level/full numerical Hessian 또는 재최적화·Stage 5 재검사 없이 displaced
+  geometry를 thermal minimum fallback으로 승인할 때
 - GPU4PySCF backend가 허용 목록 밖의 성분(D4 포함)을 수치미분하거나, SMD CDS/D3
   내부 성분의 displacement·tensor·assembly 증거를 기록하지 못할 때
 - ε만 같고 SMD descriptor나 PCM cavity/variant가 다른 경우
@@ -267,10 +336,25 @@ GPU4PySCF density fitting + UKS + IEF-PCM 조합에서 `atom`/`huckel`/projectio
 
 Collector 회귀는 authenticated frequency-recovery Stage 4와 stale canonical Stage 4가
 동시에 있을 때 selected radical JSON만 읽는지, Stage 3 실패가 nonblocking 상태로만
-표시되는지, 그리고 conformer/minimum CSV에 stage status·전위·실패 원인이 보존되는지를
-검사한다. Retry coordinator 회귀는 FORCE=0 durable decision의 중첩 `FrozenDict`가
+표시되는지, immutable Hessian artifact SHA를 검증한 뒤 frequency-recovery minimum/exact
+status/used fields를 노출하는지, 그리고 conformer/minimum CSV에 stage status·전위·실패
+원인이 보존되는지를 검사한다. Retry coordinator 회귀는 FORCE=0 durable decision의 중첩 `FrozenDict`가
 latest job/run summary 경계에서 재귀적으로 plain JSON으로 변환되고 임의 객체는 계속
 fail-closed인지 검사한다.
+
+Frequency v2 unit contract는 displacement-first handler ordering, 3회 shared ledger와
+별도 exact 0/1 budget, Stage 1/4 routing, authenticated endpoint/dependency chain,
+production-SCF-before-Hessian gate, immutable artifact와 optimizer consumption proof,
+attempt-identity token의 경로 분리, pre-Hessian seed freeze, 첫 optimizer geometry SHA,
+좌표차(`<=1e-8 Å`)/energy 차(`<=1e-7 Eh`) root-consistency와 gradient-before-gate 금지,
+frequency seed/checkpoint 상호배타성, Stage 5 positive-frequency gate, proof tamper
+rejection 및 one-shot exact failure를 검사한다. Hessian capability v3 contract는
+`conv_tol_cpscf=1e-8`, `max_cycle=100`, `level_shift=0`의 runtime pin/retention/provenance와
+validator rejection을 검사한다. Legacy displacement-only 3/3 session migration,
+charged-running plan resume와 pointer-first crash reconcile도 `FORCE=0` 내구성 gate다.
+이 test들은 실제 PCM/D3
+Hessian이 GPU4PySCF에서 계산되고 geomeTRIC 수렴성을 개선한다는 numerical integration
+증거를 대신하지 않는다.
 
 현재 unit test는 다음을 고정한다.
 
@@ -286,6 +370,9 @@ fail-closed인지 검사한다.
 - standard-state/ensemble helper의 정의
 - Stage 4 SCF recovery ordering/phase materialization, 두 projected density validation,
   Newton-seed cleanup 및 bounded FORCE=0 v3 recovery-policy migration
+- frequency displacement-first ordering, exact budget intersection, Stage 1/4 exact-initial-
+  Hessian transport/proof, Stage 5 failure input-chain provenance 및 FORCE=0 v2 session
+  resume/migration safety
 
 ## Schema-v2 hard gates
 
@@ -304,8 +391,24 @@ count, and the documented imaginary-mode triage. Project-level/full numerical
 Hessians, fallback and CPU/semi-analytical Hessians are blocked. The audited
 GPU4PySCF path may include only explicitly recorded SMD CDS and D3 internal
 finite-difference components under
-`bench_mf_hessian_internal_component_fd_v2`; D4 fails closed. The validator also
+`bench_mf_hessian_internal_component_fd_v3`; D4 fails closed. Policy v3 also
+requires and validates the recorded runtime CPSCF controls
+`conv_tol_cpscf=1e-8`, `max_cycle=100`, and `level_shift=0` on the authenticated
+SCF/Hessian ownership chain. The validator also
 recomputes state-specific qRRHO inertia and the direction-dependent
 reference-electrode sign equation from the checksum-linked mandatory profile.
+
+The frequency-recovery initial Hessian does not weaken these gates. It is
+computed only after a converged production SCF at an authenticated nonzero
+Stage-1/4 seed, uses the same audited backend-component policy, and must be
+proven to have been consumed by geomeTRIC. Its immutable path is also bound to
+the calculation-attempt token. Before the first optimizer gradient, exact
+geometry-SHA equality and a maximum absolute Cartesian difference of
+`<=1e-8 Å` from the pre-Hessian frozen seed are both required. Reproduction of
+the Hessian SCF energy within `1e-7 Eh` is the other hard gate. Stage 5 then
+computes a separate same-phase Hessian and reapplies the
+positive-frequency gate. This is distinct
+from the currently blocked alternate/transient-backend recipes of
+`HessianCapabilityHandler`.
 
 아직 실제 계산이 필요한 테스트는 fixed-geometry CPU smoke, 1-case GPU stage integration, Hessian/frequency cross-code fixture, SCF stability loop, multiplicity scan, conformer search/dedup 및 paper benchmark runner다. qRRHO 식과 reference-electrode 부호식에는 unit fixture가 있지만 실제 GPU artifact에 대한 integration 검증은 아직 필요하다.

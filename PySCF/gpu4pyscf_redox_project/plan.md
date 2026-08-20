@@ -63,15 +63,45 @@ pair와 reference calibration을 조립하는 Born–Haber-style potential은 �
 - attempt당 correction 하나, append-only generation/attempt/correction provenance
 - `FORCE=0` strict resume와 `FORCE=1` pristine generation 의미 분리
 - `FORCE=0`에서 current success는 유지하고 같은-policy terminal은 no-op으로 두되,
-  old-policy Stage 4 terminal만 새 recovery policy로 한 번 pristine migration;
-  migration도 기존 누적 correction budget lineage를 유지
+  old-policy Stage 4 terminal은 새 SCF recovery policy로 한 번 pristine migration하고
+  displacement-only frequency session은 authenticated 3/3 ledger를 보존한 채 v2 exact
+  phase로 한 번 migration; 두 경우 모두 기존 누적 correction budget lineage를 유지
 - input path/SHA, method, phase, charge/spin 및 upstream identity가 바뀐 stale result 차단
 - Input/provenance, artifact corruption, SCF, electronic state, geometry max-step,
   geometry stagnation, coordinate, Hessian capability, frequency flattening, PCM,
   OOM 및 walltime/preemption handler
 - SCF-converged safe geometry checkpoint에서 bounded continuation
-- imaginary mode의 양·음 방향 displacement 후 해당 state upstream reoptimization
-- handler/action/global correction budget과 frequency-tree shared budget
+- imaginary mode의 가장 음의 mode에서 `±0.10 Å` displacement 후 해당 state upstream
+  reoptimization과 Stage 5 positive-frequency 재검사
+- effective displacement shared budget(기본 3) 소진 뒤 authenticated best terminal
+  endpoint의 nonzero seed에서 Stage 1/4 same-method exact initial Hessian을 geomeTRIC에
+  실제 주입하는 one-shot CalcFC형 escalation
+- exact endpoint는 validated reference를 보존하는 target/Stage 4를 우선하고 동일
+  state 안에서만 `|worst frequency|`→center energy→ID로 정렬; cross-charge absolute
+  energy 비교 금지와 selection/rank/sign-rationale provenance
+- exact-Hessian 전 production SCF hard gate, immutable Hessian path/SHA와 optimizer
+  consumption proof, 이후 독립 Stage 5 Hessian/positive-frequency gate
+- Hessian capability v3의 authenticated owner와 CPSCF runtime pin
+  (`conv_tol_cpscf=1e-8`, `max_cycle=100`, `level_shift=0`) 검증·기록
+- exact artifact path의 calculation-attempt identity token 분리와 immutable
+  no-overwrite, pre-Hessian seed freeze, 첫 optimizer geometry SHA equality,
+  좌표 최대차 `<=1e-8 Å` 및 `<=1e-7 Eh` Hessian-root energy continuity를 통과하기 전
+  gradient 금지
+- exact frequency seed와 geometry checkpoint 혼합 금지; optional SCF/OOM/preemption은
+  pristine seed replay, checkpoint-required geometry correction은 새 seed/Hessian
+  branch 없이 fail closed
+- handler/action/global correction budget과 frequency-tree shared budget 및 별도 exact
+  0/1 budget
+- `FORCE=0` displacement-only 3/3 session의 hash-verified one-time v2 migration,
+  charged-running exact plan의 무재충전 resume, authenticated pointer 기반 crash reconcile
+- reference minimum 뒤 target nonminimum인 sequential case의 content-addressed
+  reference-only JSON/NPZ/profile proof, 양쪽 root sign 완료, full/partial reference Gibbs
+  공동 정렬 및 모든 direction pending publication
+- pending reference는 전체 success가 아니며 다음 `FORCE=0`에서 selected Stage 1/2와
+  canonical Stage 4/5로 새 target-state 3+1 session을 시작; deterministic in-flight
+  branch resume와 `FORCE=1` supersede로 중단 lineage의 재과금·부활 방지
+- whole-reference success도 source full 1/2/4/5와 peer selected 1/2 + canonical 4/5
+  pending payload를 하나의 durable job-wide intent로 게시해 방향별 mixed reference 방지
 
 ### 병렬 실행·결과 수집
 
@@ -113,11 +143,20 @@ Stage 4 radical artifact 및 Stage 5 열화학 계약을 검증한다. 실제 GP
    GPU molecular override는 존재하지만 density fitting + UKS + IEF-PCM 조합을 별도
    smoke에서 확인
 4. 의도적으로 geometry max-step 및 imaginary mode를 유발한 recovery
-5. `FORCE=0` 재실행 시 current success skip, unfinished/durable correction resume,
-   same-policy terminal no-op 및 old-policy Stage 4 terminal의 일회 migration 확인
-6. `FORCE=1` 재실행 시 pristine generation과 새 lineage 확인
-7. 두 conformer를 동시에 실행해 lock/GPU admission/collector 검증
-8. reduction과 oxidation을 함께 실행해 공통 reference minimum 변경 시 stale-direction
+5. imaginary-mode fixture에서 `±0.10 Å` tree가 기본 3/3까지 실패한 뒤 Stage 1 또는
+   Stage 4 exact initial Hessian이 한 번만 실행되고, immutable proof와 최종 Stage 5
+   positive gate를 통과하는지 확인. Reference endpoint는 1→2→4→5, target endpoint는
+   4→5 routing을 각각 검증. CPSCF v3 runtime controls, attempt-token별 artifact 경로,
+   pre-Hessian seed freeze와 첫 optimizer SHA/좌표차/energy root-consistency도 실제 GPU
+   결과에서 확인
+6. `FORCE=0` 재실행 시 current success skip, unfinished/durable correction resume,
+   same-policy terminal no-op, old-policy Stage 4 terminal의 일회 migration 및 old
+   displacement-only frequency session의 3/3-preserving v2 migration을 확인
+7. exact plan 중단/재개, pointer-first crash reconcile, tampered endpoint/Hessian proof의
+   fail-closed 처리와 terminal exact failure 비반복 확인
+8. `FORCE=1` 재실행 시 pristine generation과 새 lineage 확인
+9. 두 conformer를 동시에 실행해 lock/GPU admission/collector 검증
+10. reduction과 oxidation을 함께 실행해 공통 reference minimum 변경 시 stale-direction
    invalidation 확인
 
 각 fixture는 input XYZ/metadata hash, command, environment/software version, stage JSON,
@@ -147,6 +186,12 @@ retry-state 및 collector summary를 함께 보존해야 한다.
 - paper-exact cavity/radii 복원 또는 Gaussian/ORCA optimizer-identical reproduction
 - backend가 제공하지 않는 계산을 흉내 내는 numerical Hessian fallback
 - automatic stability/MOM/state-following으로 electronic root를 증명하는 workflow
+
+Frequency recovery의 exact-initial-Hessian bridge는 위 미구현 stability/root search나
+일반 geometry-stagnation Hessian rebuild가 아니다. 또한 Stage 5 Hessian backend를
+alternate/transient implementation으로 바꾸는 `HessianCapabilityHandler` recipe는 현재
+blocked다. Bridge는 displacement tree 소진 뒤 인증된 frequency session에서만 현재
+허용된 same-method backend를 사용한다.
 
 Stage 4 SCF recovery 모듈은 구현됐지만 실제 GPU4PySCF/DF/UKS/IEF-PCM 조합에서 위
 integration fixture가 아직 release evidence로 남아야 한다. 따라서 "모든 cluster의
@@ -198,6 +243,9 @@ calibration부터 설계한다.
 - GPU integration fixture의 Stage 1–5 및 retry recovery 통과
 - 모든 canonical result가 authenticated pointer와 checksum으로 current임
 - 성공 state의 모든 projected vibrational frequency가 양수임
+- frequency-recovery success의 active pointer와 exact-Hessian artifact/proof가 hash로
+  인증되고, `minimum_validated`를 selected state/geometry의 harmonic local minimum으로만
+  해석함
 - requested radical analysis와 electronic-state policy가 통과함
 - RRHO/qRRHO, T/P, solvent와 reference profile이 동일 contract임
 - collector가 missing/stale/partial case를 성공으로 승격하지 않음

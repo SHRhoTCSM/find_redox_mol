@@ -78,6 +78,7 @@ from redox_thermo import (
 STAGE_NAME = "stage5_direct_solution_thermochemistry"
 STATE_STAGE_NAME = "stage5_direct_solution_state_thermochemistry"
 IMAGINARY_DIAGNOSTIC_STAGE_NAME = "stage5_imaginary_frequency_diagnostic"
+REFERENCE_PARTIAL_SUCCESS_STAGE_NAME = "stage5_reference_state_partial_success"
 THERMAL_PHASES = {"gas", "pcm", "smd"}
 
 
@@ -534,6 +535,262 @@ def _cached_state_is_valid(
     )
 
 
+def _write_reference_state_partial_success(
+    *,
+    output_dir: str,
+    direction: str,
+    tag: str,
+    reference_result: Mapping[str, Any],
+    frontier_path: Path,
+    frontier_sha256: str,
+    stage1_path: Path,
+    stage1_sha256: str,
+    stage1: Mapping[str, Any],
+    device: str,
+    reference_profile_path: Path,
+    reference_profile_sha256: str,
+    reference_profile_id: str,
+) -> Dict[str, Any]:
+    """Write a content-addressed proof for reference-only Stage-5 success.
+
+    This artifact deliberately does not represent reaction thermochemistry.  It
+    only freezes the already completed ``reference_q`` harmonic calculation so
+    a later target-state recovery can retain the authenticated Stage-1 side of
+    the sequential Stage-1 -> Stage-4 recovery chain.
+    """
+    if direction not in {"reduction", "oxidation"}:
+        raise ValueError("Partial reference success requires a redox direction")
+    if (
+        reference_result.get("schema_version") != SCHEMA_VERSION_V2
+        or reference_result.get("stage") != STATE_STAGE_NAME
+        or reference_result.get("status") != "success"
+        or reference_result.get("tag") != tag
+        or reference_result.get("state_label") != "reference_q"
+    ):
+        raise RuntimeError(
+            "Reference partial-success source is not a successful reference_q artifact"
+        )
+
+    state = reference_result.get("state")
+    method = reference_result.get("method")
+    thermal_protocol = reference_result.get("thermal_protocol")
+    if not isinstance(state, Mapping) or not isinstance(method, Mapping):
+        raise RuntimeError(
+            "Reference partial-success source lacks state/method provenance"
+        )
+    if not isinstance(thermal_protocol, Mapping):
+        raise RuntimeError(
+            "Reference partial-success source lacks thermal protocol provenance"
+        )
+    if (
+        not reference_profile_path.is_file()
+        or file_sha256(reference_profile_path) != reference_profile_sha256
+        or not reference_profile_id
+    ):
+        raise RuntimeError(
+            "Reference partial-success profile provenance changed during Stage 5"
+        )
+    method_signature = str(reference_result.get("method_signature") or "")
+    thermal_signature = str(reference_result.get("thermal_signature") or "")
+    if method_signature != settings_signature(method):
+        raise RuntimeError("Reference partial-success method payload/signature mismatch")
+    if thermal_signature != settings_signature(thermal_protocol):
+        raise RuntimeError("Reference partial-success thermal payload/signature mismatch")
+    if reference_result.get("device") != device or stage1.get("device") != device:
+        raise RuntimeError("Reference partial-success device provenance mismatch")
+    if (
+        not frontier_path.is_file()
+        or file_sha256(frontier_path) != frontier_sha256
+        or not stage1_path.is_file()
+        or file_sha256(stage1_path) != stage1_sha256
+    ):
+        raise RuntimeError(
+            "Reference partial-success upstream Stage-1/2 binding changed during Stage 5"
+        )
+    stored_stage1 = load_json(stage1_path)
+    for field in (
+        "schema_version",
+        "stage",
+        "status",
+        "tag",
+        "device",
+        "geometry_sha256",
+        "method",
+        "method_signature",
+    ):
+        if stored_stage1.get(field) != stage1.get(field):
+            raise RuntimeError(
+                f"Reference partial-success in-memory/Stage-1 JSON mismatch for {field}"
+            )
+
+    stage1_method = stage1.get("method")
+    stage1_method_signature = str(stage1.get("method_signature") or "")
+    if not isinstance(
+        stage1_method, Mapping
+    ) or stage1_method_signature != settings_signature(stage1_method):
+        raise RuntimeError("Stage-1 method payload/signature mismatch in partial success")
+    stage1_geometry_sha256 = str(stage1.get("geometry_sha256") or "")
+    if (
+        not stage1_geometry_sha256
+        or reference_result.get("geometry_sha256") != stage1_geometry_sha256
+    ):
+        raise RuntimeError(
+            "Reference partial-success geometry is not the authenticated Stage-1 geometry"
+        )
+
+    frequencies = np.asarray(
+        reference_result.get("frequencies_cm1", []), dtype=float
+    ).reshape(-1)
+    if frequencies.size == 0 or not np.all(np.isfinite(frequencies)) or not np.all(
+        frequencies > 0.0
+    ):
+        raise RuntimeError(
+            "Reference partial-success proof requires finite, strictly positive "
+            "projected frequencies"
+        )
+
+    source_json_path = Path(
+        str(reference_result.get("thermochemistry_json_path", ""))
+    ).resolve()
+    frequency_npz_path = Path(
+        str(reference_result.get("frequency_artifact_npz", ""))
+    ).resolve()
+    if not source_json_path.is_file() or not frequency_npz_path.is_file():
+        raise RuntimeError("Reference partial-success source JSON/NPZ artifact is missing")
+    source_json_sha256 = file_sha256(source_json_path)
+    frequency_npz_sha256 = file_sha256(frequency_npz_path)
+    if frequency_npz_sha256 != reference_result.get(
+        "frequency_artifact_npz_sha256"
+    ):
+        raise RuntimeError(
+            "Reference partial-success NPZ checksum does not match its state JSON"
+        )
+    source_json = load_json(source_json_path)
+    for field in (
+        "schema_version",
+        "stage",
+        "status",
+        "artifact_id",
+        "tag",
+        "state_label",
+        "state",
+        "thermal_phase",
+        "geometry_sha256",
+        "method",
+        "method_signature",
+        "thermal_protocol",
+        "thermal_signature",
+        "frequencies_cm1",
+        "device",
+        "frequency_artifact_npz",
+        "frequency_artifact_npz_sha256",
+    ):
+        if source_json.get(field) != reference_result.get(field):
+            raise RuntimeError(
+                f"Reference partial-success in-memory/source JSON mismatch for {field}"
+            )
+    try:
+        with np.load(frequency_npz_path, allow_pickle=False) as frequency_data:
+            npz_frequencies = np.asarray(
+                frequency_data["frequencies_cm1"], dtype=float
+            ).reshape(-1)
+    except Exception as exc:
+        raise RuntimeError(
+            "Reference partial-success NPZ frequency binding is unreadable"
+        ) from exc
+    if (
+        npz_frequencies.shape != frequencies.shape
+        or not np.array_equal(npz_frequencies, frequencies)
+        or not np.all(np.isfinite(npz_frequencies))
+        or not np.all(npz_frequencies > 0.0)
+    ):
+        raise RuntimeError(
+            "Reference partial-success NPZ does not bind the same finite positive frequencies"
+        )
+
+    identity = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "stage": REFERENCE_PARTIAL_SUCCESS_STAGE_NAME,
+        "tag": tag,
+        "direction": direction,
+        "state_label": "reference_q",
+        "state": {"charge": int(state["charge"]), "spin": int(state["spin"])},
+        "reference_state_artifact_id": str(reference_result.get("artifact_id") or ""),
+        "input_frontier_json": str(frontier_path.resolve()),
+        "input_frontier_json_sha256": frontier_sha256,
+        "input_stage1_json": str(stage1_path.resolve()),
+        "input_stage1_json_sha256": stage1_sha256,
+        "stage1_geometry_sha256": stage1_geometry_sha256,
+        "stage1_method_signature": stage1_method_signature,
+        "reference_method_signature": method_signature,
+        "reference_thermal_signature": thermal_signature,
+        "input_reference_profile_json": str(reference_profile_path.resolve()),
+        "input_reference_profile_json_sha256": reference_profile_sha256,
+        "reference_profile_signature": reference_profile_id,
+        "device": device,
+        "source_state_json_sha256": source_json_sha256,
+        "frequency_artifact_npz_sha256": frequency_npz_sha256,
+    }
+    partial_success_artifact_id = settings_signature(identity)
+    artifact_root = (
+        Path(output_dir)
+        / direction
+        / "partial_success"
+        / tag
+        / partial_success_artifact_id
+    )
+    artifact_json_path = artifact_root / f"{tag}.reference_q.partial_success.json"
+    payload = {
+        **identity,
+        "status": "success_reference_state_only",
+        "whole_stage5_success": False,
+        "partial_success_artifact_id": partial_success_artifact_id,
+        "reference_state_artifact_id": str(reference_result["artifact_id"]),
+        "state": dict(state),
+        "stage1_geometry_sha256": stage1_geometry_sha256,
+        "stage1_method": dict(stage1_method),
+        "stage1_method_signature": stage1_method_signature,
+        "reference_thermal_method": dict(method),
+        "reference_method_signature": method_signature,
+        "thermal_phase": str(reference_result.get("thermal_phase") or ""),
+        "thermal_protocol": dict(thermal_protocol),
+        "reference_thermal_signature": thermal_signature,
+        "projected_vibrational_frequencies_cm1": frequencies.tolist(),
+        "projected_vibrational_frequency_gate": {
+            "finite": True,
+            "strictly_positive": True,
+            "count": int(frequencies.size),
+        },
+        "source_state_thermochemistry_json": str(source_json_path),
+        "source_state_thermochemistry_json_sha256": source_json_sha256,
+        "frequency_artifact_npz": str(frequency_npz_path),
+        "frequency_artifact_npz_sha256": frequency_npz_sha256,
+        "artifact_json_path": str(artifact_json_path.resolve()),
+        "purpose": "reference_state_only_proof_for_sequential_frequency_recovery",
+    }
+    artifact_root.mkdir(parents=True, exist_ok=True)
+    if artifact_json_path.exists():
+        existing = load_json(artifact_json_path)
+        if existing != payload:
+            raise RuntimeError(
+                "Content-addressed reference partial-success artifact conflicts "
+                "with existing content"
+            )
+    else:
+        atomic_write_json(artifact_json_path, payload)
+    artifact_json_sha256 = file_sha256(artifact_json_path)
+    return {
+        "status": "success_reference_state_only",
+        "whole_stage5_success": False,
+        "state_label": "reference_q",
+        "partial_success_artifact_id": partial_success_artifact_id,
+        "artifact_json_path": str(artifact_json_path.resolve()),
+        "artifact_json_sha256": artifact_json_sha256,
+        "frequency_artifact_npz": str(frequency_npz_path),
+        "frequency_artifact_npz_sha256": frequency_npz_sha256,
+    }
+
+
 def compute_state_thermochemistry(
     *,
     tag: str,
@@ -907,11 +1164,22 @@ def direct_solution_thermochemistry(
         raise ValueError("temperature and pressure must be positive")
 
     started_at = time.time()
-    frontier = load_json(frontier_json)
-    adiabatic = load_json(adiabatic_json)
+    frontier_path = Path(frontier_json).resolve()
+    adiabatic_path = Path(adiabatic_json).resolve()
+    frontier = load_json(frontier_path)
+    adiabatic = load_json(adiabatic_path)
+    # Freeze both upstream bindings before any validation or expensive work.
+    # The exception path must not re-read or re-hash an artifact and thereby
+    # mask the original Stage-5 failure (or accidentally bind a changed file).
+    frontier_sha256 = file_sha256(frontier_path)
+    adiabatic_sha256 = file_sha256(adiabatic_path)
     tag = str(frontier.get("tag", Path(frontier_json).stem))
     direction_root = Path(output_dir) / direction
     json_path = direction_root / "json" / f"{tag}.direct_solution_{direction}.json"
+    reference_state_partial_success: Optional[Dict[str, Any]] = None
+    reference_profile_path = Path(reference_profile_json).resolve()
+    reference_profile_sha256: Optional[str] = None
+    reference_profile_id: Optional[str] = None
     try:
         if frontier.get("status") != "success" or frontier.get("stage") != "stage2_frontier_screen_q":
             raise RuntimeError("frontier_json must be a successful stage-2 result")
@@ -924,9 +1192,8 @@ def direct_solution_thermochemistry(
             raise RuntimeError("adiabatic_json must be the matching successful schema-v2 stage 4")
         if adiabatic.get("tag") != tag:
             raise RuntimeError("Stage 2 and stage 4 tags do not match")
-        frontier_sha256 = file_sha256(frontier_json)
         if (
-            adiabatic.get("input_frontier_json") != str(Path(frontier_json).resolve())
+            adiabatic.get("input_frontier_json") != str(frontier_path)
             or adiabatic.get("input_frontier_json_sha256") != frontier_sha256
         ):
             raise RuntimeError(
@@ -972,8 +1239,9 @@ def direct_solution_thermochemistry(
                 "only after deciding how fragment translational entropy is to be treated."
             )
 
-        stage1_path = str(frontier["input_opt_json"])
-        if file_sha256(stage1_path) != frontier.get("input_opt_json_sha256"):
+        stage1_path = Path(str(frontier["input_opt_json"])).resolve()
+        stage1_sha256 = file_sha256(stage1_path)
+        if stage1_sha256 != frontier.get("input_opt_json_sha256"):
             raise RuntimeError(
                 "Stage 1 JSON changed after stage 2; thermal geometry/method provenance "
                 "is stale. Rerun stages 1-2."
@@ -1052,7 +1320,6 @@ def direct_solution_thermochemistry(
         )
         qrrho_settings = dict(reference_profile["thermal_qrrho"])
         frequency_scale_factor = float(qrrho_settings["frequency_scale_factor"])
-        reference_profile_path = Path(reference_profile_json).resolve()
         reference_profile_sha256 = file_sha256(reference_profile_path)
         reference_profile_id = reference_profile_signature(reference_profile)
 
@@ -1076,25 +1343,55 @@ def direct_solution_thermochemistry(
             force_recompute=force_state_recompute,
         )
         target_label = "reduction_q_minus_1" if direction == "reduction" else "oxidation_q_plus_1"
-        target_result = compute_state_thermochemistry(
-            tag=tag,
-            state_label=target_label,
-            state=adiabatic["target_state"],
-            xyz_path=str(adiabatic["relaxed_xyz_path"]),
-            expected_geometry_hash=str(adiabatic["relaxed_geometry_sha256"]),
-            method=target_method,
-            output_dir=output_dir,
-            device=device,
-            thermal_phase=thermal_phase,
-            thermal_model=thermal_model,
-            temperature_K=temperature_K,
-            pressure_Pa=pressure_Pa,
-            frequency_scale_factor=frequency_scale_factor,
-            max_center_gradient_au=max_center_gradient_au,
-            max_hessian_antisymmetry=max_hessian_antisymmetry,
-            qrrho_settings=qrrho_settings,
-            force_recompute=force_state_recompute,
-        )
+        try:
+            target_result = compute_state_thermochemistry(
+                tag=tag,
+                state_label=target_label,
+                state=adiabatic["target_state"],
+                xyz_path=str(adiabatic["relaxed_xyz_path"]),
+                expected_geometry_hash=str(adiabatic["relaxed_geometry_sha256"]),
+                method=target_method,
+                output_dir=output_dir,
+                device=device,
+                thermal_phase=thermal_phase,
+                thermal_model=thermal_model,
+                temperature_K=temperature_K,
+                pressure_Pa=pressure_Pa,
+                frequency_scale_factor=frequency_scale_factor,
+                max_center_gradient_au=max_center_gradient_au,
+                max_hessian_antisymmetry=max_hessian_antisymmetry,
+                qrrho_settings=qrrho_settings,
+                force_recompute=force_state_recompute,
+            )
+        except ImaginaryFrequencyError as exc:
+            # A target-state hard gate must not erase the independently valid
+            # reference minimum.  Freeze its proof before publishing failure.
+            if exc.diagnostics.get("state_label") == target_label:
+                try:
+                    reference_state_partial_success = (
+                        _write_reference_state_partial_success(
+                            output_dir=output_dir,
+                            direction=direction,
+                            tag=tag,
+                            reference_result=reference_result,
+                            frontier_path=frontier_path,
+                            frontier_sha256=frontier_sha256,
+                            stage1_path=stage1_path,
+                            stage1_sha256=stage1_sha256,
+                            stage1=stage1,
+                            device=device,
+                            reference_profile_path=reference_profile_path,
+                            reference_profile_sha256=reference_profile_sha256,
+                            reference_profile_id=reference_profile_id,
+                        )
+                    )
+                except Exception as preservation_exc:
+                    exc.diagnostics["reference_state_partial_success_preservation"] = {
+                        "status": "failed_closed",
+                        "error_type": type(preservation_exc).__name__,
+                        "message": str(preservation_exc),
+                    }
+            raise
 
         selected_models = [thermal_model] if thermal_model != "both" else ["rrho", "qrrho"]
         high_reference = float(frontier["reference_energy_hartree"])
@@ -1159,10 +1456,10 @@ def direct_solution_thermochemistry(
             "tag": tag,
             "status": "success",
             "direction": direction,
-            "input_frontier_json": str(Path(frontier_json).resolve()),
-            "input_adiabatic_json": str(Path(adiabatic_json).resolve()),
+            "input_frontier_json": str(frontier_path),
+            "input_adiabatic_json": str(adiabatic_path),
             "input_frontier_json_sha256": frontier_sha256,
-            "input_adiabatic_json_sha256": file_sha256(adiabatic_json),
+            "input_adiabatic_json_sha256": adiabatic_sha256,
             "reference_geometry_sha256": str(frontier["geometry_sha256"]),
             "target_geometry_sha256": str(adiabatic["relaxed_geometry_sha256"]),
             "thermal_model": thermal_model,
@@ -1317,23 +1614,33 @@ def direct_solution_thermochemistry(
         failed = result_failure(
             STAGE_NAME,
             tag,
-            str(Path(frontier_json).resolve()),
+            str(frontier_path),
             started_at,
             exc,
         )
         if isinstance(exc, ImaginaryFrequencyError):
             failed["error"]["imaginary_frequency"] = dict(exc.diagnostics)
+        if reference_state_partial_success is not None:
+            failed["reference_state_partial_success"] = dict(
+                reference_state_partial_success
+            )
         failed.update(
             {
                 "schema_version": SCHEMA_VERSION_V2,
+                "input_frontier_json": str(frontier_path),
+                "input_adiabatic_json": str(adiabatic_path),
+                "input_frontier_json_sha256": frontier_sha256,
+                "input_adiabatic_json_sha256": adiabatic_sha256,
                 "direction": direction,
                 "thermal_model": thermal_model,
                 "thermal_phase": thermal_phase,
                 "hessian_mode": "mf_hessian_backend_component_fd_allowed",
                 "hessian_policy_id": HESSIAN_CAPABILITY_POLICY["policy_id"],
                 "input_reference_profile_json": str(
-                    Path(reference_profile_json).resolve()
+                    reference_profile_path
                 ),
+                "input_reference_profile_json_sha256": reference_profile_sha256,
+                "reference_profile_signature": reference_profile_id,
             }
         )
         atomic_write_json(json_path, failed)

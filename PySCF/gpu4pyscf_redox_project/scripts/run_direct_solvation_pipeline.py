@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -46,6 +47,7 @@ from scf_recovery import (
     SCF_RECOVERY_POLICY_VERSION,
     SUPPORTED_FRESH_GUESSES,
 )
+from redox_reference import reference_profile_signature
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -63,6 +65,15 @@ STAGE_NAME = {
     4: "stage4_adiabatic_relaxation",
     5: "stage5_direct_solution_thermochemistry",
 }
+FREQUENCY_RECOVERY_POLICY_VERSION = (
+    "frequency-recovery-v2-displacement-tree-then-exact-initial-hessian"
+)
+PENDING_COMMON_REFERENCE_POLICY_VERSION = (
+    "pending-common-reference-v1-authenticated-sequential-state-recovery"
+)
+SUPPORTED_REDOX_DIRECTIONS = ("reduction", "oxidation")
+EXACT_INITIAL_HESSIAN_MODE = "fresh_same_method_exact_hessian"
+EXACT_INITIAL_HESSIAN_POLICY_VERSION = "exact-initial-hessian-v1"
 FREQUENCY_POINTER_SAFETY_KEYS = (
     "frequency_recovery_session_id",
     "frequency_recovery_source_attempt_id",
@@ -76,6 +87,19 @@ FREQUENCY_POINTER_SAFETY_KEYS = (
     "max_frequency_recovery_rounds",
     "frequency_tree_correction_budget",
     "frequency_tree_corrections_used",
+    "exact_hessian_correction_budget",
+    "exact_hessian_corrections_used",
+    "exact_hessian_status",
+    "exact_hessian_endpoint_id",
+    "exact_hessian_seed_sha256",
+    "exact_hessian_seed_geometry_sha256",
+    "exact_hessian_endpoint_rank",
+    "exact_hessian_seed_orientation",
+    "exact_hessian_source_direction",
+    "exact_hessian_endpoint",
+    "exact_hessian_proof",
+    "exact_hessian_recoveries",
+    "minimum_validated",
     "both_signs_succeeded",
     "partial_sign_success",
     "minimum_not_guaranteed",
@@ -100,13 +124,25 @@ def _merge_frequency_pointer_safety(
 
     current = _frequency_pointer_safety(primary)
     inherited = _frequency_pointer_safety(inherited_reference)
+    exact_recoveries: Dict[str, Any] = {}
+    for source in (inherited, current):
+        raw_recoveries = source.get("exact_hessian_recoveries")
+        if isinstance(raw_recoveries, Mapping):
+            for stage, record in raw_recoveries.items():
+                if str(stage) in {"1", "4"} and isinstance(record, Mapping):
+                    exact_recoveries[str(stage)] = dict(record)
     if not inherited:
+        if exact_recoveries:
+            current["exact_hessian_recoveries"] = exact_recoveries
         return current
     if not current:
-        return {
+        combined = {
             **inherited,
             "frequency_recovery_lineage": {"shared_reference": dict(inherited)},
         }
+        if exact_recoveries:
+            combined["exact_hessian_recoveries"] = exact_recoveries
+        return combined
     if (
         current.get("frequency_recovery_session_id") is not None
         and current.get("frequency_recovery_session_id")
@@ -116,11 +152,17 @@ def _merge_frequency_pointer_safety(
 
     sources = (current, inherited)
     incomplete = any(
-        source.get("minimum_not_guaranteed") is True
-        or source.get("partial_sign_success") is True
-        or (
-            "both_signs_succeeded" in source
-            and source.get("both_signs_succeeded") is not True
+        not (
+            source.get("minimum_validated") is True
+            and source.get("exact_hessian_status") == "success"
+        )
+        and (
+            source.get("minimum_not_guaranteed") is True
+            or source.get("partial_sign_success") is True
+            or (
+                "both_signs_succeeded" in source
+                and source.get("both_signs_succeeded") is not True
+            )
         )
         for source in sources
     )
@@ -139,7 +181,123 @@ def _merge_frequency_pointer_safety(
         "current_direction": current.get("sign_outcomes"),
         "shared_reference": inherited.get("sign_outcomes"),
     }
+    if exact_recoveries:
+        combined["exact_hessian_recoveries"] = exact_recoveries
     return combined
+
+
+def _authenticated_reference_safety_for_paths(
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    direction: str,
+    protocol: Protocol,
+    expected_paths: Mapping[int, Path],
+) -> Dict[str, Any]:
+    """Preserve a selected common-reference proof across pointer publication.
+
+    Frequency recovery publishes its pointer before the surrounding direction
+    record is finalized.  Re-authenticating the old pointer here closes the
+    crash window in which a target recovery could otherwise overwrite the
+    inherited Stage-1 exact-Hessian proof.
+    """
+
+    pointer_path = job_root / "pipeline" / f"active_paths.{direction}.json"
+    pointer = _safe_load(pointer_path)
+    if not pointer:
+        return {}
+    selected = _validated_active_paths(
+        job=job,
+        job_root=job_root,
+        direction=direction,
+        protocol=protocol,
+        force=0,
+        run_id="reference-safety-pointer-publication",
+        mutate=False,
+    )
+    if any(
+        selected[number].expanduser().resolve()
+        != Path(expected_paths[number]).expanduser().resolve()
+        for number in (1, 2)
+    ):
+        return {}
+    pending_common_reference = (
+        pointer.get("selection_policy")
+        == "new_common_reference_pending_direction_recompute"
+    )
+    if not _top_level_exact_hessian_proof_valid(
+        pointer,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+        allowed_stages=(1,) if pending_common_reference else (1, 4),
+    ):
+        return {}
+    if not _exact_hessian_recoveries_valid(
+        pointer,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+    ):
+        return {}
+    if pointer.get("pending_common_reference_policy_version") is not None and not (
+        pointer.get("pending_common_reference_policy_version")
+        == PENDING_COMMON_REFERENCE_POLICY_VERSION
+        and _pending_common_reference_proof_valid(
+            pointer,
+            selected=selected,
+            job_root=job_root,
+            job=job,
+            protocol=protocol,
+        )
+    ):
+        return {}
+    if pointer.get("state_label") == "reference_q":
+        safety = _frequency_pointer_safety(pointer)
+        recoveries = safety.get("exact_hessian_recoveries")
+        endpoint = pointer.get("exact_hessian_endpoint")
+        proof = pointer.get("exact_hessian_proof")
+        if (
+            not isinstance(recoveries, Mapping)
+            and pointer.get("exact_hessian_status") == "success"
+            and isinstance(endpoint, Mapping)
+            and endpoint.get("affected_stage") == 1
+            and isinstance(proof, Mapping)
+        ):
+            source_direction = pointer.get("exact_hessian_source_direction")
+            if source_direction not in {"reduction", "oxidation"}:
+                source_direction = pointer.get("direction")
+            safety["exact_hessian_recoveries"] = {
+                "1": {
+                    "status": "success",
+                    "minimum_validated": True,
+                    "affected_stage": 1,
+                    "source_direction": source_direction,
+                    "endpoint_id": pointer.get("exact_hessian_endpoint_id"),
+                    "seed_sha256": pointer.get("exact_hessian_seed_sha256"),
+                    "seed_geometry_sha256": pointer.get(
+                        "exact_hessian_seed_geometry_sha256"
+                    ),
+                    "seed_orientation": pointer.get(
+                        "exact_hessian_seed_orientation"
+                    ),
+                    "endpoint_rank": pointer.get("exact_hessian_endpoint_rank"),
+                    "endpoint": dict(endpoint),
+                    "proof": dict(proof),
+                }
+            }
+        return safety
+    lineage = pointer.get("frequency_recovery_lineage")
+    shared = lineage.get("shared_reference") if isinstance(lineage, Mapping) else None
+    safety = _frequency_pointer_safety(shared) if isinstance(shared, Mapping) else {}
+    recoveries = pointer.get("exact_hessian_recoveries")
+    if isinstance(recoveries, Mapping) and isinstance(recoveries.get("1"), Mapping):
+        safety["exact_hessian_recoveries"] = {"1": dict(recoveries["1"])}
+    return safety
 
 
 def _json_default(value: Any) -> Any:
@@ -174,6 +332,42 @@ def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
         encoding="utf-8",
     )
     os.replace(temporary, path)
+
+
+def _xyz_geometry_identity(path: Path) -> Tuple[str, int]:
+    """Return the Stage-1/4 geometry hash and atom count for one XYZ seed."""
+
+    with path.open("r", encoding="utf-8") as handle:
+        first = handle.readline().strip()
+        if not first:
+            raise ValueError("empty XYZ seed")
+        natm = int(first)
+        if natm <= 0:
+            raise ValueError("XYZ seed must contain at least one atom")
+        handle.readline()
+        elements: List[str] = []
+        coordinates: List[List[float]] = []
+        for _ in range(natm):
+            tokens = handle.readline().split()
+            if len(tokens) < 4:
+                raise ValueError("malformed XYZ seed")
+            row = [float(tokens[index]) for index in (1, 2, 3)]
+            if not all(math.isfinite(value) for value in row):
+                raise ValueError("non-finite XYZ seed coordinate")
+            elements.append(str(tokens[0]))
+            coordinates.append([round(value, 10) for value in row])
+    payload = {"elements": elements, "xyz_angstrom": coordinates}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), natm
+
+
+def _settings_signature(settings: Mapping[str, Any]) -> str:
+    """Mirror redox_common.settings_signature without importing PySCF here."""
+
+    encoded = json.dumps(
+        dict(settings), sort_keys=True, separators=(",", ":")
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _artifact(path: Path, role: str, *, required: bool = True) -> ArtifactRecord:
@@ -310,6 +504,7 @@ class Protocol:
     scf_recovery_seed_basis: Optional[str] = "def2-svp"
     scf_recovery_final_seed_basis: Optional[str] = "def2-tzvp"
     scf_recovery_newton: bool = True
+    frequency_exact_hessian_max: int = 1
 
     def identity(self) -> Dict[str, Any]:
         return {
@@ -342,6 +537,7 @@ class Protocol:
             "scf_recovery_seed_basis": self.scf_recovery_seed_basis,
             "scf_recovery_final_seed_basis": self.scf_recovery_final_seed_basis,
             "scf_recovery_newton": self.scf_recovery_newton,
+            "frequency_exact_hessian_max": self.frequency_exact_hessian_max,
             "run_stage3": self.run_stage3,
             "run_stage5": self.run_stage5,
             "radical_analysis": self.radical_analysis,
@@ -481,6 +677,7 @@ class FrequencyCorrectionLedger:
     used: int = 0
     state_path: Optional[Path] = None
     session_id: Optional[str] = None
+    state_label: Optional[str] = None
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
@@ -499,8 +696,22 @@ class FrequencyCorrectionLedger:
                 "frequency correction ledger state_path and session_id must be paired"
             )
 
-    def try_consume(self) -> bool:
+    def owns_state(self, state_label: Optional[str]) -> bool:
+        """Whether a frequency failure belongs to this state-specific budget."""
+
+        return (
+            self.state_label is None
+            or state_label is None
+            or state_label == self.state_label
+        )
+
+    def try_consume(self, *, state_label: Optional[str] = None) -> bool:
         with self._lock:
+            if not self.owns_state(state_label):
+                # A reference-state recovery may first expose an independent
+                # target-state imaginary mode in Stage 5.  That is progress,
+                # not another charge against the reference-state tree.
+                return True
             if self.used >= self.limit:
                 return False
             self.used += 1
@@ -526,6 +737,134 @@ class FrequencyCorrectionLedger:
                     self.used -= 1
                     return False
             return True
+
+
+@dataclass(frozen=True)
+class FrequencyEscalationEndpoint:
+    """Hash-bound nonminimum reached after a real displaced reoptimization.
+
+    The exact-Hessian phase is intentionally outside ``RetryEngine``'s normal
+    handler selection: it becomes eligible only after the shared displacement
+    tree ledger is exhausted.  Persisting this record makes that phase both
+    crash-resumable and immune to selecting a mutable/stale branch by path.
+    """
+
+    endpoint_id: str
+    state_label: str
+    affected_stage: int
+    diagnostic_path: Path
+    diagnostic_sha256: str
+    parent_path: Path
+    parent_sha256: str
+    seed_path: Path
+    seed_sha256: str
+    seed_geometry_sha256: str
+    seed_sign: str
+    mode_index_zero_based: int
+    least_frequency_cm1: float
+    center_energy_hartree: float
+    stage5_provenance_mode: str
+    stage_paths: Mapping[int, Path]
+    stage_sha256: Mapping[int, str]
+
+    def rank(self) -> Tuple[int, float, float, str]:
+        # Preserve downstream progress first: a target-state Stage-4 endpoint
+        # has already passed the common-reference gate, whereas a Stage-1
+        # endpoint invalidates and recomputes the target lane.  The leading
+        # key also prevents absolute electronic energies of different charge
+        # states from ever being compared.  Frequency, energy, then immutable
+        # identity are used only within one state/progress group.
+        return (
+            0 if self.affected_stage == 4 else 1,
+            abs(float(self.least_frequency_cm1)),
+            float(self.center_energy_hartree),
+            self.endpoint_id,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "endpoint_id": self.endpoint_id,
+            "state_label": self.state_label,
+            "affected_stage": self.affected_stage,
+            "diagnostic_path": str(self.diagnostic_path),
+            "diagnostic_sha256": self.diagnostic_sha256,
+            "parent_path": str(self.parent_path),
+            "parent_sha256": self.parent_sha256,
+            "seed_path": str(self.seed_path),
+            "seed_sha256": self.seed_sha256,
+            "seed_geometry_sha256": self.seed_geometry_sha256,
+            "seed_sign": self.seed_sign,
+            "mode_index_zero_based": self.mode_index_zero_based,
+            "least_frequency_cm1": self.least_frequency_cm1,
+            "center_energy_hartree": self.center_energy_hartree,
+            "stage5_provenance_mode": self.stage5_provenance_mode,
+            "stage_paths": {
+                str(number): str(path) for number, path in self.stage_paths.items()
+            },
+            "stage_sha256": {
+                str(number): digest for number, digest in self.stage_sha256.items()
+            },
+        }
+
+
+def _select_frequency_endpoint(
+    endpoints: Sequence[FrequencyEscalationEndpoint],
+) -> Tuple[FrequencyEscalationEndpoint, Dict[str, Any]]:
+    """Select deterministically without comparing energies across charge states."""
+
+    if not endpoints:
+        raise ValueError("at least one authenticated endpoint is required")
+    by_state: Dict[str, List[FrequencyEscalationEndpoint]] = {}
+    for endpoint in endpoints:
+        by_state.setdefault(endpoint.state_label, []).append(endpoint)
+    ranked: List[FrequencyEscalationEndpoint] = []
+    # A target-state endpoint preserves the already validated common reference
+    # and therefore takes precedence over starting the shared lane over.
+    ordered_states = sorted(
+        by_state,
+        key=lambda label: (
+            0 if any(item.affected_stage == 4 for item in by_state[label]) else 1,
+            label,
+        ),
+    )
+    records: List[Dict[str, Any]] = []
+    for state_label in ordered_states:
+        state_ranked = sorted(
+            by_state[state_label],
+            key=lambda item: (
+                abs(float(item.least_frequency_cm1)),
+                float(item.center_energy_hartree),
+                item.endpoint_id,
+            ),
+        )
+        for within_state_rank, endpoint in enumerate(state_ranked):
+            ranked.append(endpoint)
+            records.append(
+                {
+                    "endpoint_id": endpoint.endpoint_id,
+                    "state_label": endpoint.state_label,
+                    "affected_stage": endpoint.affected_stage,
+                    "progress_priority": (
+                        "target_state_preserves_validated_reference"
+                        if endpoint.affected_stage == 4
+                        else "reference_state_requires_downstream_recompute"
+                    ),
+                    "within_state_rank_zero_based": within_state_rank,
+                    "least_frequency_cm1": endpoint.least_frequency_cm1,
+                    "center_energy_hartree": endpoint.center_energy_hartree,
+                    "seed_orientation": endpoint.seed_sign,
+                    "normal_mode_sign_semantics": "arbitrary_orientation",
+                }
+            )
+    return ranked[0], {
+        "policy": (
+            "target_progress_first_then_within_same_state_least_absolute_"
+            "nonpositive_frequency_then_energy_then_endpoint_id"
+        ),
+        "cross_charge_energy_comparison": False,
+        "selected_endpoint_id": ranked[0].endpoint_id,
+        "ranked_endpoints": records,
+    }
 
 
 class ActionExecutionError(RuntimeError):
@@ -1051,7 +1390,116 @@ def _retire_active_paths_pointer(
     return archive
 
 
-def _active_paths(job_root: Path, tag: str, direction: str, *, force: int) -> Dict[int, Path]:
+def _archive_active_paths_pointer_copy(
+    job_root: Path,
+    *,
+    direction: str,
+) -> Optional[Path]:
+    """Archive a pointer without creating a move/write crash window."""
+
+    pointer = job_root / "pipeline" / f"active_paths.{direction}.json"
+    if not pointer.is_file():
+        return None
+    digest = file_sha256(pointer)
+    history = job_root / "pipeline" / "active_paths_history" / direction
+    history.mkdir(parents=True, exist_ok=True)
+    archive = history / (
+        f"active_paths.{digest[:16]}.{uuid.uuid4().hex}.archived.json"
+    )
+    temporary = archive.with_name(f".{archive.name}.{uuid.uuid4().hex}.tmp")
+    shutil.copy2(pointer, temporary)
+    try:
+        if file_sha256(temporary) != digest or file_sha256(pointer) != digest:
+            raise RuntimeError("active-path pointer changed during copy archival")
+        os.replace(temporary, archive)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return archive
+
+
+def _top_level_exact_hessian_proof_valid(
+    payload: Mapping[str, Any],
+    *,
+    selected: Mapping[int, Path],
+    job_root: Path,
+    job: Optional[WorkflowJob],
+    direction: str,
+    protocol: Optional[Protocol],
+    allowed_stages: Sequence[int] = (1, 4),
+) -> bool:
+    """Authenticate a legacy/pre-ledger top-level exact-Hessian success.
+
+    New pointers also carry the per-stage recovery ledger, but older pointers
+    record one exact-Hessian endpoint/proof only at top level.  Any consumer
+    that preserves or executes such a pointer must rebind the endpoint to the
+    current job and recompute its proof from the selected stage artifact.
+    """
+
+    if payload.get("exact_hessian_status") != "success":
+        return True
+    raw_endpoint = payload.get("exact_hessian_endpoint")
+    if job is None or protocol is None or not isinstance(raw_endpoint, Mapping):
+        return False
+    exact_source_direction = payload.get("exact_hessian_source_direction")
+    if exact_source_direction not in {"reduction", "oxidation"}:
+        # Backward compatibility for direct v2 pointers written before the
+        # source direction became explicit.
+        exact_source_direction = direction
+    endpoint = _frequency_endpoint_from_record(
+        raw_endpoint,
+        trusted_job_root=job_root,
+        job=job,
+        direction=str(exact_source_direction),
+    )
+    allowed = {int(stage) for stage in allowed_stages}
+    if (
+        endpoint is None
+        or endpoint.affected_stage not in allowed
+        or endpoint.affected_stage not in selected
+        or (
+            endpoint.affected_stage == 4
+            and exact_source_direction != direction
+        )
+        or endpoint.endpoint_id != payload.get("exact_hessian_endpoint_id")
+        or endpoint.seed_sha256 != payload.get("exact_hessian_seed_sha256")
+        or endpoint.seed_geometry_sha256
+        != payload.get("exact_hessian_seed_geometry_sha256")
+        or endpoint.seed_sign != payload.get("exact_hessian_seed_orientation")
+        or list(endpoint.rank()) != payload.get("exact_hessian_endpoint_rank")
+    ):
+        return False
+    result_path = Path(selected[endpoint.affected_stage]).expanduser().resolve()
+    trusted_root = job_root.expanduser().resolve()
+    try:
+        result_path.relative_to(trusted_root)
+    except ValueError:
+        return False
+    proof = _exact_hessian_proof(
+        result_path,
+        output_dir=_output_dir_for_result(
+            result_path, endpoint.affected_stage, direction
+        ),
+        endpoint=endpoint,
+        protocol=protocol,
+    )
+    recorded_proof = payload.get("exact_hessian_proof")
+    return bool(
+        proof is not None
+        and isinstance(recorded_proof, Mapping)
+        and proof == dict(recorded_proof)
+    )
+
+
+def _active_paths(
+    job_root: Path,
+    tag: str,
+    direction: str,
+    *,
+    force: int,
+    job: Optional[WorkflowJob] = None,
+    protocol: Optional[Protocol] = None,
+) -> Dict[int, Path]:
     canonical = _canonical_paths(job_root, tag, direction)
     pointer = job_root / "pipeline" / f"active_paths.{direction}.json"
     if force == 1 or not pointer.is_file():
@@ -1093,6 +1541,24 @@ def _active_paths(job_root: Path, tag: str, direction: str, *, force: int) -> Di
         ):
             return canonical
         selected[number] = candidate
+    if not _top_level_exact_hessian_proof_valid(
+        payload,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+    ):
+        return canonical
+    if not _exact_hessian_recoveries_valid(
+        payload,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+    ):
+        return canonical
     # Stage 3 is diagnostic/nonblocking.  Select it only when authenticated;
     # otherwise leave its canonical path without invalidating the required
     # 1->2->4->5 branch chain.
@@ -1111,6 +1577,121 @@ def _active_paths(job_root: Path, tag: str, direction: str, *, force: int) -> Di
         ):
             selected[3] = candidate
     return selected
+
+
+def _exact_hessian_recoveries_valid(
+    payload: Mapping[str, Any],
+    *,
+    selected: Mapping[int, Path],
+    job_root: Path,
+    job: Optional[WorkflowJob],
+    direction: str,
+    protocol: Optional[Protocol],
+) -> bool:
+    """Authenticate every exact-Hessian-recovered stage selected by a pointer.
+
+    A common-reference recovery and a target-state recovery can coexist in one
+    direction pointer.  Top-level legacy fields describe only one of them, so
+    the per-stage ledger is authoritative whenever present.
+    """
+
+    def lineage_exact_stages(value: Any) -> Tuple[set[int], bool]:
+        stages: set[int] = set()
+        invalid = False
+        if isinstance(value, Mapping):
+            if value.get("exact_hessian_status") == "success":
+                endpoint = value.get("exact_hessian_endpoint")
+                stage = (
+                    endpoint.get("affected_stage")
+                    if isinstance(endpoint, Mapping)
+                    else None
+                )
+                if stage in {1, 4}:
+                    stages.add(int(stage))
+                else:
+                    invalid = True
+            for item in value.values():
+                child_stages, child_invalid = lineage_exact_stages(item)
+                stages.update(child_stages)
+                invalid = invalid or child_invalid
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                child_stages, child_invalid = lineage_exact_stages(item)
+                stages.update(child_stages)
+                invalid = invalid or child_invalid
+        return stages, invalid
+
+    lineage_stages, invalid_lineage = lineage_exact_stages(
+        payload.get("frequency_recovery_lineage")
+    )
+    raw_recoveries = payload.get("exact_hessian_recoveries")
+    if raw_recoveries is None:
+        # A pre-ledger combined pointer cannot prove every selected exact
+        # recovery independently.  Retire it instead of accepting a nested
+        # shared-reference success from warning metadata alone.
+        if invalid_lineage or lineage_stages:
+            return False
+        return True
+    if (
+        job is None
+        or protocol is None
+        or not isinstance(raw_recoveries, Mapping)
+        or not raw_recoveries
+    ):
+        return False
+    if invalid_lineage or not lineage_stages.issubset(
+        {int(stage) for stage in raw_recoveries if str(stage) in {"1", "4"}}
+    ):
+        return False
+    trusted_root = job_root.expanduser().resolve()
+    for raw_stage, raw_record in raw_recoveries.items():
+        if str(raw_stage) not in {"1", "4"} or not isinstance(raw_record, Mapping):
+            return False
+        stage = int(raw_stage)
+        source_direction = raw_record.get("source_direction")
+        raw_endpoint = raw_record.get("endpoint")
+        recorded_proof = raw_record.get("proof")
+        if (
+            raw_record.get("status") != "success"
+            or raw_record.get("minimum_validated") is not True
+            or source_direction not in {"reduction", "oxidation"}
+            or not isinstance(raw_endpoint, Mapping)
+            or not isinstance(recorded_proof, Mapping)
+            or stage not in selected
+            or (stage == 4 and source_direction != direction)
+        ):
+            return False
+        endpoint = _frequency_endpoint_from_record(
+            raw_endpoint,
+            trusted_job_root=trusted_root,
+            job=job,
+            direction=str(source_direction),
+        )
+        if (
+            endpoint is None
+            or endpoint.affected_stage != stage
+            or endpoint.endpoint_id != raw_record.get("endpoint_id")
+            or endpoint.seed_sha256 != raw_record.get("seed_sha256")
+            or endpoint.seed_geometry_sha256
+            != raw_record.get("seed_geometry_sha256")
+            or endpoint.seed_sign != raw_record.get("seed_orientation")
+            or list(endpoint.rank()) != raw_record.get("endpoint_rank")
+        ):
+            return False
+        result_path = Path(selected[stage]).expanduser().resolve()
+        try:
+            result_path.relative_to(trusted_root)
+        except ValueError:
+            return False
+        proof = _exact_hessian_proof(
+            result_path,
+            output_dir=_output_dir_for_result(result_path, stage, direction),
+            endpoint=endpoint,
+            protocol=protocol,
+        )
+        if proof is None or proof != dict(recorded_proof):
+            return False
+    return True
 
 
 def _output_dir_for_result(result: Path, stage: int, direction: Optional[str]) -> Path:
@@ -1512,18 +2093,47 @@ def _validated_active_paths(
                 if not _is_current(request, job, selected, protocol):
                     valid_reference = False
                     break
+        if valid_reference and not _top_level_exact_hessian_proof_valid(
+            payload,
+            selected=selected,
+            job_root=job_root,
+            job=job,
+            direction=direction,
+            protocol=protocol,
+            allowed_stages=(1,),
+        ):
+            valid_reference = False
+        if valid_reference and not _exact_hessian_recoveries_valid(
+            payload,
+            selected=selected,
+            job_root=job_root,
+            job=job,
+            direction=direction,
+            protocol=protocol,
+        ):
+            valid_reference = False
+        sequential_policy = payload.get("pending_common_reference_policy_version")
+        if sequential_policy is not None:
+            if (
+                sequential_policy != PENDING_COMMON_REFERENCE_POLICY_VERSION
+                or not _pending_common_reference_proof_valid(
+                    payload,
+                    selected=selected,
+                    job_root=job_root,
+                    job=job,
+                    protocol=protocol,
+                )
+            ):
+                valid_reference = False
         if valid_reference:
             # Stage 4/5 in a pending pointer are intentionally stale.  Preserve
             # the authenticated recovered common reference, but route the
             # direction-specific recomputation to canonical outputs so the old
             # immutable branch is never overwritten.
             if mutate and payload.get("downstream_paths_sanitized") is not True:
-                retired_pending = _retire_active_paths_pointer(
+                retired_pending = _archive_active_paths_pointer_copy(
                     job_root,
-                    tag=job.tag,
                     direction=direction,
-                    run_id=run_id,
-                    reason="pending_common_reference_downstream_paths_sanitized",
                 )
                 _atomic_json(
                     pointer,
@@ -1559,7 +2169,14 @@ def _validated_active_paths(
                 reason="pending_common_reference_artifact_or_method_validation_failed",
             )
         return canonical
-    paths = _active_paths(job_root, job.tag, direction, force=force)
+    paths = _active_paths(
+        job_root,
+        job.tag,
+        direction,
+        force=force,
+        job=job,
+        protocol=protocol,
+    )
     if all(paths[number] == canonical[number] for number in (1, 2, 4, 5)):
         if mutate:
             _retire_active_paths_pointer(
@@ -1769,6 +2386,20 @@ def _geometry_checkpoint_plan(
     force_mode_override: Optional[int] = None,
     job_lock_fd: Optional[int] = None,
 ) -> Tuple[List[str], Tuple[ArtifactRecord, ...]]:
+    if "--optimizer-exact-initial-hessian" in request.command:
+        # The CalcFC-like branch is cryptographically bound to its original
+        # nonzero frequency seed.  Combining that seed triple with a later
+        # geometry checkpoint is both rejected by Stage 1/4 and scientifically
+        # invalid unless a new exact Hessian is computed at the checkpoint.
+        # Optional SCF/resource retries therefore replay the authenticated seed
+        # from pristine inputs; geometry actions that require a checkpoint fail
+        # closed instead of silently dropping either provenance contract.
+        if required:
+            raise ActionExecutionError(
+                "exact-initial-Hessian recovery cannot use a geometry checkpoint; "
+                "a fresh authenticated seed/Hessian branch is required"
+            )
+        return [], ()
     checkpoint = _prepare_geometry_checkpoint(
         request,
         attempt,
@@ -2250,6 +2881,7 @@ class StageExecutor:
         dry_run: bool,
         admission: Optional[GpuAdmissionController] = None,
         frequency_correction_ledger: Optional[FrequencyCorrectionLedger] = None,
+        frequency_root_sign_context: Optional[str] = None,
         job_lock_fd: Optional[int] = None,
     ) -> None:
         self.job = job
@@ -2261,6 +2893,7 @@ class StageExecutor:
         self.dry_run = dry_run
         self.admission = admission
         self.frequency_correction_ledger = frequency_correction_ledger
+        self.frequency_root_sign_context = frequency_root_sign_context
         self.job_lock_fd = job_lock_fd
 
     def _recovery_policy_identity(self, request: StageRequest) -> Dict[str, Any]:
@@ -2844,12 +3477,31 @@ class StageExecutor:
             trusted_pristine_inputs = _artifacts_intact(pristine_inputs)
             trusted_sources_available = _artifact_sources_available(pristine_inputs)
             verified_frequency_seeds = False
+            verified_frequency_state_label: Optional[str] = None
             if request.number == 5:
                 try:
-                    _frequency_seeds(evidence_result)
+                    verified_frequency_state_label, _, _ = _frequency_seeds(
+                        evidence_result
+                    )
                     verified_frequency_seeds = True
                 except (OSError, RuntimeError, TypeError, ValueError):
                     verified_frequency_seeds = False
+            if (
+                verified_frequency_seeds
+                and self.frequency_correction_ledger is not None
+                and self.frequency_correction_ledger.state_label == "reference_q"
+                and verified_frequency_state_label != "reference_q"
+            ):
+                _persist_cross_state_partial_observation(
+                    failed_result=evidence_result,
+                    failed_stage5_path=request.result_json,
+                    selected=paths,
+                    job=self.job,
+                    direction=str(request.direction),
+                    protocol=self.protocol,
+                    ledger=self.frequency_correction_ledger,
+                    root_sign=self.frequency_root_sign_context,
+                )
             capabilities = {
                 "scheduler_resource_control": True,
                 "scheduler_walltime_control": False,
@@ -2991,7 +3643,9 @@ class StageExecutor:
                 and decision.action is not None
                 and decision.action.action_type.startswith("frequency_flatten_")
                 and self.frequency_correction_ledger is not None
-                and not self.frequency_correction_ledger.try_consume()
+                and not self.frequency_correction_ledger.try_consume(
+                    state_label=verified_frequency_state_label
+                )
             ):
                 frequency_budget_exhausted = True
                 decision_payload = {
@@ -3227,6 +3881,1291 @@ def _frequency_seeds(result: Mapping[str, Any]) -> Tuple[str, List[Mapping[str, 
     return state_label, ordered, diagnostic_path
 
 
+def _json_identity_sha256(value: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _trusted_hashed_path(
+    raw_path: Any,
+    expected_sha256: Any,
+    *,
+    trusted_root: Path,
+) -> Optional[Path]:
+    if not isinstance(raw_path, str) or not isinstance(expected_sha256, str):
+        return None
+    path = Path(raw_path).expanduser().resolve()
+    try:
+        path.relative_to(trusted_root.expanduser().resolve())
+    except ValueError:
+        return None
+    if not path.is_file() or file_sha256(path) != expected_sha256:
+        return None
+    return path
+
+
+def _authenticated_reference_partial_success(
+    *,
+    failed_result: Mapping[str, Any],
+    failed_stage5_path: Path,
+    selected: Mapping[int, Path],
+    job: WorkflowJob,
+    source_direction: str,
+    protocol: Protocol,
+    trusted_job_root: Path,
+) -> Optional[Dict[str, Any]]:
+    """Authenticate Stage-5 target failure plus completed reference Hessian.
+
+    The Stage-5 partial-success artifact is only evidence for ``reference_q``;
+    it is never accepted as reaction thermochemistry or as target-state
+    success.  Every mutable-looking path is rebound to a checksum under the
+    trusted job root before it can enter a pending active pointer.
+    """
+
+    if source_direction not in {"reduction", "oxidation"}:
+        return None
+    trusted_root = trusted_job_root.expanduser().resolve()
+    failed_path = failed_stage5_path.expanduser().resolve()
+    try:
+        failed_path.relative_to(trusted_root)
+    except ValueError:
+        return None
+    if not failed_path.is_file() or _safe_load(failed_path) != failed_result:
+        return None
+    if (
+        failed_result.get("stage") != STAGE_NAME[5]
+        or failed_result.get("status") == "success"
+        or failed_result.get("tag") != job.tag
+        or failed_result.get("direction") != source_direction
+    ):
+        return None
+    expected_target = (
+        "reduction_q_minus_1"
+        if source_direction == "reduction"
+        else "oxidation_q_plus_1"
+    )
+    try:
+        failure_state, _, diagnostic_path = _frequency_seeds(failed_result)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if failure_state != expected_target:
+        return None
+    try:
+        diagnostic_path.relative_to(trusted_root)
+    except ValueError:
+        return None
+
+    stage1_path = Path(selected[1]).expanduser().resolve()
+    stage2_path = Path(selected[2]).expanduser().resolve()
+    stage4_path = Path(selected[4]).expanduser().resolve()
+    if not all(path.is_file() for path in (stage1_path, stage2_path, stage4_path)):
+        return None
+    if (
+        failed_result.get("input_frontier_json") != str(stage2_path)
+        or failed_result.get("input_frontier_json_sha256") != file_sha256(stage2_path)
+        or failed_result.get("input_adiabatic_json") != str(stage4_path)
+        or failed_result.get("input_adiabatic_json_sha256") != file_sha256(stage4_path)
+    ):
+        return None
+    authenticated_endpoint = _frequency_endpoint_from_failure(
+        job=job,
+        trusted_job_root=trusted_root,
+        direction=source_direction,
+        branch_paths={
+            1: stage1_path,
+            2: stage2_path,
+            4: stage4_path,
+            5: failed_path,
+        },
+        failed_result=failed_result,
+    )
+    if (
+        authenticated_endpoint is None
+        or authenticated_endpoint.affected_stage != 4
+        or authenticated_endpoint.state_label != expected_target
+        or authenticated_endpoint.diagnostic_path != diagnostic_path
+    ):
+        return None
+
+    partial = failed_result.get("reference_state_partial_success")
+    if not isinstance(partial, Mapping):
+        return None
+    if (
+        partial.get("status") != "success_reference_state_only"
+        or partial.get("whole_stage5_success") is not False
+        or partial.get("state_label") != "reference_q"
+        or not isinstance(partial.get("partial_success_artifact_id"), str)
+    ):
+        return None
+    artifact_path = _trusted_hashed_path(
+        partial.get("artifact_json_path"),
+        partial.get("artifact_json_sha256"),
+        trusted_root=trusted_root,
+    )
+    frequency_npz = _trusted_hashed_path(
+        partial.get("frequency_artifact_npz"),
+        partial.get("frequency_artifact_npz_sha256"),
+        trusted_root=trusted_root,
+    )
+    if artifact_path is None or frequency_npz is None:
+        return None
+    artifact = _safe_load(artifact_path)
+    thermal_protocol = artifact.get("thermal_protocol")
+    reference_profile = _safe_load(protocol.reference_profile_json)
+    reference_profile_sha256 = file_sha256(protocol.reference_profile_json)
+    try:
+        current_reference_profile_signature = reference_profile_signature(
+            reference_profile
+        )
+    except Exception:
+        return None
+    applicability = reference_profile.get("applicability")
+    profile_qrrho = reference_profile.get("thermal_qrrho")
+    if (
+        artifact.get("schema_version") != 2
+        or artifact.get("stage") != "stage5_reference_state_partial_success"
+        or artifact.get("status") != "success_reference_state_only"
+        or artifact.get("whole_stage5_success") is not False
+        or artifact.get("tag") != job.tag
+        or artifact.get("direction") != source_direction
+        or artifact.get("state_label") != "reference_q"
+        or artifact.get("partial_success_artifact_id")
+        != partial.get("partial_success_artifact_id")
+        or artifact.get("artifact_json_path") != str(artifact_path)
+        or artifact.get("frequency_artifact_npz") != str(frequency_npz)
+        or artifact.get("frequency_artifact_npz_sha256")
+        != partial.get("frequency_artifact_npz_sha256")
+        or artifact.get("input_stage1_json") != str(stage1_path)
+        or artifact.get("input_stage1_json_sha256") != file_sha256(stage1_path)
+        or artifact.get("input_frontier_json") != str(stage2_path)
+        or artifact.get("input_frontier_json_sha256") != file_sha256(stage2_path)
+        or artifact.get("thermal_phase")
+        != str(protocol.expected_run().thermal_phase).lower()
+        or artifact.get("device") != protocol.device
+        or failed_result.get("thermal_model") != protocol.thermal_model
+        or failed_result.get("input_reference_profile_json")
+        != str(protocol.reference_profile_json.expanduser().resolve())
+        or failed_result.get("input_reference_profile_json_sha256")
+        != reference_profile_sha256
+        or failed_result.get("reference_profile_signature")
+        != current_reference_profile_signature
+        or artifact.get("input_reference_profile_json")
+        != str(protocol.reference_profile_json.expanduser().resolve())
+        or artifact.get("input_reference_profile_json_sha256")
+        != reference_profile_sha256
+        or artifact.get("reference_profile_signature")
+        != current_reference_profile_signature
+        or not isinstance(thermal_protocol, Mapping)
+        or thermal_protocol.get("thermal_model") != protocol.thermal_model
+        or thermal_protocol.get("max_center_gradient_au")
+        != protocol.max_center_gradient_au
+        or thermal_protocol.get("max_hessian_antisymmetry")
+        != protocol.max_hessian_antisymmetry
+        or not isinstance(applicability, Mapping)
+        or thermal_protocol.get("temperature_K") != applicability.get("temperature_K")
+        or thermal_protocol.get("pressure_Pa") != applicability.get("pressure_Pa")
+        or not isinstance(profile_qrrho, Mapping)
+        or thermal_protocol.get("qrrho_settings") != dict(profile_qrrho)
+        or thermal_protocol.get("frequency_scale_factor")
+        != profile_qrrho.get("frequency_scale_factor")
+    ):
+        return None
+    frequencies = artifact.get("projected_vibrational_frequencies_cm1")
+    gate = artifact.get("projected_vibrational_frequency_gate")
+    if (
+        not isinstance(frequencies, list)
+        or not frequencies
+        or not all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            and float(value) > 0.0
+            for value in frequencies
+        )
+        or not isinstance(gate, Mapping)
+        or gate.get("finite") is not True
+        or gate.get("strictly_positive") is not True
+        or gate.get("count") != len(frequencies)
+    ):
+        return None
+
+    stage1 = _safe_load(stage1_path)
+    if (
+        artifact.get("stage1_geometry_sha256") != stage1.get("geometry_sha256")
+        or artifact.get("stage1_method_signature") != stage1.get("method_signature")
+    ):
+        return None
+    source_state_json = _trusted_hashed_path(
+        artifact.get("source_state_thermochemistry_json"),
+        artifact.get("source_state_thermochemistry_json_sha256"),
+        trusted_root=trusted_root,
+    )
+    if source_state_json is None:
+        return None
+    source = _safe_load(source_state_json)
+    if (
+        source.get("stage") != "stage5_direct_solution_state_thermochemistry"
+        or source.get("status") != "success"
+        or source.get("tag") != job.tag
+        or source.get("state_label") != "reference_q"
+        or source.get("artifact_id") != artifact.get("reference_state_artifact_id")
+        or source.get("geometry_sha256") != artifact.get("stage1_geometry_sha256")
+        or source.get("method_signature") != artifact.get("reference_method_signature")
+        or source.get("thermal_signature") != artifact.get("reference_thermal_signature")
+        or source.get("frequency_artifact_npz") != str(frequency_npz)
+        or source.get("frequency_artifact_npz_sha256")
+        != partial.get("frequency_artifact_npz_sha256")
+    ):
+        return None
+    return {
+        "failed_stage5_path": str(failed_path),
+        "failed_stage5_sha256": file_sha256(failed_path),
+        "target_diagnostic_path": str(diagnostic_path),
+        "target_diagnostic_sha256": file_sha256(diagnostic_path),
+        "source_stage4_path": str(stage4_path),
+        "source_stage4_sha256": file_sha256(stage4_path),
+        "reference_partial_success_artifact_path": str(artifact_path),
+        "reference_partial_success_artifact_sha256": file_sha256(artifact_path),
+        "reference_partial_success_artifact_id": partial[
+            "partial_success_artifact_id"
+        ],
+        "reference_state_thermochemistry_path": str(source_state_json),
+        "reference_state_thermochemistry_sha256": file_sha256(source_state_json),
+        "reference_frequency_npz_path": str(frequency_npz),
+        "reference_frequency_npz_sha256": file_sha256(frequency_npz),
+    }
+
+
+def _persist_cross_state_partial_observation(
+    *,
+    failed_result: Mapping[str, Any],
+    failed_stage5_path: Path,
+    selected: Mapping[int, Path],
+    job: WorkflowJob,
+    direction: str,
+    protocol: Protocol,
+    ledger: FrequencyCorrectionLedger,
+    root_sign: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Durably record Stage-5 progress before control returns to the tree."""
+
+    if ledger.state_path is None or ledger.session_id is None:
+        return None
+    trusted_root = ledger.state_path.parents[2]
+    binding = _authenticated_reference_partial_success(
+        failed_result=failed_result,
+        failed_stage5_path=failed_stage5_path,
+        selected=selected,
+        job=job,
+        source_direction=direction,
+        protocol=protocol,
+        trusted_job_root=trusted_root,
+    )
+    if binding is None:
+        return None
+    score, model = _reference_partial_candidate_score(
+        binding,
+        stage2_path=Path(selected[2]),
+        thermal_model=protocol.thermal_model,
+    )
+    sign = root_sign
+    if sign not in {"plus", "minus"}:
+        stage1 = _safe_load(Path(selected[1]))
+        start = stage1.get("geometry_optimization_start")
+        sign = start.get("selected_sign") if isinstance(start, Mapping) else None
+    if sign not in {"plus", "minus"}:
+        return None
+    record = {
+        "root_sign": sign,
+        "score_hartree": score,
+        "thermal_model": model,
+        "stage_result_paths": {
+            str(number): str(Path(selected[number]).expanduser().resolve())
+            for number in (1, 2, 4, 5)
+        },
+        "stage_result_sha256": {
+            str(number): file_sha256(Path(selected[number]))
+            for number in (1, 2, 4, 5)
+        },
+        "partial_binding": binding,
+    }
+    observation_id = _json_identity_sha256(record)
+    session = _safe_load(ledger.state_path)
+    if (
+        session.get("schema_version") != 1
+        or session.get("status") != "running"
+        or session.get("frequency_recovery_session_id") != ledger.session_id
+        or session.get("state_label") != "reference_q"
+    ):
+        return None
+    raw = session.get("observed_cross_state_reference_partials")
+    observations = dict(raw) if isinstance(raw, Mapping) else {}
+    observations[observation_id] = record
+    _atomic_json(
+        ledger.state_path,
+        {
+            **dict(session),
+            "observed_cross_state_reference_partials": observations,
+            "updated_at": time.time(),
+        },
+    )
+    return record
+
+
+def _validated_cross_state_partial_observations(
+    session: Mapping[str, Any],
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    protocol: Protocol,
+) -> List[Tuple[Any, ...]]:
+    raw = session.get("observed_cross_state_reference_partials")
+    if not isinstance(raw, Mapping):
+        return []
+    direction = session.get("direction")
+    if direction not in SUPPORTED_REDOX_DIRECTIONS:
+        return []
+    validated: List[Tuple[Any, ...]] = []
+    for observation_id, record in raw.items():
+        if not isinstance(record, Mapping) or _json_identity_sha256(record) != observation_id:
+            raise RuntimeError("durable cross-state partial observation identity mismatch")
+        root_sign = record.get("root_sign")
+        raw_paths = record.get("stage_result_paths")
+        raw_hashes = record.get("stage_result_sha256")
+        if (
+            root_sign not in {"plus", "minus"}
+            or not isinstance(raw_paths, Mapping)
+            or not isinstance(raw_hashes, Mapping)
+        ):
+            raise RuntimeError("durable cross-state partial observation is malformed")
+        selected: Dict[int, Path] = {}
+        for number in (1, 2, 4, 5):
+            path = _trusted_hashed_path(
+                raw_paths.get(str(number)),
+                raw_hashes.get(str(number)),
+                trusted_root=job_root,
+            )
+            if path is None:
+                raise RuntimeError("durable cross-state partial artifact changed")
+            selected[number] = path
+        binding = _authenticated_reference_partial_success(
+            failed_result=_safe_load(selected[5]),
+            failed_stage5_path=selected[5],
+            selected=selected,
+            job=job,
+            source_direction=str(direction),
+            protocol=protocol,
+            trusted_job_root=job_root,
+        )
+        if binding is None or binding != record.get("partial_binding"):
+            raise RuntimeError("durable cross-state partial proof no longer authenticates")
+        score, model = _reference_partial_candidate_score(
+            binding,
+            stage2_path=selected[2],
+            thermal_model=protocol.thermal_model,
+        )
+        if score != record.get("score_hartree") or model != record.get("thermal_model"):
+            raise RuntimeError("durable cross-state partial score changed")
+        validated.append(
+            (score, model, str(root_sign), selected, dict(binding), {})
+        )
+    return validated
+
+
+def _outstanding_expected_root_signs(
+    session: Mapping[str, Any],
+    *,
+    observed_root_signs: set[str],
+    inflight_plans: Sequence[Mapping[str, Any]],
+    legacy_policy: bool,
+) -> set[str]:
+    raw_expected = session.get("expected_root_signs")
+    if raw_expected is None:
+        # Current reference sessions created before this field was added still
+        # owe both orientations.  Legacy displacement-only sessions keep their
+        # historical terminal/exact-migration semantics.
+        expected = (
+            {"plus", "minus"}
+            if not legacy_policy and session.get("state_label") == "reference_q"
+            else {str(item.get("root_sign")) for item in inflight_plans}
+        )
+    elif (
+        isinstance(raw_expected, list)
+        and len(raw_expected) == 2
+        and set(raw_expected) == {"plus", "minus"}
+    ):
+        expected = {"plus", "minus"}
+    else:
+        raise RuntimeError("durable expected root-sign contract is corrupt")
+    raw_outcomes = session.get("sign_outcomes")
+    terminal = (
+        {
+            str(sign)
+            for sign, outcome in raw_outcomes.items()
+            if sign in {"plus", "minus"}
+            and isinstance(outcome, Mapping)
+            and outcome.get("status")
+            in {
+                "success",
+                "failed",
+                "dry_run",
+                "success_reference_state_only",
+            }
+        }
+        if isinstance(raw_outcomes, Mapping)
+        else set()
+    )
+    return expected - (observed_root_signs | terminal)
+
+
+def _persist_frequency_branch_plan(
+    *,
+    session_path: Path,
+    session_id: str,
+    round_index: int,
+    root_sign: str,
+    local_sign: str,
+    branch_root: Path,
+    diagnostic_path: Path,
+    seed_path: Path,
+    parent_snapshot: Path,
+) -> None:
+    record = {
+        "frequency_recovery_session_id": session_id,
+        "round_index": round_index,
+        "root_sign": root_sign,
+        "local_sign": local_sign,
+        "branch_root": str(branch_root.expanduser().resolve()),
+        "diagnostic_path": str(diagnostic_path.expanduser().resolve()),
+        "diagnostic_sha256": file_sha256(diagnostic_path),
+        "seed_path": str(seed_path.expanduser().resolve()),
+        "seed_sha256": file_sha256(seed_path),
+        "parent_snapshot_path": str(parent_snapshot.expanduser().resolve()),
+        "parent_snapshot_sha256": file_sha256(parent_snapshot),
+    }
+    plan_id = _json_identity_sha256(record)
+    session = _safe_load(session_path)
+    if (
+        session.get("status") != "running"
+        or session.get("frequency_recovery_session_id") != session_id
+    ):
+        raise RuntimeError("frequency branch plan has no live durable session")
+    raw = session.get("inflight_frequency_branch_plans")
+    plans = dict(raw) if isinstance(raw, Mapping) else {}
+    existing = plans.get(plan_id)
+    if existing is not None and existing != record:
+        raise RuntimeError("frequency branch plan identity collision")
+    plans[plan_id] = record
+    _atomic_json(
+        session_path,
+        {
+            **dict(session),
+            "inflight_frequency_branch_plans": plans,
+            "updated_at": time.time(),
+        },
+    )
+
+
+def _validated_inflight_frequency_branch_plans(
+    session: Mapping[str, Any],
+    *,
+    job_root: Path,
+) -> List[Mapping[str, Any]]:
+    raw = session.get("inflight_frequency_branch_plans")
+    if not isinstance(raw, Mapping):
+        return []
+    validated: List[Mapping[str, Any]] = []
+    trusted_root = job_root.expanduser().resolve()
+    for plan_id, record in raw.items():
+        if not isinstance(record, Mapping) or _json_identity_sha256(record) != plan_id:
+            raise RuntimeError("durable frequency branch plan identity mismatch")
+        if record.get("frequency_recovery_session_id") != session.get(
+            "frequency_recovery_session_id"
+        ):
+            raise RuntimeError("durable frequency branch plan session mismatch")
+        branch_root = Path(str(record.get("branch_root") or "")).expanduser().resolve()
+        try:
+            branch_root.relative_to(trusted_root)
+        except ValueError as exc:
+            raise RuntimeError("durable frequency branch escaped the job root") from exc
+        for prefix in ("diagnostic", "seed", "parent_snapshot"):
+            if _trusted_hashed_path(
+                record.get(f"{prefix}_path"),
+                record.get(f"{prefix}_sha256"),
+                trusted_root=trusted_root,
+            ) is None:
+                raise RuntimeError("durable frequency branch input changed")
+        validated.append(record)
+    return validated
+
+
+def _pending_common_reference_proof(
+    *,
+    job: WorkflowJob,
+    source_direction: str,
+    selected: Mapping[int, Path],
+    partial_binding: Mapping[str, Any],
+    reference_safety: Mapping[str, Any],
+    protocol: Protocol,
+) -> Dict[str, Any]:
+    exact_recoveries = reference_safety.get("exact_hessian_recoveries")
+    stage1_exact = (
+        dict(exact_recoveries["1"])
+        if isinstance(exact_recoveries, Mapping)
+        and isinstance(exact_recoveries.get("1"), Mapping)
+        else None
+    )
+    identity = {
+        "policy_version": PENDING_COMMON_REFERENCE_POLICY_VERSION,
+        "tag": job.tag,
+        "source_direction": source_direction,
+        "state_label": "reference_q",
+        "protocol_identity": protocol.identity(),
+        "stage_result_paths": {
+            str(number): str(Path(selected[number]).expanduser().resolve())
+            for number in (1, 2)
+        },
+        "stage_result_sha256": {
+            str(number): file_sha256(Path(selected[number])) for number in (1, 2)
+        },
+        "stage1_exact_hessian_recovery": stage1_exact,
+        "target_failure_and_reference_success": dict(partial_binding),
+    }
+    return {**identity, "proof_sha256": _json_identity_sha256(identity)}
+
+
+def _full_reference_source_selected_paths(
+    payload: Mapping[str, Any],
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    direction: str,
+    protocol: Protocol,
+) -> Optional[Dict[int, Path]]:
+    """Authenticate a complete reference-recovery source pointer in memory."""
+
+    if (
+        direction not in SUPPORTED_REDOX_DIRECTIONS
+        or payload.get("schema_version") != 1
+        or payload.get("status") != "selected_frequency_recovery"
+        or payload.get("tag") != job.tag
+        or payload.get("direction") != direction
+        or payload.get("state_label") != "reference_q"
+        or payload.get("minimum_validated") is not True
+        or not isinstance(payload.get("frequency_recovery_session_id"), str)
+    ):
+        return None
+    raw_paths = payload.get("stage_result_paths")
+    raw_hashes = payload.get("stage_result_sha256")
+    if not isinstance(raw_paths, Mapping) or not isinstance(raw_hashes, Mapping):
+        return None
+    canonical = _canonical_paths(job_root, job.tag, direction)
+    selected = dict(canonical)
+    trusted_root = job_root.expanduser().resolve()
+    for number in (1, 2, 4, 5):
+        path = _trusted_hashed_path(
+            raw_paths.get(str(number)),
+            raw_hashes.get(str(number)),
+            trusted_root=trusted_root,
+        )
+        if path is None or path.name != canonical[number].name:
+            return None
+        selected[number] = path
+    for number in (1, 2, 4, 5):
+        request = _stage_request(
+            job=job,
+            job_root=job_root,
+            paths=selected,
+            stage=number,
+            direction=direction,
+            protocol=protocol,
+        )
+        if not _is_current(request, job, selected, protocol):
+            return None
+    if not _top_level_exact_hessian_proof_valid(
+        payload,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+    ) or not _exact_hessian_recoveries_valid(
+        payload,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+    ):
+        return None
+    return selected
+
+
+def _full_common_reference_proof(
+    *,
+    job: WorkflowJob,
+    source_direction: str,
+    selected: Mapping[int, Path],
+    source_payload: Mapping[str, Any],
+    protocol: Protocol,
+) -> Dict[str, Any]:
+    # Match the exact JSON form that the atomic writer will make durable.  Retry
+    # decisions may contain the engine's immutable FrozenDict wrapper.
+    source_copy = json.loads(json.dumps(source_payload, default=_json_default))
+    identity = {
+        "policy_version": PENDING_COMMON_REFERENCE_POLICY_VERSION,
+        "proof_kind": "full_source_stage5_success",
+        "tag": job.tag,
+        "source_direction": source_direction,
+        "state_label": "reference_q",
+        "protocol_identity": protocol.identity(),
+        "stage_result_paths": {
+            str(number): str(Path(selected[number]).expanduser().resolve())
+            for number in (1, 2)
+        },
+        "stage_result_sha256": {
+            str(number): file_sha256(Path(selected[number])) for number in (1, 2)
+        },
+        "source_full_pointer_payload": source_copy,
+        "source_full_pointer_payload_sha256": _json_identity_sha256(source_copy),
+    }
+    return {**identity, "proof_sha256": _json_identity_sha256(identity)}
+
+
+def _pending_common_reference_proof_valid(
+    payload: Mapping[str, Any],
+    *,
+    selected: Mapping[int, Path],
+    job_root: Path,
+    job: WorkflowJob,
+    protocol: Protocol,
+) -> bool:
+    proof = payload.get("pending_common_reference_proof")
+    if not isinstance(proof, Mapping):
+        return False
+    source_direction = proof.get("source_direction")
+    if source_direction not in {"reduction", "oxidation"}:
+        return False
+    if proof.get("proof_kind") == "full_source_stage5_success":
+        source_payload = proof.get("source_full_pointer_payload")
+        if (
+            not isinstance(source_payload, Mapping)
+            or proof.get("source_full_pointer_payload_sha256")
+            != _json_identity_sha256(source_payload)
+        ):
+            return False
+        source_selected = _full_reference_source_selected_paths(
+            source_payload,
+            job_root=job_root,
+            job=job,
+            direction=str(source_direction),
+            protocol=protocol,
+        )
+        if source_selected is None or any(
+            Path(selected[number]).expanduser().resolve()
+            != source_selected[number].expanduser().resolve()
+            for number in (1, 2)
+        ):
+            return False
+        expected = _full_common_reference_proof(
+            job=job,
+            source_direction=str(source_direction),
+            selected=source_selected,
+            source_payload=source_payload,
+            protocol=protocol,
+        )
+        return dict(proof) == expected
+    raw_binding = proof.get("target_failure_and_reference_success")
+    if not isinstance(raw_binding, Mapping):
+        return False
+    failed_path = _trusted_hashed_path(
+        raw_binding.get("failed_stage5_path"),
+        raw_binding.get("failed_stage5_sha256"),
+        trusted_root=job_root,
+    )
+    if failed_path is None:
+        return False
+    source_stage4 = _trusted_hashed_path(
+        raw_binding.get("source_stage4_path"),
+        raw_binding.get("source_stage4_sha256"),
+        trusted_root=job_root,
+    )
+    if source_stage4 is None:
+        return False
+    source_selected = dict(selected)
+    source_selected[4] = source_stage4
+    authenticated = _authenticated_reference_partial_success(
+        failed_result=_safe_load(failed_path),
+        failed_stage5_path=failed_path,
+        selected=source_selected,
+        job=job,
+        source_direction=str(source_direction),
+        protocol=protocol,
+        trusted_job_root=job_root,
+    )
+    if authenticated is None or dict(raw_binding) != authenticated:
+        return False
+    reference_safety = _frequency_pointer_safety(payload)
+    expected = _pending_common_reference_proof(
+        job=job,
+        source_direction=str(source_direction),
+        selected=selected,
+        partial_binding=authenticated,
+        reference_safety=reference_safety,
+        protocol=protocol,
+    )
+    return dict(proof) == expected
+
+
+def _pending_common_reference_payload_valid(
+    payload: Mapping[str, Any],
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    direction: str,
+    protocol: Protocol,
+) -> bool:
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("status") != "selected_frequency_recovery"
+        or payload.get("tag") != job.tag
+        or payload.get("direction") != direction
+        or payload.get("selection_policy")
+        != "new_common_reference_pending_direction_recompute"
+        or payload.get("state_label") != "reference_q"
+        or payload.get("pending_common_reference_policy_version")
+        != PENDING_COMMON_REFERENCE_POLICY_VERSION
+    ):
+        return False
+    raw_paths = payload.get("stage_result_paths")
+    raw_hashes = payload.get("stage_result_sha256")
+    if not isinstance(raw_paths, Mapping) or not isinstance(raw_hashes, Mapping):
+        return False
+    selected = _canonical_paths(job_root, job.tag, direction)
+    trusted_root = job_root.expanduser().resolve()
+    for number in (1, 2):
+        path = _trusted_hashed_path(
+            raw_paths.get(str(number)),
+            raw_hashes.get(str(number)),
+            trusted_root=trusted_root,
+        )
+        if path is None or path.name != selected[number].name:
+            return False
+        selected[number] = path
+    for number in (1, 2):
+        request = _stage_request(
+            job=job,
+            job_root=job_root,
+            paths=selected,
+            stage=number,
+            direction=direction,
+            protocol=protocol,
+        )
+        if not _is_current(request, job, selected, protocol):
+            return False
+    return bool(
+        _top_level_exact_hessian_proof_valid(
+            payload,
+            selected=selected,
+            job_root=job_root,
+            job=job,
+            direction=direction,
+            protocol=protocol,
+            allowed_stages=(1,),
+        )
+        and _exact_hessian_recoveries_valid(
+            payload,
+            selected=selected,
+            job_root=job_root,
+            job=job,
+            direction=direction,
+            protocol=protocol,
+        )
+        and _pending_common_reference_proof_valid(
+            payload,
+            selected=selected,
+            job_root=job_root,
+            job=job,
+            protocol=protocol,
+        )
+    )
+
+
+def _pending_common_reference_pointer_payloads(
+    *,
+    job: WorkflowJob,
+    job_root: Path,
+    source_direction: str,
+    selected: Mapping[int, Path],
+    session_id: str,
+    source_attempt_id: Any,
+    action_id: Any,
+    partial_binding: Mapping[str, Any],
+    reference_safety: Mapping[str, Any],
+    protocol: Protocol,
+) -> Dict[str, Dict[str, Any]]:
+    proof = _pending_common_reference_proof(
+        job=job,
+        source_direction=source_direction,
+        selected=selected,
+        partial_binding=partial_binding,
+        reference_safety=reference_safety,
+        protocol=protocol,
+    )
+    payloads: Dict[str, Dict[str, Any]] = {}
+    for direction in SUPPORTED_REDOX_DIRECTIONS:
+        payloads[direction] = {
+            **_frequency_pointer_safety(reference_safety),
+            "schema_version": 1,
+            "status": "selected_frequency_recovery",
+            "tag": job.tag,
+            "direction": direction,
+            "selection_policy": "new_common_reference_pending_direction_recompute",
+            "state_label": "reference_q",
+            "frequency_recovery_session_id": session_id,
+            "frequency_recovery_source_attempt_id": source_attempt_id,
+            "frequency_recovery_action_id": action_id,
+            "minimum_validated": True,
+            "minimum_validation_scope": (
+                "reference_q_harmonic_local_minimum_only; "
+                "target_state_frequency_recovery_pending"
+            ),
+            "pending_common_reference_policy_version": (
+                PENDING_COMMON_REFERENCE_POLICY_VERSION
+            ),
+            "pending_common_reference_source_direction": source_direction,
+            "pending_common_reference_proof": proof,
+            "stage_result_paths": {
+                str(number): str(Path(selected[number]).expanduser().resolve())
+                for number in (1, 2)
+            },
+            "stage_result_sha256": {
+                str(number): file_sha256(Path(selected[number]))
+                for number in (1, 2)
+            },
+        }
+    return payloads
+
+
+def _full_common_reference_pointer_payloads(
+    *,
+    job: WorkflowJob,
+    job_root: Path,
+    source_direction: str,
+    selected: Mapping[int, Path],
+    source_payload: Mapping[str, Any],
+    protocol: Protocol,
+) -> Dict[str, Dict[str, Any]]:
+    authenticated_source = _full_reference_source_selected_paths(
+        source_payload,
+        job_root=job_root,
+        job=job,
+        direction=source_direction,
+        protocol=protocol,
+    )
+    if authenticated_source is None or any(
+        authenticated_source[number] != Path(selected[number]).expanduser().resolve()
+        for number in (1, 2, 4, 5)
+    ):
+        raise RuntimeError("full common-reference source payload is unauthenticated")
+    proof = _full_common_reference_proof(
+        job=job,
+        source_direction=source_direction,
+        selected=authenticated_source,
+        source_payload=source_payload,
+        protocol=protocol,
+    )
+    payloads: Dict[str, Dict[str, Any]] = {}
+    for direction in SUPPORTED_REDOX_DIRECTIONS:
+        if direction == source_direction:
+            payloads[direction] = dict(source_payload)
+            continue
+        canonical = _canonical_paths(job_root, job.tag, direction)
+        payloads[direction] = {
+            **_frequency_pointer_safety(source_payload),
+            "schema_version": 1,
+            "status": "selected_frequency_recovery",
+            "tag": job.tag,
+            "direction": direction,
+            "selection_policy": "new_common_reference_pending_direction_recompute",
+            "state_label": "reference_q",
+            "frequency_recovery_session_id": source_payload.get(
+                "frequency_recovery_session_id"
+            ),
+            "frequency_recovery_source_attempt_id": source_payload.get(
+                "frequency_recovery_source_attempt_id"
+            ),
+            "frequency_recovery_action_id": source_payload.get(
+                "frequency_recovery_action_id"
+            ),
+            "minimum_validated": True,
+            "minimum_validation_scope": (
+                "reference_q_harmonic_local_minimum_only; "
+                "direction_specific_stage4_stage5_recompute_pending"
+            ),
+            "pending_common_reference_policy_version": (
+                PENDING_COMMON_REFERENCE_POLICY_VERSION
+            ),
+            "pending_common_reference_source_direction": source_direction,
+            "pending_common_reference_proof": proof,
+            "downstream_stage_result_policy": "canonical_recompute",
+            "canonical_downstream_stage_result_paths": {
+                str(number): str(canonical[number]) for number in (4, 5)
+            },
+            "stage_result_paths": {
+                str(number): str(authenticated_source[number])
+                for number in (1, 2)
+            },
+            "stage_result_sha256": {
+                str(number): file_sha256(authenticated_source[number])
+                for number in (1, 2)
+            },
+        }
+    return payloads
+
+
+def _common_reference_publication_payloads_valid(
+    session: Mapping[str, Any],
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    protocol: Protocol,
+) -> bool:
+    raw_payloads = session.get("pending_common_reference_pointer_payloads")
+    if not isinstance(raw_payloads, Mapping) or set(raw_payloads) != set(
+        SUPPORTED_REDOX_DIRECTIONS
+    ):
+        return False
+    kind = session.get("common_reference_publication_kind")
+    if kind is None:
+        # Backward compatibility for already-durable partial-reference intents.
+        kind = "partial_reference_only"
+    source_direction = session.get("common_reference_publication_source_direction")
+    if source_direction is None:
+        source_direction = session.get("direction")
+    if source_direction not in SUPPORTED_REDOX_DIRECTIONS:
+        return False
+    for direction in SUPPORTED_REDOX_DIRECTIONS:
+        payload = raw_payloads.get(direction)
+        if not isinstance(payload, Mapping):
+            return False
+        if kind == "full_source_success" and direction == source_direction:
+            if _full_reference_source_selected_paths(
+                payload,
+                job_root=job_root,
+                job=job,
+                direction=direction,
+                protocol=protocol,
+            ) is None:
+                return False
+        elif kind in {"partial_reference_only", "full_source_success"}:
+            if not _pending_common_reference_payload_valid(
+                payload,
+                job_root=job_root,
+                job=job,
+                direction=direction,
+                protocol=protocol,
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
+def _publish_pending_common_reference(
+    *,
+    job: WorkflowJob,
+    job_root: Path,
+    source_direction: str,
+    selected: Mapping[int, Path],
+    session_path: Path,
+    session_id: str,
+    partial_binding: Mapping[str, Any],
+    reference_safety: Mapping[str, Any],
+    protocol: Protocol,
+    session_updates: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Crash-safely publish one common reference to every job direction."""
+
+    current = _safe_load(session_path)
+    payloads = _pending_common_reference_pointer_payloads(
+        job=job,
+        job_root=job_root,
+        source_direction=source_direction,
+        selected=selected,
+        session_id=session_id,
+        source_attempt_id=current.get("source_attempt_id"),
+        action_id=current.get("action_id"),
+        partial_binding=partial_binding,
+        reference_safety=reference_safety,
+        protocol=protocol,
+    )
+    if not all(
+        _pending_common_reference_payload_valid(
+            payload,
+            job_root=job_root,
+            job=job,
+            direction=direction,
+            protocol=protocol,
+        )
+        for direction, payload in payloads.items()
+    ):
+        raise RuntimeError("refusing to publish an unauthenticated pending reference")
+    durable_payloads = {
+        direction: dict(payload) for direction, payload in payloads.items()
+    }
+    _atomic_json(
+        session_path,
+        {
+            **dict(current),
+            **dict(session_updates or {}),
+            "status": "pending_pointer_publication",
+            "common_reference_publication_kind": "partial_reference_only",
+            "common_reference_publication_source_direction": source_direction,
+            "common_reference_publication_final_status": (
+                "pending_target_frequency_recovery"
+            ),
+            "pending_common_reference_policy_version": (
+                PENDING_COMMON_REFERENCE_POLICY_VERSION
+            ),
+            "pending_common_reference_pointer_payloads": durable_payloads,
+            "pending_common_reference_proof": next(iter(payloads.values()))[
+                "pending_common_reference_proof"
+            ],
+            "updated_at": time.time(),
+        },
+    )
+    for direction, payload in payloads.items():
+        pointer = job_root / "pipeline" / f"active_paths.{direction}.json"
+        existing = _safe_load(pointer)
+        if existing != payload:
+            _atomic_json(pointer, payload)
+    current = _safe_load(session_path)
+    _atomic_json(
+        session_path,
+        {
+            **dict(current),
+            "status": "pending_target_frequency_recovery",
+            "pending_pointer_publication_complete": True,
+            "completed_at": time.time(),
+        },
+    )
+
+
+def _publish_full_common_reference(
+    *,
+    job: WorkflowJob,
+    job_root: Path,
+    source_direction: str,
+    selected: Mapping[int, Path],
+    source_payload: Mapping[str, Any],
+    session_path: Path,
+    session_id: str,
+    protocol: Protocol,
+    session_updates: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Publish a complete source direction and pending peers via one intent."""
+
+    current = _safe_load(session_path)
+    if current.get("frequency_recovery_session_id") != session_id:
+        raise RuntimeError("full common-reference publication session mismatch")
+    payloads = _full_common_reference_pointer_payloads(
+        job=job,
+        job_root=job_root,
+        source_direction=source_direction,
+        selected=selected,
+        source_payload=source_payload,
+        protocol=protocol,
+    )
+    intent = {
+        **dict(current),
+        **dict(session_updates or {}),
+        "status": "pending_pointer_publication",
+        "common_reference_publication_kind": "full_source_success",
+        "common_reference_publication_source_direction": source_direction,
+        "common_reference_publication_final_status": "success",
+        "pending_common_reference_policy_version": (
+            PENDING_COMMON_REFERENCE_POLICY_VERSION
+        ),
+        "pending_common_reference_pointer_payloads": {
+            direction: dict(payload) for direction, payload in payloads.items()
+        },
+        "updated_at": time.time(),
+    }
+    if not _common_reference_publication_payloads_valid(
+        intent,
+        job_root=job_root,
+        job=job,
+        protocol=protocol,
+    ):
+        raise RuntimeError("refusing unauthenticated full-reference publication")
+    # This intent is the transaction record.  It must be durable before the
+    # source pointer becomes visible, because the two pointer replaces cannot
+    # themselves be one filesystem atomic operation.
+    _atomic_json(session_path, intent)
+    ordered_directions = (source_direction,) + tuple(
+        item for item in SUPPORTED_REDOX_DIRECTIONS if item != source_direction
+    )
+    for direction in ordered_directions:
+        pointer = job_root / "pipeline" / f"active_paths.{direction}.json"
+        if _safe_load(pointer) != payloads[direction]:
+            _atomic_json(pointer, payloads[direction])
+    durable = _safe_load(session_path)
+    _atomic_json(
+        session_path,
+        {
+            **dict(durable),
+            "status": "success",
+            "pending_pointer_publication_complete": True,
+            "stage_result_paths": dict(source_payload["stage_result_paths"]),
+            "stage_result_sha256": dict(source_payload["stage_result_sha256"]),
+            "completed_at": time.time(),
+        },
+    )
+
+
+def _reconcile_pending_common_reference_session(
+    *,
+    session_path: Path,
+    session: Mapping[str, Any],
+    job_root: Path,
+    job: WorkflowJob,
+    protocol: Protocol,
+) -> bool:
+    """Finish either side of the session/pointer atomicity boundary."""
+
+    if session.get("pending_common_reference_policy_version") != (
+        PENDING_COMMON_REFERENCE_POLICY_VERSION
+    ):
+        return False
+    if not _common_reference_publication_payloads_valid(
+        session,
+        job_root=job_root,
+        job=job,
+        protocol=protocol,
+    ):
+        return False
+    raw_payloads = session.get("pending_common_reference_pointer_payloads")
+    assert isinstance(raw_payloads, Mapping)
+    payloads: Dict[str, Mapping[str, Any]] = {}
+    for direction in SUPPORTED_REDOX_DIRECTIONS:
+        payload = raw_payloads.get(direction)
+        if not isinstance(payload, Mapping):
+            return False
+        payloads[direction] = payload
+    for direction, payload in payloads.items():
+        pointer = job_root / "pipeline" / f"active_paths.{direction}.json"
+        if _safe_load(pointer) != payload:
+            _atomic_json(pointer, payload)
+    current = _safe_load(session_path)
+    final_status = session.get("common_reference_publication_final_status")
+    if final_status is None:
+        final_status = "pending_target_frequency_recovery"
+    if final_status not in {"success", "pending_target_frequency_recovery"}:
+        return False
+    source_direction = session.get("common_reference_publication_source_direction")
+    if source_direction is None:
+        source_direction = session.get("direction")
+    source_payload = payloads.get(str(source_direction), {})
+    _atomic_json(
+        session_path,
+        {
+            **dict(current),
+            "status": final_status,
+            "pending_pointer_publication_complete": True,
+            "reconciled_pending_pointer_publication": True,
+            **(
+                {
+                    "stage_result_paths": dict(
+                        source_payload.get("stage_result_paths", {})
+                    ),
+                    "stage_result_sha256": dict(
+                        source_payload.get("stage_result_sha256", {})
+                    ),
+                }
+                if final_status == "success"
+                else {}
+            ),
+            "completed_at": current.get("completed_at") or time.time(),
+        },
+    )
+    return True
+
+
+def _reconcile_interrupted_pending_publications(
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    protocol: Protocol,
+) -> None:
+    """Complete job-wide pending publication before normal FORCE=0 planning."""
+
+    session_root = job_root / "pipeline" / "frequency_recovery_sessions"
+    if not session_root.is_dir():
+        return
+    live = [
+        (session_path, _safe_load(session_path))
+        for session_path in sorted(session_root.glob("session_*.json"))
+    ]
+    live = [item for item in live if item[1].get("status") == "pending_pointer_publication"]
+    if len(live) > 1:
+        raise RuntimeError(
+            "multiple live pending common-reference publications exist; "
+            "refusing filename-order replay"
+        )
+    for session_path, session in live:
+        if (
+            session.get("tag") != job.tag
+            or session.get("direction") not in SUPPORTED_REDOX_DIRECTIONS
+            or not _reconcile_pending_common_reference_session(
+                session_path=session_path,
+                session=session,
+                job_root=job_root,
+                job=job,
+                protocol=protocol,
+            )
+        ):
+            raise RuntimeError(
+                "interrupted pending common-reference publication is corrupt; "
+                "refusing normal FORCE=0 planning"
+            )
+
+
+def _supersede_pending_common_reference_sessions(
+    *,
+    job_root: Path,
+    job: WorkflowJob,
+    run_id: str,
+) -> None:
+    """Prevent a later FORCE=0 from resurrecting a pre-FORCE=1 lineage."""
+
+    session_root = job_root / "pipeline" / "frequency_recovery_sessions"
+    if not session_root.is_dir():
+        return
+    for session_path in sorted(session_root.glob("session_*.json")):
+        session = _safe_load(session_path)
+        if (
+            session.get("tag") != job.tag
+            or session.get("status")
+            not in {
+                "running",
+                "pending_pointer_publication",
+                "pending_target_frequency_recovery",
+            }
+        ):
+            continue
+        _atomic_json(
+            session_path,
+            {
+                **dict(session),
+                "status": "superseded_by_force_1",
+                "superseded_by_run_id": run_id,
+                "superseded_at": time.time(),
+            },
+        )
+
+
 def _frequency_candidate_score(
     result: Mapping[str, Any],
     *,
@@ -3254,11 +5193,1377 @@ def _frequency_candidate_score(
     )
 
 
+def _reference_partial_candidate_score(
+    binding: Mapping[str, Any],
+    *,
+    stage2_path: Path,
+    thermal_model: str,
+) -> Tuple[float, str]:
+    source = _safe_load(Path(str(binding["reference_state_thermochemistry_path"])))
+    stage2 = _safe_load(stage2_path)
+    corrections = source.get("thermal_corrections_g_minus_e_hartree")
+    electronic = stage2.get("reference_energy_hartree")
+    if not isinstance(corrections, Mapping) or electronic is None:
+        raise RuntimeError("Reference partial success lacks selectable Gibbs components")
+    models = ("qrrho", "rrho") if thermal_model == "both" else (thermal_model,)
+    for model in models:
+        value = corrections.get(model)
+        if value is None:
+            continue
+        score = float(electronic) + float(value)
+        if math.isfinite(score):
+            return score, model
+    raise RuntimeError("Reference partial success lacks the requested finite thermal model")
+
+
 def _snapshot_parent(path: Path, root: Path, label: str) -> Path:
     target = root / f"{label}.parent.json"
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(path, target)
+    source_sha = file_sha256(path)
+    if target.is_file():
+        if file_sha256(target) != source_sha:
+            raise RuntimeError("immutable frequency-recovery parent snapshot changed")
+        return target
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    shutil.copy2(path, temporary)
+    try:
+        if file_sha256(temporary) != source_sha:
+            raise RuntimeError("frequency-recovery parent changed during snapshot")
+        os.replace(temporary, target)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return target
+
+
+def _affected_frequency_stage(state_label: str, direction: str) -> int:
+    target = (
+        "reduction_q_minus_1"
+        if direction == "reduction"
+        else "oxidation_q_plus_1"
+    )
+    if state_label == "reference_q":
+        return 1
+    if state_label == target:
+        return 4
+    raise RuntimeError(f"Unsupported frequency recovery state label: {state_label!r}")
+
+
+def _exact_hessian_budget_basis(
+    *,
+    protocol: Protocol,
+    retry_policy: RetryPolicy,
+    correction_snapshot: Mapping[str, Any],
+    displacement_used: int,
+) -> Dict[str, int]:
+    """Compute the separately bounded phase-2 allowance without free retries."""
+
+    def count(key: str) -> int:
+        value = correction_snapshot.get(key, 0)
+        return (
+            int(value)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            else 0
+        )
+
+    handler_before = count("handler_used_before_action")
+    total_before = count("total_used_before_action")
+    handler_remaining = max(
+        0,
+        int(retry_policy.handler_budgets.get("FrequencyFlatteningHandler", 0))
+        - handler_before
+        - int(displacement_used),
+    )
+    total_remaining = max(
+        0,
+        int(retry_policy.max_total_corrections)
+        - total_before
+        - int(displacement_used),
+    )
+    exact_action_limit = max(
+        0,
+        int(
+            retry_policy.action_budgets.get(
+                "FrequencyFlatteningHandler:frequency_flatten_with_exact_hessian",
+                1,
+            )
+        ),
+    )
+    limit = min(
+        int(protocol.frequency_exact_hessian_max),
+        exact_action_limit,
+        handler_remaining,
+        total_remaining,
+    )
+    return {
+        "protocol_limit": int(protocol.frequency_exact_hessian_max),
+        "exact_action_limit": exact_action_limit,
+        "handler_used_before_tree": handler_before,
+        "handler_remaining_after_displacement": handler_remaining,
+        "total_used_before_tree": total_before,
+        "total_remaining_after_displacement": total_remaining,
+        "displacement_corrections_charged": int(displacement_used),
+        "effective_limit": max(0, limit),
+    }
+
+
+def _frequency_endpoint_from_failure(
+    *,
+    job: WorkflowJob,
+    trusted_job_root: Path,
+    direction: str,
+    branch_paths: Mapping[int, Path],
+    failed_result: Mapping[str, Any],
+    allow_legacy_stage5_provenance: bool = False,
+) -> Optional[FrequencyEscalationEndpoint]:
+    """Authenticate a terminal nonminimum and select one nonzero CalcFC seed."""
+
+    try:
+        state_label, seed_records, diagnostic_path = _frequency_seeds(failed_result)
+        affected_stage = _affected_frequency_stage(state_label, direction)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    trusted_root = trusted_job_root.expanduser().resolve()
+    parent_path = Path(branch_paths[affected_stage]).expanduser().resolve()
+    try:
+        diagnostic_path.relative_to(trusted_root)
+        parent_path.relative_to(trusted_root)
+    except ValueError:
+        return None
+    parent = _safe_load(parent_path)
+    diagnostic = _safe_load(diagnostic_path)
+    stage5_path = Path(branch_paths[5]).expanduser().resolve()
+    stage5_result = _safe_load(stage5_path)
+    stage5_error = stage5_result.get("error")
+    stage5_frequency = (
+        stage5_error.get("imaginary_frequency")
+        if isinstance(stage5_error, Mapping)
+        else None
+    )
+    geometry_key = "geometry_sha256" if affected_stage == 1 else "relaxed_geometry_sha256"
+    method_key = (
+        "method_signature"
+        if affected_stage == 1
+        else "geometry_optimization_method_signature"
+    )
+    if (
+        parent.get("status") != "success"
+        or parent.get("stage") != STAGE_NAME[affected_stage]
+        or parent.get("tag") != job.tag
+        or diagnostic.get("tag") != job.tag
+        or diagnostic.get("state_label") != state_label
+        or diagnostic.get("geometry_sha256") != parent.get(geometry_key)
+        or diagnostic.get("method_signature") != parent.get(method_key)
+        or not isinstance(stage5_frequency, Mapping)
+        or Path(str(stage5_frequency.get("diagnostic_json_path", "")))
+        .expanduser()
+        .resolve()
+        != diagnostic_path
+    ):
+        return None
+    raw_frequencies = diagnostic.get("nonpositive_frequencies_cm1")
+    if not isinstance(raw_frequencies, list) or not raw_frequencies:
+        return None
+    try:
+        frequencies = tuple(float(value) for value in raw_frequencies)
+        center_energy = float(diagnostic.get("center_electronic_energy_hartree"))
+    except (TypeError, ValueError):
+        return None
+    if (
+        not all(math.isfinite(value) and value <= 0.0 for value in frequencies)
+        or not math.isfinite(center_energy)
+    ):
+        return None
+    # Mode eigenvector signs are arbitrary.  Once the best terminal basin has
+    # been selected, use the authenticated positive orientation of its worst
+    # mode as the one bounded nonzero seed; the final Hessian gate, not this
+    # orientation label, decides whether the result is a minimum.
+    seed_record = seed_records[0]
+    seed_path = Path(str(seed_record["plus_xyz_path"])).expanduser().resolve()
+    try:
+        seed_path.relative_to(diagnostic_path.parent)
+    except ValueError:
+        return None
+    try:
+        seed_geometry_sha256, _ = _xyz_geometry_identity(seed_path)
+    except (OSError, TypeError, ValueError):
+        return None
+    stage_paths: Dict[int, Path] = {}
+    stage_hashes: Dict[int, str] = {}
+    for number in (1, 2, 4, 5):
+        raw = branch_paths.get(number)
+        if raw is None:
+            continue
+        path = Path(raw).expanduser().resolve()
+        try:
+            path.relative_to(trusted_root)
+        except ValueError:
+            return None
+        if not path.is_file():
+            return None
+        stage_paths[number] = path
+        stage_hashes[number] = file_sha256(path)
+    if affected_stage not in stage_paths:
+        return None
+    if any(number not in stage_paths for number in (1, 2, 4, 5)):
+        return None
+    stage1 = _safe_load(stage_paths[1])
+    stage2 = _safe_load(stage_paths[2])
+    stage4 = _safe_load(stage_paths[4])
+    stage5 = _safe_load(stage_paths[5])
+    if any(
+        result.get("tag") != job.tag
+        for result in (stage1, stage2, stage4, stage5)
+    ) or (
+        stage1.get("stage") != STAGE_NAME[1]
+        or stage1.get("status") != "success"
+        or stage2.get("stage") != STAGE_NAME[2]
+        or stage2.get("status") != "success"
+        or stage4.get("stage") != STAGE_NAME[4]
+        or stage4.get("status") != "success"
+        or stage4.get("direction") != direction
+        or stage5.get("stage") != STAGE_NAME[5]
+        or stage5.get("status") != "failed"
+        or stage5.get("direction") != direction
+    ):
+        return None
+
+    def bound_input(
+        result: Mapping[str, Any], path_key: str, sha_key: str, expected: Path
+    ) -> bool:
+        raw_path = result.get(path_key)
+        return (
+            isinstance(raw_path, str)
+            and Path(raw_path).expanduser().resolve() == expected
+            and result.get(sha_key) == file_sha256(expected)
+        )
+
+    if not bound_input(stage2, "input_opt_json", "input_opt_json_sha256", stage_paths[1]):
+        return None
+    if not bound_input(
+        stage4,
+        "input_frontier_json",
+        "input_frontier_json_sha256",
+        stage_paths[2],
+    ):
+        return None
+    # New Stage-5 failures declare both inputs exactly like successes.  A
+    # legacy v1 failure has only input_path; its affected geometry is still
+    # cryptographically bound by the diagnostic geometry/method checks above.
+    if "input_frontier_json" in stage5 or "input_adiabatic_json" in stage5:
+        if not (
+            bound_input(
+                stage5,
+                "input_frontier_json",
+                "input_frontier_json_sha256",
+                stage_paths[2],
+            )
+            and bound_input(
+                stage5,
+                "input_adiabatic_json",
+                "input_adiabatic_json_sha256",
+                stage_paths[4],
+            )
+        ):
+            return None
+        stage5_provenance_mode = "full_input_path_and_sha256_chain"
+    else:
+        if (
+            not allow_legacy_stage5_provenance
+            or Path(str(stage5.get("input_path") or "")).expanduser().resolve()
+            != stage_paths[2]
+        ):
+            return None
+        stage5_provenance_mode = (
+            "legacy_frontier_path_plus_diagnostic_geometry_method_binding"
+        )
+    identity = "|".join(
+        (
+            job.tag,
+            direction,
+            state_label,
+            file_sha256(diagnostic_path),
+            file_sha256(parent_path),
+            file_sha256(seed_path),
+            *(stage_hashes[number] for number in (1, 2, 4, 5)),
+        )
+    )
+    return FrequencyEscalationEndpoint(
+        endpoint_id=uuid.uuid5(uuid.NAMESPACE_URL, identity).hex,
+        state_label=state_label,
+        affected_stage=affected_stage,
+        diagnostic_path=diagnostic_path,
+        diagnostic_sha256=file_sha256(diagnostic_path),
+        parent_path=parent_path,
+        parent_sha256=file_sha256(parent_path),
+        seed_path=seed_path,
+        seed_sha256=file_sha256(seed_path),
+        seed_geometry_sha256=seed_geometry_sha256,
+        seed_sign="plus",
+        mode_index_zero_based=int(seed_record["mode_index_zero_based"]),
+        least_frequency_cm1=min(frequencies),
+        center_energy_hartree=center_energy,
+        stage5_provenance_mode=stage5_provenance_mode,
+        stage_paths=stage_paths,
+        stage_sha256=stage_hashes,
+    )
+
+
+def _frequency_endpoint_from_record(
+    value: Mapping[str, Any], *, trusted_job_root: Path, job: WorkflowJob, direction: str
+) -> Optional[FrequencyEscalationEndpoint]:
+    """Rebind a persisted endpoint only when every immutable hash still matches."""
+
+    try:
+        stage_paths = {
+            int(number): Path(str(path)).expanduser().resolve()
+            for number, path in dict(value["stage_paths"]).items()
+        }
+        stage_hashes = {
+            int(number): str(digest)
+            for number, digest in dict(value["stage_sha256"]).items()
+        }
+        seed_path = Path(str(value["seed_path"])).expanduser().resolve()
+        seed_geometry_sha256, _ = _xyz_geometry_identity(seed_path)
+        recorded_seed_geometry_sha256 = value.get("seed_geometry_sha256")
+        if (
+            recorded_seed_geometry_sha256 is not None
+            and recorded_seed_geometry_sha256 != seed_geometry_sha256
+        ):
+            return None
+        endpoint = FrequencyEscalationEndpoint(
+            endpoint_id=str(value["endpoint_id"]),
+            state_label=str(value["state_label"]),
+            affected_stage=int(value["affected_stage"]),
+            diagnostic_path=Path(str(value["diagnostic_path"])).expanduser().resolve(),
+            diagnostic_sha256=str(value["diagnostic_sha256"]),
+            parent_path=Path(str(value["parent_path"])).expanduser().resolve(),
+            parent_sha256=str(value["parent_sha256"]),
+            seed_path=seed_path,
+            seed_sha256=str(value["seed_sha256"]),
+            seed_geometry_sha256=seed_geometry_sha256,
+            seed_sign=str(value["seed_sign"]),
+            mode_index_zero_based=int(value["mode_index_zero_based"]),
+            least_frequency_cm1=float(value["least_frequency_cm1"]),
+            center_energy_hartree=float(value["center_energy_hartree"]),
+            stage5_provenance_mode=str(value["stage5_provenance_mode"]),
+            stage_paths=stage_paths,
+            stage_sha256=stage_hashes,
+        )
+    except (KeyError, OSError, TypeError, UnicodeError, ValueError):
+        return None
+    trusted_root = trusted_job_root.expanduser().resolve()
+    bound = (
+        (endpoint.diagnostic_path, endpoint.diagnostic_sha256),
+        (endpoint.parent_path, endpoint.parent_sha256),
+        (endpoint.seed_path, endpoint.seed_sha256),
+        *tuple(
+            (path, endpoint.stage_sha256.get(number, ""))
+            for number, path in endpoint.stage_paths.items()
+        ),
+    )
+    try:
+        if any(
+            path.resolve().relative_to(trusted_root) is None
+            or not path.is_file()
+            or file_sha256(path) != digest
+            for path, digest in bound
+        ):
+            return None
+    except (OSError, ValueError):
+        return None
+    if endpoint.affected_stage not in {1, 4} or endpoint.seed_sign != "plus":
+        return None
+    if endpoint.parent_path != endpoint.stage_paths.get(endpoint.affected_stage):
+        return None
+    if not (
+        math.isfinite(endpoint.least_frequency_cm1)
+        and endpoint.least_frequency_cm1 <= 0.0
+        and math.isfinite(endpoint.center_energy_hartree)
+    ):
+        return None
+    recomputed = _frequency_endpoint_from_failure(
+        job=job,
+        trusted_job_root=trusted_job_root,
+        direction=direction,
+        branch_paths=endpoint.stage_paths,
+        failed_result=_safe_load(endpoint.stage_paths[5]),
+        allow_legacy_stage5_provenance=(
+            endpoint.stage5_provenance_mode.startswith("legacy_")
+        ),
+    )
+    if recomputed is None or recomputed.to_dict() != endpoint.to_dict():
+        return None
+    return recomputed
+
+
+def _persist_frequency_endpoint(
+    session_path: Path,
+    *,
+    session_id: str,
+    endpoint: FrequencyEscalationEndpoint,
+) -> None:
+    payload = _safe_load(session_path)
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("frequency_recovery_session_id") != session_id
+        or payload.get("status") != "running"
+    ):
+        raise RuntimeError("cannot append endpoint to an inactive frequency session")
+    records = payload.get("frequency_escalation_endpoints", [])
+    if not isinstance(records, list):
+        raise RuntimeError("frequency escalation endpoint ledger is corrupt")
+    by_id = {
+        str(record.get("endpoint_id")): dict(record)
+        for record in records
+        if isinstance(record, Mapping)
+    }
+    by_id[endpoint.endpoint_id] = endpoint.to_dict()
+    _atomic_json(
+        session_path,
+        {
+            **dict(payload),
+            "frequency_escalation_endpoints": [
+                by_id[key] for key in sorted(by_id)
+            ],
+            "updated_at": time.time(),
+        },
+    )
+
+
+def _legacy_frequency_endpoints(
+    *,
+    session: Mapping[str, Any],
+    job: WorkflowJob,
+    job_root: Path,
+    direction: str,
+) -> List[FrequencyEscalationEndpoint]:
+    """Recover only hash-verifiable terminal branches from a v1 session.
+
+    Earlier sessions persisted each sign's stage result paths but had no
+    explicit endpoint ledger.  This migration never invents a rerun: it binds
+    the existing failed Stage-5 JSON, its diagnostic, and the entire 1/2/4/5
+    dependency chain before making the new one-shot policy eligible.
+    """
+
+    stage_sets: List[Mapping[str, Any]] = []
+
+    def visit(value: Any) -> None:
+        if isinstance(value, Mapping):
+            stages = value.get("stages")
+            if isinstance(stages, Mapping):
+                stage_sets.append(stages)
+            for nested in value.values():
+                visit(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                visit(nested)
+
+    visit(session.get("sign_outcomes", {}))
+    # The historical FrozenDict crash could leave status=running before
+    # sign_outcomes were committed.  Probe only the two deterministic root
+    # branches bound to this exact session identity; never glob unrelated or
+    # stale recovery trees from another session.
+    raw_session_id = session.get("frequency_recovery_session_id")
+    raw_diagnostic = session.get("diagnostic_path")
+    raw_parent = session.get("parent_path")
+    if all(isinstance(value, str) and value for value in (
+        raw_session_id,
+        raw_diagnostic,
+        raw_parent,
+    )):
+        session_diagnostic = Path(str(raw_diagnostic)).expanduser().resolve()
+        session_parent = Path(str(raw_parent)).expanduser().resolve()
+        if session_diagnostic.is_file() and session_parent.is_file():
+            try:
+                _, session_seed_records, _ = _frequency_seeds(
+                    {
+                        "error": {
+                            "imaginary_frequency": {
+                                "state_label": session.get("state_label"),
+                                "diagnostic_json_path": str(session_diagnostic),
+                            }
+                        }
+                    }
+                )
+                root_mode_index = int(
+                    session_seed_records[0]["mode_index_zero_based"]
+                )
+            except (KeyError, RuntimeError, TypeError, ValueError):
+                root_mode_index = -1
+            recovery_identity = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                "|".join(
+                    (
+                        str(raw_session_id),
+                        job.tag,
+                        direction,
+                        str(session.get("state_label") or ""),
+                        "0",
+                        file_sha256(session_diagnostic),
+                        file_sha256(session_parent),
+                    )
+                ),
+            ).hex[:20]
+            for sign in ("plus", "minus"):
+                if root_mode_index < 0:
+                    continue
+                branch_root = (
+                    job_root
+                    / "frequency_recovery"
+                    / direction
+                    / f"recovery_{recovery_identity}_round_00"
+                    / f"mode_{root_mode_index:04d}_{sign}"
+                )
+                stage5_path = _canonical_paths(
+                    branch_root, job.tag, direction
+                )[5]
+                if stage5_path.is_file():
+                    stage_sets.append(
+                        {"stage5": {"result_json": str(stage5_path.resolve())}}
+                    )
+    endpoints: Dict[str, FrequencyEscalationEndpoint] = {}
+    for stages in stage_sets:
+        raw_stage5 = stages.get("stage5")
+        if not isinstance(raw_stage5, Mapping) or not isinstance(
+            raw_stage5.get("result_json"), str
+        ):
+            continue
+        stage5_path = Path(str(raw_stage5["result_json"])).expanduser().resolve()
+        failed_result = _safe_load(stage5_path)
+        branch_paths: Dict[int, Path] = {5: stage5_path}
+        for number in (1, 2, 4):
+            record = stages.get(f"stage{number}")
+            if isinstance(record, Mapping) and isinstance(
+                record.get("result_json"), str
+            ):
+                branch_paths[number] = Path(
+                    str(record["result_json"])
+                ).expanduser().resolve()
+                expected_sha = record.get("result_sha256")
+                if (
+                    isinstance(expected_sha, str)
+                    and (
+                        not branch_paths[number].is_file()
+                        or file_sha256(branch_paths[number]) != expected_sha
+                    )
+                ):
+                    branch_paths.pop(number, None)
+        recorded_stage5_sha = raw_stage5.get("result_sha256")
+        if (
+            isinstance(recorded_stage5_sha, str)
+            and (
+                not stage5_path.is_file()
+                or file_sha256(stage5_path) != recorded_stage5_sha
+            )
+        ):
+            continue
+        try:
+            branch_root = stage5_path.parents[3]
+        except IndexError:
+            continue
+        canonical = _canonical_paths(branch_root, job.tag, direction)
+        for number in (1, 2, 4):
+            if number not in branch_paths and canonical[number].is_file():
+                branch_paths[number] = canonical[number]
+        stage4 = _safe_load(branch_paths[4]) if 4 in branch_paths else {}
+        raw_stage2 = stage4.get("input_frontier_json")
+        if 2 not in branch_paths and isinstance(raw_stage2, str):
+            branch_paths[2] = Path(raw_stage2).expanduser().resolve()
+        stage2 = _safe_load(branch_paths[2]) if 2 in branch_paths else {}
+        raw_stage1 = stage2.get("input_opt_json")
+        if 1 not in branch_paths and isinstance(raw_stage1, str):
+            branch_paths[1] = Path(raw_stage1).expanduser().resolve()
+        if any(number not in branch_paths for number in (1, 2, 4, 5)):
+            continue
+        endpoint = _frequency_endpoint_from_failure(
+            job=job,
+            trusted_job_root=job_root,
+            direction=direction,
+            branch_paths=branch_paths,
+            failed_result=failed_result,
+            allow_legacy_stage5_provenance=True,
+        )
+        if endpoint is not None:
+            endpoints[endpoint.endpoint_id] = endpoint
+    return sorted(endpoints.values(), key=lambda item: item.rank())
+
+
+def _exact_hessian_proof(
+    result_path: Path,
+    *,
+    output_dir: Path,
+    endpoint: FrequencyEscalationEndpoint,
+    protocol: Protocol,
+) -> Optional[Dict[str, Any]]:
+    """Authenticate the full SCF -> exact Hessian -> optimizer evidence chain."""
+
+    result = _safe_load(result_path)
+    optimization = result.get("geometry_optimization")
+    initial = (
+        optimization.get("initial_hessian")
+        if isinstance(optimization, Mapping)
+        else None
+    )
+    artifact = initial.get("artifact") if isinstance(initial, Mapping) else None
+    recovery_start = result.get("geometry_optimization_start")
+    context = initial.get("context") if isinstance(initial, Mapping) else None
+    recovery = context.get("frequency_recovery") if isinstance(context, Mapping) else None
+    scf_gate = (
+        initial.get("scf_convergence_gate") if isinstance(initial, Mapping) else None
+    )
+    optimizer_transport = (
+        initial.get("optimizer_transport_evidence")
+        if isinstance(initial, Mapping)
+        else None
+    )
+    hessian = initial.get("hessian") if isinstance(initial, Mapping) else None
+    backend = hessian.get("backend") if isinstance(hessian, Mapping) else None
+    validation = hessian.get("validation") if isinstance(hessian, Mapping) else None
+    optimizer_scf_gate = (
+        optimization.get("scf_convergence_gate")
+        if isinstance(optimization, Mapping)
+        else None
+    )
+    parent = _safe_load(endpoint.parent_path)
+    state_key = "reference_state" if endpoint.affected_stage == 1 else "target_state"
+    method_key = "method" if endpoint.affected_stage == 1 else "geometry_optimization_method"
+    signature_key = (
+        "method_signature"
+        if endpoint.affected_stage == 1
+        else "geometry_optimization_method_signature"
+    )
+    expected_state = parent.get(state_key)
+    method = result.get(method_key)
+    expected_method_signature = parent.get(signature_key)
+    result_method_signature = result.get(signature_key)
+
+    def integer(value: Any) -> Optional[int]:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    if not isinstance(expected_state, Mapping):
+        return None
+    expected_charge = integer(expected_state.get("charge"))
+    expected_spin = integer(expected_state.get("spin"))
+    if expected_charge is None or expected_spin is None:
+        return None
+    expected_phase = str(protocol.expected_run().thermal_phase).lower()
+    attempt_identity = (
+        str(context.get("calculation_attempt_identity") or "")
+        if isinstance(context, Mapping)
+        else ""
+    )
+    expected_attempt_token = hashlib.sha256(
+        attempt_identity.encode("utf-8")
+    ).hexdigest()[:16]
+    if (
+        result.get("status") != "success"
+        or result.get("stage") != STAGE_NAME[endpoint.affected_stage]
+        or result.get("tag") != parent.get("tag")
+        or (
+            endpoint.affected_stage == 4
+            and result.get("direction") != parent.get("direction")
+        )
+        or not isinstance(initial, Mapping)
+        or initial.get("requested") is not True
+        or initial.get("prepared") is not True
+        or initial.get("used") is not True
+        or initial.get("mode") != EXACT_INITIAL_HESSIAN_MODE
+        or initial.get("policy_version") != EXACT_INITIAL_HESSIAN_POLICY_VERSION
+        or initial.get("starting_geometry_sha256")
+        != endpoint.seed_geometry_sha256
+        or integer(initial.get("charge")) != expected_charge
+        or integer(initial.get("spin")) != expected_spin
+        or initial.get("method_signature") != expected_method_signature
+        or result_method_signature != expected_method_signature
+        or not isinstance(method, Mapping)
+        or _settings_signature(method) != expected_method_signature
+        or str(method.get("xc") or "").lower() != protocol.opt_xc.lower()
+        or str(method.get("basis") or "").lower() != protocol.opt_basis.lower()
+        or str(method.get("solvent_model") or "").lower() != expected_phase
+        or optimization.get("converged") is not True
+        or not isinstance(context, Mapping)
+        or context.get("stage") != STAGE_NAME[endpoint.affected_stage]
+        or context.get("tag") != parent.get("tag")
+        or context.get("state_label") != endpoint.state_label
+        or context.get("state") != dict(expected_state)
+        or context.get("method_signature") != expected_method_signature
+        or context.get("starting_geometry_sha256")
+        != endpoint.seed_geometry_sha256
+        or not attempt_identity
+        or result.get("geometry_attempt_id") != attempt_identity
+        or context.get("calculation_attempt_token") != expected_attempt_token
+        or not isinstance(recovery, Mapping)
+        or recovery.get("diagnostic_json_sha256") != endpoint.diagnostic_sha256
+        or recovery.get("seed_xyz_sha256") != endpoint.seed_sha256
+        or recovery.get("parent_result_json_sha256") != endpoint.parent_sha256
+        or recovery.get("selected_sign") != endpoint.seed_sign
+        or recovery.get("mode_index_zero_based")
+        != endpoint.mode_index_zero_based
+        or not isinstance(recovery_start, Mapping)
+        or recovery_start.get("diagnostic_json_sha256")
+        != endpoint.diagnostic_sha256
+        or recovery_start.get("seed_xyz_sha256") != endpoint.seed_sha256
+        or recovery_start.get("parent_result_json_sha256")
+        != endpoint.parent_sha256
+        or recovery_start.get("selected_sign") != endpoint.seed_sign
+        or recovery_start.get("mode_index_zero_based")
+        != endpoint.mode_index_zero_based
+        or not isinstance(scf_gate, Mapping)
+        or scf_gate.get("converged") is not True
+        or scf_gate.get("phase") != "exact_initial_hessian"
+        or scf_gate.get("hessian_evaluated_only_after_convergence") is not True
+        or not isinstance(scf_gate.get("attempts"), list)
+        or not scf_gate.get("attempts")
+        or not any(
+            isinstance(attempt, Mapping) and attempt.get("converged") is True
+            for attempt in scf_gate.get("attempts", [])
+        )
+        or not isinstance(optimizer_transport, Mapping)
+        or (integer(optimizer_transport.get("factory_calls")) or 0) < 1
+        or (integer(optimizer_transport.get("kernel_calls")) or 0) < 1
+        or not isinstance(hessian, Mapping)
+        or not isinstance(backend, Mapping)
+        or not isinstance(validation, Mapping)
+        or backend.get("mode") != "mf_hessian_backend_component_fd_allowed"
+        or backend.get("hessian_api") != "mf.Hessian().kernel"
+        or backend.get("is_gpu_backend") is not True
+        or backend.get("allowlist_match") is not True
+        or backend.get("thermal_phase") != expected_phase
+        or (
+            expected_phase == "pcm"
+            and str(backend.get("pcm_method") or "").lower()
+            != protocol.pcm_method.lower()
+        )
+        or backend.get("project_numerical_hessian") is not False
+        or backend.get("full_numerical_hessian") is not False
+        or backend.get("finite_difference_fallback_allowed") is not False
+        or not isinstance(artifact, Mapping)
+        or artifact.get("immutable") is not True
+        or not isinstance(artifact.get("path"), str)
+        or not isinstance(artifact.get("sha256"), str)
+        or artifact.get("format") != "geometric_cartesian_hessian_text"
+        or artifact.get("units") != "hartree_per_bohr2"
+    ):
+        return None
+    evaluations = (
+        optimizer_scf_gate.get("evaluations")
+        if isinstance(optimizer_scf_gate, Mapping)
+        else None
+    )
+    first_evaluation = evaluations[0] if isinstance(evaluations, list) and evaluations else None
+    root_consistency = (
+        first_evaluation.get("exact_initial_hessian_root_consistency")
+        if isinstance(first_evaluation, Mapping)
+        else None
+    )
+    try:
+        energy_delta = float(root_consistency["absolute_energy_delta_hartree"])
+        coordinate_delta = float(
+            root_consistency["max_abs_coordinate_delta_angstrom"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        not isinstance(first_evaluation, Mapping)
+        or first_evaluation.get("evaluation") != 1
+        or first_evaluation.get("scf_converged") is not True
+        or first_evaluation.get("gradient_evaluated") is not True
+        or not isinstance(root_consistency, Mapping)
+        or root_consistency.get("reference_geometry_sha256")
+        != endpoint.seed_geometry_sha256
+        or root_consistency.get("first_gradient_geometry_sha256")
+        != endpoint.seed_geometry_sha256
+        or not math.isfinite(energy_delta)
+        or energy_delta < 0.0
+        or energy_delta > 1.0e-7
+        or not math.isfinite(coordinate_delta)
+        or coordinate_delta < 0.0
+        or coordinate_delta > 1.0e-8
+    ):
+        return None
+    capability_policy = backend.get("capability_policy")
+    cpscf = backend.get("cpscf_runtime_controls")
+    try:
+        cpscf_conv_tol = float(cpscf["conv_tol_cpscf"])
+        cpscf_level_shift = float(cpscf["level_shift"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        not isinstance(capability_policy, Mapping)
+        or capability_policy.get("policy_id")
+        != "bench_mf_hessian_internal_component_fd_v3"
+        or capability_policy.get("hessian_api") != "mf.Hessian().kernel"
+        or not isinstance(cpscf, Mapping)
+        or not math.isfinite(cpscf_conv_tol)
+        or abs(cpscf_conv_tol - 1.0e-8) > 1.0e-15
+        or integer(cpscf.get("max_cycle")) != 100
+        or not math.isfinite(cpscf_level_shift)
+        or abs(cpscf_level_shift) > 1.0e-15
+        or cpscf.get("conv_tol_owner") != "authenticated_scf_object"
+        or cpscf.get("hessian_base_is_scf_object") is not True
+        or integer(backend.get("auxbasis_response")) != 2
+    ):
+        return None
+    try:
+        relative_antisymmetry = float(
+            validation["relative_antisymmetry_before_symmetrization"]
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        not math.isfinite(relative_antisymmetry)
+        or relative_antisymmetry < 0.0
+        or relative_antisymmetry > float(protocol.max_hessian_antisymmetry)
+    ):
+        return None
+    solvent_assembly = backend.get("solvent_hessian_assembly_evidence")
+    if expected_phase != "gas":
+        required_components = {"de_solute", "de_solvent"}
+        if expected_phase == "smd":
+            required_components.add("de_cds")
+        assembly_components = (
+            solvent_assembly.get("components")
+            if isinstance(solvent_assembly, Mapping)
+            else None
+        )
+        if (
+            not isinstance(solvent_assembly, Mapping)
+            or solvent_assembly.get("reconstructs_returned_hessian") is not True
+            or not isinstance(assembly_components, list)
+            or not all(isinstance(value, str) for value in assembly_components)
+            or not required_components.issubset(set(assembly_components))
+        ):
+            return None
+        try:
+            assembly_residual = float(solvent_assembly["relative_residual"])
+            assembly_limit = float(solvent_assembly["maximum_relative_residual"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (
+            not math.isfinite(assembly_residual)
+            or assembly_residual < 0.0
+            or assembly_residual > assembly_limit
+        ):
+            return None
+
+    method_dispersion = " ".join(
+        str(method.get(key) or "") for key in ("xc", "disp", "dispersion")
+    ).lower()
+    d3_expected = "d3" in method_dispersion
+    dispersion_active = backend.get("dispersion_active") is True
+    if d3_expected and not dispersion_active:
+        return None
+    if dispersion_active:
+        component_provenance = backend.get("component_provenance")
+        d3_component = (
+            component_provenance.get("d3_dispersion")
+            if isinstance(component_provenance, Mapping)
+            else None
+        )
+        if (
+            backend.get("dispersion_family") != "d3"
+            or not isinstance(d3_component, Mapping)
+            or not isinstance(d3_component.get("backend_inclusion_evidence"), Mapping)
+        ):
+            return None
+    artifact_path = Path(str(artifact["path"])).expanduser().resolve()
+    try:
+        artifact_relative = artifact_path.relative_to(output_dir.expanduser().resolve())
+    except ValueError:
+        return None
+    if (
+        "hessian" not in {part.lower() for part in artifact_relative.parts}
+        or not artifact_path.is_file()
+        or file_sha256(artifact_path) != artifact.get("sha256")
+        or not artifact_path.name.endswith(".exact_initial_hessian.txt")
+        or endpoint.seed_geometry_sha256[:16] not in artifact_path.name
+        or str(expected_method_signature)[:16] not in artifact_path.name
+        or expected_attempt_token not in artifact_path.name
+    ):
+        return None
+    try:
+        _, natm = _xyz_geometry_identity(endpoint.seed_path)
+        expected_shape = [3 * natm, 3 * natm]
+        if artifact.get("shape") != expected_shape:
+            return None
+        rows = [
+            line.split()
+            for line in artifact_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if len(rows) != expected_shape[0] or any(
+            len(row) != expected_shape[1] for row in rows
+        ):
+            return None
+        if not all(
+            math.isfinite(float(value)) for row in rows for value in row
+        ):
+            return None
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return None
+    return {
+        "policy_version": EXACT_INITIAL_HESSIAN_POLICY_VERSION,
+        "mode": EXACT_INITIAL_HESSIAN_MODE,
+        "prepared": True,
+        "starting_geometry_sha256": initial["starting_geometry_sha256"],
+        "seed_xyz_sha256": endpoint.seed_sha256,
+        "state_label": endpoint.state_label,
+        "state": {"charge": expected_charge, "spin": expected_spin},
+        "method_signature": expected_method_signature,
+        "scf_convergence_gate": {
+            "converged": True,
+            "hessian_evaluated_only_after_convergence": True,
+        },
+        "optimizer_transport_evidence": {
+            "factory_calls": int(optimizer_transport["factory_calls"]),
+            "kernel_calls": int(optimizer_transport["kernel_calls"]),
+        },
+        "root_consistency_gate": {
+            "absolute_energy_delta_hartree": energy_delta,
+            "max_abs_coordinate_delta_angstrom": coordinate_delta,
+            "reference_geometry_sha256": endpoint.seed_geometry_sha256,
+            "first_gradient_geometry_sha256": endpoint.seed_geometry_sha256,
+        },
+        "hessian_backend": {
+            "mode": backend["mode"],
+            "hessian_api": backend["hessian_api"],
+            "thermal_phase": backend["thermal_phase"],
+            "pcm_method": backend.get("pcm_method"),
+            "allowlist_match": True,
+            "capability_policy_id": capability_policy["policy_id"],
+            "cpscf_runtime_controls": dict(cpscf),
+            "dispersion_active": dispersion_active,
+            "dispersion_family": backend.get("dispersion_family"),
+            "solvent_hessian_assembly_evidence": (
+                dict(solvent_assembly)
+                if isinstance(solvent_assembly, Mapping)
+                else None
+            ),
+        },
+        "artifact": {
+            **dict(artifact),
+            "path": str(artifact_path),
+            "sha256": file_sha256(artifact_path),
+        },
+    }
+
+
+def _run_exact_hessian_escalation(
+    *,
+    job: WorkflowJob,
+    job_root: Path,
+    direction: str,
+    endpoint: FrequencyEscalationEndpoint,
+    protocol: Protocol,
+    run_id: str,
+    retry_policy: RetryPolicy,
+    admission: Optional[GpuAdmissionController],
+    job_lock_fd: Optional[int],
+    session_path: Path,
+    session_id: str,
+    tree_budget: FrequencyCorrectionLedger,
+) -> Optional[Dict[int, Path]]:
+    """Run or resume the one charged CalcFC-equivalent recovery branch."""
+
+    session = _safe_load(session_path)
+    exact_limit = int(session.get("exact_hessian_correction_budget", 0))
+    exact_used = int(session.get("exact_hessian_corrections_used", 0))
+    exact_status = str(session.get("exact_hessian_status") or "not_started")
+    if exact_limit < 1 or exact_used not in {0, 1}:
+        return None
+    if exact_used >= exact_limit and exact_status != "running":
+        return None
+    if tree_budget.used != tree_budget.limit:
+        raise RuntimeError("exact-Hessian escalation requires exhausted displacement budget")
+    exact_root = (
+        job_root
+        / "frequency_recovery"
+        / direction
+        / f"recovery_{session_id[:20]}_exact_hessian"
+        / f"mode_{endpoint.mode_index_zero_based:04d}_{endpoint.seed_sign}"
+    )
+    branch_paths = _canonical_paths(exact_root, job.tag, direction)
+    if endpoint.affected_stage == 4:
+        branch_paths[1] = endpoint.stage_paths[1]
+        branch_paths[2] = endpoint.stage_paths[2]
+    parent_snapshot = _snapshot_parent(
+        endpoint.parent_path,
+        exact_root / "provenance",
+        f"stage{endpoint.affected_stage}",
+    )
+    if (
+        file_sha256(endpoint.parent_path) != endpoint.parent_sha256
+        or file_sha256(parent_snapshot) != endpoint.parent_sha256
+        or file_sha256(endpoint.diagnostic_path) != endpoint.diagnostic_sha256
+        or file_sha256(endpoint.seed_path) != endpoint.seed_sha256
+    ):
+        raise RuntimeError("exact-Hessian endpoint changed before it was scheduled")
+    resumed = exact_used == 1 and exact_status == "running"
+    raw_endpoint_selection = session.get("exact_hessian_endpoint_selection")
+    endpoint_selection = (
+        dict(raw_endpoint_selection)
+        if isinstance(raw_endpoint_selection, Mapping)
+        else _select_frequency_endpoint([endpoint])[1]
+    )
+    plan = {
+        "endpoint": endpoint.to_dict(),
+        "endpoint_rank": list(endpoint.rank()),
+        "endpoint_selection": endpoint_selection,
+        "branch_root": str(exact_root.resolve()),
+        "parent_snapshot_path": str(parent_snapshot.resolve()),
+        "parent_snapshot_sha256": file_sha256(parent_snapshot),
+        "optimizer_flag": "--optimizer-exact-initial-hessian",
+        "seed_selection_policy": (
+            "positive_orientation_of_most_negative_terminal_mode; "
+            "normal-mode_sign_is_arbitrary"
+        ),
+        "selected_seed_orientation": endpoint.seed_sign,
+        "normal_mode_sign_semantics": "arbitrary_orientation",
+    }
+    if resumed:
+        persisted_plan = session.get("exact_hessian_plan")
+        if not isinstance(persisted_plan, Mapping) or dict(persisted_plan) != plan:
+            raise RuntimeError("durable exact-Hessian plan no longer matches its inputs")
+    else:
+        if exact_used != 0 or exact_status not in {"not_started", "eligible"}:
+            return None
+        _atomic_json(
+            session_path,
+            {
+                **dict(session),
+                "status": "running",
+                "frequency_recovery_policy_version": FREQUENCY_RECOVERY_POLICY_VERSION,
+                "exact_hessian_corrections_used": 1,
+                "exact_hessian_status": "running",
+                "exact_hessian_endpoint_id": endpoint.endpoint_id,
+                "exact_hessian_endpoint_selection": endpoint_selection,
+                "exact_hessian_plan": plan,
+                "exact_hessian_started_at": time.time(),
+                "updated_at": time.time(),
+            },
+        )
+    recovery_args = [
+        "--frequency-recovery-diagnostic-json",
+        str(endpoint.diagnostic_path),
+        "--frequency-recovery-seed-xyz",
+        str(endpoint.seed_path),
+        "--frequency-recovery-parent-json",
+        str(parent_snapshot),
+        "--optimizer-exact-initial-hessian",
+    ]
+    executor = StageExecutor(
+        job=job,
+        job_root=exact_root,
+        protocol=protocol,
+        force=0 if resumed else 1,
+        run_id=f"{run_id}:{job.tag}:{direction}:frequency-exact-hessian",
+        retry_policy=retry_policy,
+        dry_run=False,
+        admission=admission,
+        frequency_correction_ledger=tree_budget,
+        frequency_root_sign_context=endpoint.seed_sign,
+        job_lock_fd=job_lock_fd,
+    )
+    sequence = [1, 2, 4, 5] if endpoint.affected_stage == 1 else [4, 5]
+    stage_outcomes: Dict[str, Any] = {}
+    proof: Optional[Dict[str, Any]] = None
+    failure_reason: Optional[str] = None
+    for number in sequence:
+        extra = recovery_args if number == endpoint.affected_stage else ()
+        request = _stage_request(
+            job=job,
+            job_root=exact_root,
+            paths=branch_paths,
+            stage=number,
+            direction=direction,
+            protocol=protocol,
+            extra_args=extra,
+            extra_input_artifacts=(
+                (
+                    _artifact(
+                        endpoint.diagnostic_path,
+                        "exact_hessian_frequency_diagnostic",
+                    ),
+                    _artifact(endpoint.seed_path, "exact_hessian_displaced_seed"),
+                    _artifact(parent_snapshot, "exact_hessian_parent"),
+                )
+                if number == endpoint.affected_stage
+                else ()
+            ),
+        )
+        outcome = executor.run(request, branch_paths)
+        stage_outcomes[f"stage{number}"] = {
+            "status": outcome.status,
+            "result_json": str(request.result_json.resolve()),
+            "result_sha256": (
+                file_sha256(request.result_json)
+                if request.result_json.is_file()
+                else None
+            ),
+            "decision": outcome.decision,
+        }
+        if (
+            number == 5
+            and endpoint.affected_stage == 1
+            and outcome.status in {"frequency_recovery_required", "exhausted"}
+            and proof is not None
+        ):
+            partial_binding = _authenticated_reference_partial_success(
+                failed_result=outcome.result,
+                failed_stage5_path=request.result_json,
+                selected=branch_paths,
+                job=job,
+                source_direction=direction,
+                protocol=protocol,
+                trusted_job_root=job_root,
+            )
+            if partial_binding is not None:
+                exact_record = {
+                    "status": "success",
+                    "minimum_validated": True,
+                    "affected_stage": 1,
+                    "source_direction": direction,
+                    "endpoint_id": endpoint.endpoint_id,
+                    "seed_sha256": endpoint.seed_sha256,
+                    "seed_geometry_sha256": endpoint.seed_geometry_sha256,
+                    "seed_orientation": endpoint.seed_sign,
+                    "endpoint_rank": list(endpoint.rank()),
+                    "endpoint": endpoint.to_dict(),
+                    "proof": proof,
+                }
+                reference_safety = {
+                    "frequency_recovery_session_id": session_id,
+                    "frequency_recovery_source_attempt_id": session.get(
+                        "source_attempt_id"
+                    ),
+                    "frequency_recovery_action_id": session.get("action_id"),
+                    "frequency_recovery_diagnostic_sha256": (
+                        endpoint.diagnostic_sha256
+                    ),
+                    "selected_mode_index_zero_based": (
+                        endpoint.mode_index_zero_based
+                    ),
+                    "selected_sign": endpoint.seed_sign,
+                    "frequency_recovery_round": session.get(
+                        "max_frequency_recovery_rounds", 3
+                    ),
+                    "max_frequency_recovery_rounds": session.get(
+                        "max_frequency_recovery_rounds", 3
+                    ),
+                    "frequency_tree_correction_budget": tree_budget.limit,
+                    "frequency_tree_corrections_used": tree_budget.used,
+                    "exact_hessian_correction_budget": exact_limit,
+                    "exact_hessian_corrections_used": 1,
+                    "exact_hessian_status": "success",
+                    "exact_hessian_endpoint_id": endpoint.endpoint_id,
+                    "exact_hessian_seed_sha256": endpoint.seed_sha256,
+                    "exact_hessian_seed_geometry_sha256": (
+                        endpoint.seed_geometry_sha256
+                    ),
+                    "exact_hessian_endpoint": endpoint.to_dict(),
+                    "exact_hessian_endpoint_rank": list(endpoint.rank()),
+                    "exact_hessian_endpoint_selection": endpoint_selection,
+                    "exact_hessian_seed_orientation": endpoint.seed_sign,
+                    "exact_hessian_source_direction": direction,
+                    "exact_hessian_recoveries": {"1": exact_record},
+                    "exact_hessian_proof": proof,
+                    "minimum_validated": True,
+                    "both_signs_succeeded": False,
+                    "partial_sign_success": False,
+                    "minimum_not_guaranteed": False,
+                    "sign_outcomes": session.get("sign_outcomes", {}),
+                }
+                _publish_pending_common_reference(
+                    job=job,
+                    job_root=job_root,
+                    source_direction=direction,
+                    selected=branch_paths,
+                    session_path=session_path,
+                    session_id=session_id,
+                    partial_binding=partial_binding,
+                    reference_safety=reference_safety,
+                    protocol=protocol,
+                    session_updates={
+                        "exact_hessian_status": "success",
+                        "exact_hessian_proof": proof,
+                        "exact_hessian_recoveries": {"1": exact_record},
+                        "exact_hessian_stage_outcomes": stage_outcomes,
+                        "minimum_validated": True,
+                    },
+                )
+                return None
+        if outcome.status not in {"success", "skipped_current"}:
+            failure_reason = f"stage{number}_{outcome.status}"
+            break
+        if number == endpoint.affected_stage:
+            proof = _exact_hessian_proof(
+                request.result_json,
+                output_dir=request.output_dir,
+                endpoint=endpoint,
+                protocol=protocol,
+            )
+            if proof is None:
+                failure_reason = "exact_initial_hessian_proof_missing_or_corrupt"
+                break
+    if failure_reason is not None:
+        current = _safe_load(session_path)
+        _atomic_json(
+            session_path,
+            {
+                **dict(current),
+                "status": "failed",
+                "exact_hessian_status": "failed",
+                "exact_hessian_failure_reason": failure_reason,
+                "exact_hessian_stage_outcomes": stage_outcomes,
+                "frequency_tree_corrections_used": tree_budget.used,
+                "completed_at": time.time(),
+            },
+        )
+        return None
+    stage5 = _safe_load(branch_paths[5])
+    try:
+        score, score_model = _frequency_candidate_score(
+            stage5,
+            state_label=endpoint.state_label,
+            thermal_model=protocol.thermal_model,
+        )
+    except (RuntimeError, TypeError, ValueError) as exc:
+        current = _safe_load(session_path)
+        _atomic_json(
+            session_path,
+            {
+                **dict(current),
+                "status": "failed",
+                "exact_hessian_status": "failed",
+                "exact_hessian_failure_reason": (
+                    f"stage5_positive_gate_result_invalid:{type(exc).__name__}:{exc}"
+                ),
+                "exact_hessian_stage_outcomes": stage_outcomes,
+                "completed_at": time.time(),
+            },
+        )
+        return None
+    pointer_payload = {
+        "schema_version": 1,
+        "status": "selected_frequency_recovery",
+        "tag": job.tag,
+        "direction": direction,
+        "frequency_recovery_session_id": session_id,
+        "frequency_recovery_source_attempt_id": session.get("source_attempt_id"),
+        "frequency_recovery_action_id": session.get("action_id"),
+        "frequency_recovery_diagnostic_sha256": endpoint.diagnostic_sha256,
+        "selection_policy": (
+            "target_progress_first_then_same_state_least_absolute_nonpositive_"
+            "frequency_then_one_fresh_same_method_exact_initial_hessian_then_"
+            "positive_frequency_gate"
+        ),
+        "state_label": endpoint.state_label,
+        "selected_mode_index_zero_based": endpoint.mode_index_zero_based,
+        "selected_sign": endpoint.seed_sign,
+        "selection_thermal_model": score_model,
+        "selected_state_gibbs_hartree": score,
+        "frequency_recovery_round": session.get("max_frequency_recovery_rounds", 3),
+        "max_frequency_recovery_rounds": session.get(
+            "max_frequency_recovery_rounds", 3
+        ),
+        "frequency_tree_correction_budget": tree_budget.limit,
+        "frequency_tree_corrections_used": tree_budget.used,
+        "exact_hessian_correction_budget": exact_limit,
+        "exact_hessian_corrections_used": 1,
+        "exact_hessian_status": "success",
+        "exact_hessian_endpoint_id": endpoint.endpoint_id,
+        "exact_hessian_seed_sha256": endpoint.seed_sha256,
+        "exact_hessian_seed_geometry_sha256": endpoint.seed_geometry_sha256,
+        "exact_hessian_endpoint": endpoint.to_dict(),
+        "exact_hessian_endpoint_rank": list(endpoint.rank()),
+        "exact_hessian_endpoint_selection": endpoint_selection,
+        "exact_hessian_seed_orientation": endpoint.seed_sign,
+        "exact_hessian_source_direction": direction,
+        "exact_hessian_recoveries": {
+            str(endpoint.affected_stage): {
+                "status": "success",
+                "minimum_validated": True,
+                "affected_stage": endpoint.affected_stage,
+                "source_direction": direction,
+                "endpoint_id": endpoint.endpoint_id,
+                "seed_sha256": endpoint.seed_sha256,
+                "seed_geometry_sha256": endpoint.seed_geometry_sha256,
+                "seed_orientation": endpoint.seed_sign,
+                "endpoint_rank": list(endpoint.rank()),
+                "endpoint": endpoint.to_dict(),
+                "proof": proof,
+            }
+        },
+        "minimum_validated": True,
+        "minimum_validation_scope": (
+            "harmonic_local_minimum_for_the_selected_state_and_geometry; "
+            "not_a_global_conformer_minimum_claim"
+        ),
+        "both_signs_succeeded": False,
+        "partial_sign_success": False,
+        "minimum_not_guaranteed": False,
+        "exact_hessian_proof": proof,
+        "sign_outcomes": session.get("sign_outcomes", {}),
+        "stage_result_paths": {
+            str(number): str(branch_paths[number]) for number in (1, 2, 4, 5)
+        },
+        "stage_result_sha256": {
+            str(number): file_sha256(branch_paths[number])
+            for number in (1, 2, 4, 5)
+        },
+    }
+    inherited_reference_safety = _authenticated_reference_safety_for_paths(
+        job_root=job_root,
+        job=job,
+        direction=direction,
+        protocol=protocol,
+        expected_paths=branch_paths,
+    )
+    pointer_payload = {
+        **pointer_payload,
+        **_merge_frequency_pointer_safety(
+            pointer_payload, inherited_reference_safety
+        ),
+    }
+    if endpoint.state_label == "reference_q":
+        _publish_full_common_reference(
+            job=job,
+            job_root=job_root,
+            source_direction=direction,
+            selected=branch_paths,
+            source_payload=pointer_payload,
+            session_path=session_path,
+            session_id=session_id,
+            protocol=protocol,
+            session_updates={
+                "exact_hessian_status": "success",
+                "exact_hessian_proof": proof,
+                "exact_hessian_stage_outcomes": stage_outcomes,
+                "minimum_validated": True,
+            },
+        )
+    else:
+        _atomic_json(
+            job_root / "pipeline" / f"active_paths.{direction}.json",
+            pointer_payload,
+        )
+        current = _safe_load(session_path)
+        _atomic_json(
+            session_path,
+            {
+                **dict(current),
+                "status": "success",
+                "exact_hessian_status": "success",
+                "exact_hessian_proof": proof,
+                "exact_hessian_stage_outcomes": stage_outcomes,
+                "minimum_validated": True,
+                "stage_result_paths": pointer_payload["stage_result_paths"],
+                "stage_result_sha256": pointer_payload["stage_result_sha256"],
+                "completed_at": time.time(),
+            },
+        )
+    return dict(branch_paths)
 
 
 def _frequency_recovery(
@@ -3281,6 +6586,12 @@ def _frequency_recovery(
     _session_path: Optional[Path] = None,
     _session_id: Optional[str] = None,
     _selection_metadata: Optional[Dict[str, Any]] = None,
+    _escalation_endpoints: Optional[List[FrequencyEscalationEndpoint]] = None,
+    _trusted_job_root: Optional[Path] = None,
+    _partial_reference_sink: Optional[List[Tuple[Any, ...]]] = None,
+    _root_sign_context: Optional[str] = None,
+    _resume_root_selection: bool = False,
+    _resume_branch_force_zero: bool = False,
 ) -> Optional[Dict[int, Path]]:
     if dry_run:
         # Frequency recovery is evidence-driven: signed seed branches can only
@@ -3288,11 +6599,20 @@ def _frequency_recovery(
         # create session ledgers, parent snapshots, or branch directories.
         return None
     root_call = _tree_budget is None
+    root_selection_call = root_call or _resume_root_selection
+    if _trusted_job_root is None:
+        _trusted_job_root = job_root.expanduser().resolve()
+    if _escalation_endpoints is None:
+        _escalation_endpoints = []
+    if _partial_reference_sink is None:
+        _partial_reference_sink = []
     tree_limit: Optional[int] = None
+    correction_snapshot: Mapping[str, Any] = {}
     if _max_rounds is None:
         root_decision = failed.decision if isinstance(failed.decision, Mapping) else {}
         raw_snapshot = root_decision.get("correction_budget_snapshot")
         snapshot = raw_snapshot if isinstance(raw_snapshot, Mapping) else {}
+        correction_snapshot = snapshot
 
         def used_before(key: str) -> int:
             value = snapshot.get(key, 0)
@@ -3326,10 +6646,7 @@ def _frequency_recovery(
     diagnostic = _safe_load(diagnostic_path)
     if diagnostic.get("tag") != job.tag:
         raise RuntimeError("Frequency diagnostic tag does not match the workflow job")
-    target_label = "reduction_q_minus_1" if direction == "reduction" else "oxidation_q_plus_1"
-    affected_stage = 1 if state_label == "reference_q" else 4 if state_label == target_label else None
-    if affected_stage is None:
-        raise RuntimeError(f"Unsupported frequency recovery state label: {state_label!r}")
+    affected_stage = _affected_frequency_stage(state_label, direction)
     parent_path = base_paths[affected_stage]
     parent = _safe_load(parent_path)
     expected_parent_stage = STAGE_NAME[affected_stage]
@@ -3375,6 +6692,74 @@ def _frequency_recovery(
             / "frequency_recovery_sessions"
             / f"session_{_session_id}.json"
         )
+        if force == 0:
+            session_root = _session_path.parent
+            matching_sessions: List[Tuple[Path, Mapping[str, Any]]] = []
+            if session_root.is_dir():
+                for candidate_path in sorted(session_root.glob("session_*.json")):
+                    candidate = _safe_load(candidate_path)
+                    legacy_exact_migration_candidate = bool(
+                        candidate.get("status") == "failed"
+                        and candidate.get("frequency_recovery_policy_version")
+                        != FREQUENCY_RECOVERY_POLICY_VERSION
+                        and candidate.get("frequency_tree_corrections_used")
+                        == candidate.get("frequency_tree_correction_budget")
+                        and candidate.get("exact_hessian_corrections_used", 0) == 0
+                    )
+                    authenticated_legacy_endpoints: List[
+                        FrequencyEscalationEndpoint
+                    ] = []
+                    if legacy_exact_migration_candidate:
+                        raw_legacy_endpoints = candidate.get(
+                            "frequency_escalation_endpoints"
+                        )
+                        if isinstance(raw_legacy_endpoints, list):
+                            for raw_endpoint in raw_legacy_endpoints:
+                                if not isinstance(raw_endpoint, Mapping):
+                                    continue
+                                rebound = _frequency_endpoint_from_record(
+                                    raw_endpoint,
+                                    trusted_job_root=job_root,
+                                    job=job,
+                                    direction=direction,
+                                )
+                                if rebound is not None:
+                                    authenticated_legacy_endpoints.append(rebound)
+                        if not authenticated_legacy_endpoints:
+                            authenticated_legacy_endpoints = (
+                                _legacy_frequency_endpoints(
+                                    session=candidate,
+                                    job=job,
+                                    job_root=job_root,
+                                    direction=direction,
+                                )
+                            )
+                    legacy_exact_migration = bool(authenticated_legacy_endpoints)
+                    if (
+                        candidate.get("schema_version") == 1
+                        and candidate.get("tag") == job.tag
+                        and candidate.get("direction") == direction
+                        and candidate.get("state_label") == state_label
+                        and candidate.get("diagnostic_sha256")
+                        == file_sha256(diagnostic_path)
+                        and candidate.get("parent_sha256") == file_sha256(parent_path)
+                        and (
+                            candidate.get("status")
+                            not in {"failed", "superseded_by_force_1"}
+                            or legacy_exact_migration
+                        )
+                    ):
+                        matching_sessions.append((candidate_path, candidate))
+            if len(matching_sessions) > 1:
+                raise RuntimeError(
+                    "multiple live frequency sessions match one immutable failure lineage"
+                )
+            if matching_sessions:
+                _session_path, matched_session = matching_sessions[0]
+                matched_id = matched_session.get("frequency_recovery_session_id")
+                if not isinstance(matched_id, str) or not matched_id:
+                    raise RuntimeError("matched frequency session has no valid identity")
+                _session_id = matched_id
         existing_session = _safe_load(_session_path)
         if existing_session:
             if (
@@ -3387,6 +6772,24 @@ def _frequency_recovery(
                 or existing_session.get("parent_sha256") != file_sha256(parent_path)
             ):
                 raise RuntimeError("frequency recovery session identity is corrupt")
+            if existing_session.get("status") in {
+                "pending_pointer_publication",
+                "pending_target_frequency_recovery",
+            }:
+                if not _reconcile_pending_common_reference_session(
+                    session_path=_session_path,
+                    session=existing_session,
+                    job_root=job_root,
+                    job=job,
+                    protocol=protocol,
+                ):
+                    raise RuntimeError(
+                        "pending common-reference session proof is missing or corrupt"
+                    )
+                # The reference tree is complete.  The caller must return to
+                # normal FORCE=0 planning so Stage 4/5 receive a fresh target
+                # state session and independent 3+1 budget.
+                return None
             pointer = _safe_load(
                 job_root / "pipeline" / f"active_paths.{direction}.json"
             )
@@ -3395,13 +6798,43 @@ def _frequency_recovery(
                 and pointer.get("frequency_recovery_session_id") == _session_id
             ):
                 selected_existing = _active_paths(
-                    job_root, job.tag, direction, force=0
+                    job_root,
+                    job.tag,
+                    direction,
+                    force=0,
+                    job=job,
+                    protocol=protocol,
                 )
                 canonical_existing = _canonical_paths(job_root, job.tag, direction)
                 if any(
                     selected_existing[number] != canonical_existing[number]
                     for number in (1, 2, 4, 5)
                 ):
+                    if (
+                        pointer.get("exact_hessian_status") == "success"
+                        and existing_session.get("status") == "running"
+                        and existing_session.get("exact_hessian_status") == "running"
+                        and existing_session.get("exact_hessian_corrections_used")
+                        == 1
+                    ):
+                        existing_session = {
+                            **dict(existing_session),
+                            "status": "success",
+                            "exact_hessian_status": "success",
+                            "exact_hessian_proof": pointer.get(
+                                "exact_hessian_proof"
+                            ),
+                            "minimum_validated": True,
+                            "stage_result_paths": pointer.get(
+                                "stage_result_paths"
+                            ),
+                            "stage_result_sha256": pointer.get(
+                                "stage_result_sha256"
+                            ),
+                            "reconciled_from_authenticated_active_pointer": True,
+                            "completed_at": time.time(),
+                        }
+                        _atomic_json(_session_path, existing_session)
                     if _selection_metadata is not None:
                         _selection_metadata.update(
                             {
@@ -3411,11 +6844,318 @@ def _frequency_recovery(
                             }
                         )
                     return selected_existing
-            # running means a prior coordinator died mid-tree; failed means the
-            # charged correction already completed without a selectable
-            # minimum.  Both are fail-closed under FORCE=0 and cannot reset the
-            # tree ledger merely because the coordinator was invoked again.
+            raw_endpoint_records = existing_session.get(
+                "frequency_escalation_endpoints", []
+            )
+            persisted_endpoints: List[FrequencyEscalationEndpoint] = []
+            if isinstance(raw_endpoint_records, list):
+                for raw_endpoint in raw_endpoint_records:
+                    if not isinstance(raw_endpoint, Mapping):
+                        continue
+                    rebound = _frequency_endpoint_from_record(
+                        raw_endpoint,
+                        trusted_job_root=job_root,
+                        job=job,
+                        direction=direction,
+                    )
+                    if rebound is not None:
+                        persisted_endpoints.append(rebound)
+            legacy_policy = (
+                existing_session.get("frequency_recovery_policy_version")
+                != FREQUENCY_RECOVERY_POLICY_VERSION
+            )
+            if legacy_policy and not persisted_endpoints:
+                persisted_endpoints = _legacy_frequency_endpoints(
+                    session=existing_session,
+                    job=job,
+                    job_root=job_root,
+                    direction=direction,
+                )
+            raw_tree_limit = existing_session.get(
+                "frequency_tree_correction_budget", tree_limit
+            )
+            raw_tree_used = existing_session.get(
+                "frequency_tree_corrections_used", 0
+            )
+            observed_partials = _validated_cross_state_partial_observations(
+                existing_session,
+                job_root=job_root,
+                job=job,
+                protocol=protocol,
+            )
+            inflight_plans = _validated_inflight_frequency_branch_plans(
+                existing_session,
+                job_root=job_root,
+            )
+            observed_root_signs = {item[2] for item in observed_partials}
+            # The expected signs are committed in the same first session write,
+            # before either branch launches.  Therefore a crash after the plus
+            # observation but before the minus plan cannot make the tree look
+            # complete.  A terminal sign outcome is also accepted as evidence
+            # that the orientation was actually attempted.
+            outstanding_inflight_signs = _outstanding_expected_root_signs(
+                existing_session,
+                observed_root_signs=observed_root_signs,
+                inflight_plans=inflight_plans,
+                legacy_policy=legacy_policy,
+            )
+            if (
+                observed_partials
+                and isinstance(raw_tree_limit, int)
+                and isinstance(raw_tree_used, int)
+                and raw_tree_limit > 0
+                and raw_tree_used == raw_tree_limit
+                and not outstanding_inflight_signs
+                and not (
+                    existing_session.get("exact_hessian_corrections_used") == 1
+                    and existing_session.get("exact_hessian_status") == "running"
+                )
+            ):
+                selected_observation = min(
+                    observed_partials, key=lambda item: item[0]
+                )
+                score, model, selected_sign, selected_paths, binding, _ = (
+                    selected_observation
+                )
+                observed_signs = {item[2] for item in observed_partials}
+                both_observed = observed_signs == {"plus", "minus"}
+                reference_safety = {
+                    "frequency_recovery_session_id": _session_id,
+                    "frequency_recovery_source_attempt_id": existing_session.get(
+                        "source_attempt_id"
+                    ),
+                    "frequency_recovery_action_id": existing_session.get("action_id"),
+                    "frequency_recovery_diagnostic_sha256": existing_session.get(
+                        "diagnostic_sha256"
+                    ),
+                    "selected_sign": selected_sign,
+                    "selection_thermal_model": model,
+                    "selected_state_gibbs_hartree": score,
+                    "frequency_tree_correction_budget": raw_tree_limit,
+                    "frequency_tree_corrections_used": raw_tree_used,
+                    "minimum_validated": True,
+                    "both_signs_succeeded": both_observed,
+                    "partial_sign_success": not both_observed,
+                    "minimum_not_guaranteed": not both_observed,
+                    "sign_outcomes": existing_session.get("sign_outcomes", {}),
+                }
+                _publish_pending_common_reference(
+                    job=job,
+                    job_root=job_root,
+                    source_direction=direction,
+                    selected=selected_paths,
+                    session_path=_session_path,
+                    session_id=_session_id,
+                    partial_binding=binding,
+                    reference_safety=reference_safety,
+                    protocol=protocol,
+                )
+                return None
+            if (
+                isinstance(raw_tree_limit, int)
+                and not isinstance(raw_tree_limit, bool)
+                and isinstance(raw_tree_used, int)
+                and not isinstance(raw_tree_used, bool)
+                and raw_tree_limit > 0
+                and raw_tree_used == raw_tree_limit
+                and not outstanding_inflight_signs
+                and persisted_endpoints
+            ):
+                raw_basis = existing_session.get("exact_hessian_budget_basis")
+                exact_basis = (
+                    dict(raw_basis)
+                    if isinstance(raw_basis, Mapping)
+                    else _exact_hessian_budget_basis(
+                        protocol=protocol,
+                        retry_policy=retry_policy,
+                        correction_snapshot=correction_snapshot,
+                        displacement_used=raw_tree_used,
+                    )
+                )
+                exact_limit = int(
+                    existing_session.get(
+                        "exact_hessian_correction_budget",
+                        exact_basis.get("effective_limit", 0),
+                    )
+                )
+                exact_used = int(
+                    existing_session.get("exact_hessian_corrections_used", 0)
+                )
+                exact_status = str(
+                    existing_session.get("exact_hessian_status") or "not_started"
+                )
+                if legacy_policy and exact_used == 0:
+                    # One-time policy migration: retain the already charged 3/3
+                    # displacement ledger and expose only the newly implemented
+                    # exact-Hessian budget.  This also repairs the historical
+                    # status=running terminal left by the FrozenDict crash.
+                    migrated_exact_limit = int(
+                        exact_basis.get("effective_limit", 0)
+                    )
+                    existing_session = {
+                        **dict(existing_session),
+                        "status": (
+                            "running" if migrated_exact_limit > 0 else "failed"
+                        ),
+                        "frequency_recovery_policy_version": (
+                            FREQUENCY_RECOVERY_POLICY_VERSION
+                        ),
+                        "frequency_escalation_endpoints": [
+                            item.to_dict() for item in persisted_endpoints
+                        ],
+                        "exact_hessian_budget_basis": exact_basis,
+                        "exact_hessian_correction_budget": migrated_exact_limit,
+                        "exact_hessian_corrections_used": 0,
+                        "exact_hessian_status": (
+                            "eligible"
+                            if migrated_exact_limit > 0
+                            else "disabled_by_retry_budget"
+                        ),
+                        "policy_migration": {
+                            "from": "legacy-displacement-only",
+                            "to": FREQUENCY_RECOVERY_POLICY_VERSION,
+                            "preserved_frequency_tree_corrections_used": raw_tree_used,
+                            "migrated_at": time.time(),
+                        },
+                        "completed_at": (
+                            None if migrated_exact_limit > 0 else time.time()
+                        ),
+                        "updated_at": time.time(),
+                    }
+                    _atomic_json(_session_path, existing_session)
+                    exact_limit = migrated_exact_limit
+                    exact_status = (
+                        "eligible"
+                        if migrated_exact_limit > 0
+                        else "disabled_by_retry_budget"
+                    )
+                if (
+                    exact_limit > 0
+                    and exact_used in {0, 1}
+                    and (
+                        exact_used == 0
+                        or (exact_used == 1 and exact_status == "running")
+                    )
+                ):
+                    _tree_budget = FrequencyCorrectionLedger(
+                        limit=raw_tree_limit,
+                        used=raw_tree_used,
+                        state_path=_session_path,
+                        session_id=_session_id,
+                        state_label=str(existing_session.get("state_label") or state_label),
+                    )
+                    selected_endpoint, endpoint_selection = (
+                        _select_frequency_endpoint(persisted_endpoints)
+                    )
+                    if exact_used == 1:
+                        selected_id = existing_session.get(
+                            "exact_hessian_endpoint_id"
+                        )
+                        matches = [
+                            item
+                            for item in persisted_endpoints
+                            if item.endpoint_id == selected_id
+                        ]
+                        if len(matches) != 1:
+                            raise RuntimeError(
+                                "durable exact-Hessian endpoint is missing or ambiguous"
+                            )
+                        selected_endpoint = matches[0]
+                    selection_session = _safe_load(_session_path)
+                    _atomic_json(
+                        _session_path,
+                        {
+                            **dict(selection_session),
+                            "exact_hessian_endpoint_selection": {
+                                **endpoint_selection,
+                                "selected_endpoint_id": selected_endpoint.endpoint_id,
+                            },
+                            "updated_at": time.time(),
+                        },
+                    )
+                    selected_exact = _run_exact_hessian_escalation(
+                        job=job,
+                        job_root=job_root,
+                        direction=direction,
+                        endpoint=selected_endpoint,
+                        protocol=protocol,
+                        run_id=run_id,
+                        retry_policy=retry_policy,
+                        admission=admission,
+                        job_lock_fd=job_lock_fd,
+                        session_path=_session_path,
+                        session_id=_session_id,
+                        tree_budget=_tree_budget,
+                    )
+                    if selected_exact is not None and _selection_metadata is not None:
+                        exact_pointer = _safe_load(
+                            job_root
+                            / "pipeline"
+                            / f"active_paths.{direction}.json"
+                        )
+                        _selection_metadata.update(
+                            _frequency_pointer_safety(exact_pointer)
+                        )
+                    return selected_exact
+            if (
+                existing_session.get("status") == "running"
+                and existing_session.get("state_label") == "reference_q"
+                and (
+                    observed_partials
+                    or inflight_plans
+                    or outstanding_inflight_signs
+                )
+                and isinstance(raw_tree_limit, int)
+                and isinstance(raw_tree_used, int)
+                and 0 <= raw_tree_used <= raw_tree_limit
+                and (
+                    raw_tree_used < raw_tree_limit or bool(outstanding_inflight_signs)
+                )
+            ):
+                resumed_budget = FrequencyCorrectionLedger(
+                    limit=raw_tree_limit,
+                    used=raw_tree_used,
+                    state_path=_session_path,
+                    session_id=_session_id,
+                    state_label="reference_q",
+                )
+                return _frequency_recovery(
+                    job=job,
+                    job_root=job_root,
+                    direction=direction,
+                    base_paths=base_paths,
+                    failed=failed,
+                    protocol=protocol,
+                    force=force,
+                    run_id=run_id,
+                    retry_policy=retry_policy,
+                    dry_run=dry_run,
+                    admission=admission,
+                    job_lock_fd=job_lock_fd,
+                    _round=0,
+                    _max_rounds=int(
+                        existing_session.get("max_frequency_recovery_rounds", 3)
+                    ),
+                    _tree_budget=resumed_budget,
+                    _session_path=_session_path,
+                    _session_id=_session_id,
+                    _selection_metadata=_selection_metadata,
+                    _escalation_endpoints=persisted_endpoints,
+                    _trusted_job_root=job_root,
+                    _partial_reference_sink=list(observed_partials),
+                    _resume_root_selection=True,
+                    _resume_branch_force_zero=True,
+                )
+            # A non-exhausted orphan tree cannot be granted free displacement
+            # corrections, and a charged terminal exact attempt cannot be run
+            # twice.  Both remain fail-closed under FORCE=0.
             return None
+        exact_budget_basis = _exact_hessian_budget_basis(
+            protocol=protocol,
+            retry_policy=retry_policy,
+            correction_snapshot=correction_snapshot,
+            displacement_used=tree_limit,
+        )
         _atomic_json(
             _session_path,
             {
@@ -3433,6 +7173,25 @@ def _frequency_recovery(
                 "parent_sha256": file_sha256(parent_path),
                 "frequency_tree_correction_budget": tree_limit,
                 "frequency_tree_corrections_used": 1,
+                "frequency_recovery_policy_version": (
+                    FREQUENCY_RECOVERY_POLICY_VERSION
+                ),
+                "max_frequency_recovery_rounds": _max_rounds,
+                # Both root orientations are part of one immutable recovery
+                # action.  Recording the obligation before the first launch is
+                # what makes plus-complete/minus-not-started crash-resumable.
+                "expected_root_signs": ["plus", "minus"],
+                "frequency_escalation_endpoints": [],
+                "exact_hessian_budget_basis": exact_budget_basis,
+                "exact_hessian_correction_budget": exact_budget_basis[
+                    "effective_limit"
+                ],
+                "exact_hessian_corrections_used": 0,
+                "exact_hessian_status": (
+                    "not_started"
+                    if exact_budget_basis["effective_limit"] > 0
+                    else "disabled"
+                ),
                 "originating_run_id": run_id,
                 "force_mode": force,
                 "started_at": time.time(),
@@ -3446,12 +7205,14 @@ def _frequency_recovery(
             used=1,
             state_path=_session_path,
             session_id=_session_id,
+            state_label=state_label,
         )
     if _tree_budget is None or _session_path is None or _session_id is None:
         raise RuntimeError("frequency recovery session/ledger was not initialized")
     candidates: List[
         Tuple[float, str, str, Dict[int, Path], Dict[str, Any]]
     ] = []
+    partial_reference_candidates = _partial_reference_sink
     sign_outcomes: Dict[str, Any] = {}
     most_negative = seed_records[0]
     recovery_identity = uuid.uuid5(
@@ -3469,7 +7230,18 @@ def _frequency_recovery(
         ),
     ).hex[:20]
     for sign in ("plus", "minus"):
+        if (
+            _resume_root_selection
+            and _root_sign_context is None
+            and any(item[2] == sign for item in partial_reference_candidates)
+        ):
+            sign_outcomes[sign] = {
+                "status": "success_reference_state_only",
+                "source": "durable_cross_state_partial_observation",
+            }
+            continue
         candidate_safety: Dict[str, Any] = {}
+        reference_partial_for_sign = False
         raw_seed = most_negative.get(f"{sign}_xyz_path")
         if not isinstance(raw_seed, str):
             raise RuntimeError("Verified frequency record unexpectedly lacks one signed seed")
@@ -3488,6 +7260,65 @@ def _frequency_recovery(
         parent_snapshot = _snapshot_parent(
             parent_path, branch_root / "provenance", f"stage{affected_stage}"
         )
+        _persist_frequency_branch_plan(
+            session_path=_session_path,
+            session_id=_session_id,
+            round_index=_round,
+            root_sign=_root_sign_context or sign,
+            local_sign=sign,
+            branch_root=branch_root,
+            diagnostic_path=diagnostic_path,
+            seed_path=seed_path,
+            parent_snapshot=parent_snapshot,
+        )
+        if _resume_branch_force_zero and branch_paths[5].is_file():
+            existing_failed_stage5 = _safe_load(branch_paths[5])
+            binding = _authenticated_reference_partial_success(
+                failed_result=existing_failed_stage5,
+                failed_stage5_path=branch_paths[5],
+                selected=branch_paths,
+                job=job,
+                source_direction=direction,
+                protocol=protocol,
+                trusted_job_root=_trusted_job_root,
+            )
+            if binding is not None:
+                score, model = _reference_partial_candidate_score(
+                    binding,
+                    stage2_path=branch_paths[2],
+                    thermal_model=protocol.thermal_model,
+                )
+                durable = _persist_cross_state_partial_observation(
+                    failed_result=existing_failed_stage5,
+                    failed_stage5_path=branch_paths[5],
+                    selected=branch_paths,
+                    job=job,
+                    direction=direction,
+                    protocol=protocol,
+                    ledger=_tree_budget,
+                    root_sign=_root_sign_context or sign,
+                )
+                if durable is None:
+                    raise RuntimeError(
+                        "authenticated orphan partial could not be persisted"
+                    )
+                partial_reference_candidates.append(
+                    (
+                        score,
+                        model,
+                        _root_sign_context or sign,
+                        dict(branch_paths),
+                        dict(binding),
+                        {},
+                    )
+                )
+                sign_outcomes[sign] = {
+                    "status": "success_reference_state_only",
+                    "source": "authenticated_orphan_stage5_result",
+                    "score_hartree": score,
+                    "thermal_model": model,
+                }
+                continue
         recovery_args = [
             "--frequency-recovery-diagnostic-json",
             str(diagnostic_path),
@@ -3500,7 +7331,7 @@ def _frequency_recovery(
             job=job,
             job_root=branch_root,
             protocol=protocol,
-            force=1,
+            force=0 if _resume_branch_force_zero else 1,
             run_id=(
                 f"{run_id}:{job.tag}:{direction}:freq:"
                 f"{int(most_negative['mode_index_zero_based'])}:{sign}"
@@ -3509,6 +7340,7 @@ def _frequency_recovery(
             dry_run=dry_run,
             admission=admission,
             frequency_correction_ledger=_tree_budget,
+            frequency_root_sign_context=_root_sign_context or sign,
             job_lock_fd=job_lock_fd,
         )
         sequence = [1, 2, 4, 5] if affected_stage == 1 else [4, 5]
@@ -3538,14 +7370,95 @@ def _frequency_recovery(
             stage_outcomes[f"stage{number}"] = {
                 "status": outcome.status,
                 "result_json": str(request.result_json),
+                "result_sha256": (
+                    file_sha256(request.result_json)
+                    if request.result_json.is_file()
+                    else None
+                ),
                 "decision": outcome.decision,
             }
+            if number == 5 and outcome.status in {
+                "frequency_recovery_required",
+                "exhausted",
+            }:
+                endpoint = _frequency_endpoint_from_failure(
+                    job=job,
+                    trusted_job_root=_trusted_job_root,
+                    direction=direction,
+                    branch_paths=branch_paths,
+                    failed_result=outcome.result,
+                )
+                if (
+                    endpoint is not None
+                    and endpoint.state_label == state_label
+                    and all(
+                    known.endpoint_id != endpoint.endpoint_id
+                    for known in _escalation_endpoints
+                    )
+                ):
+                    _escalation_endpoints.append(endpoint)
+                    _persist_frequency_endpoint(
+                        _session_path,
+                        session_id=_session_id,
+                        endpoint=endpoint,
+                    )
+                try:
+                    exposed_state, _, _ = _frequency_seeds(outcome.result)
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    exposed_state = ""
+                expected_target = (
+                    "reduction_q_minus_1"
+                    if direction == "reduction"
+                    else "oxidation_q_plus_1"
+                )
+                if state_label == "reference_q" and exposed_state == expected_target:
+                    partial_binding = _authenticated_reference_partial_success(
+                        failed_result=outcome.result,
+                        failed_stage5_path=request.result_json,
+                        selected=branch_paths,
+                        job=job,
+                        source_direction=direction,
+                        protocol=protocol,
+                        trusted_job_root=_trusted_job_root,
+                    )
+                    if partial_binding is not None:
+                        try:
+                            partial_score, partial_model = (
+                                _reference_partial_candidate_score(
+                                    partial_binding,
+                                    stage2_path=branch_paths[2],
+                                    thermal_model=protocol.thermal_model,
+                                )
+                            )
+                        except (KeyError, RuntimeError, TypeError, ValueError):
+                            partial_binding = None
+                    if partial_binding is not None:
+                        reference_partial_for_sign = True
+                        partial_reference_candidates.append(
+                            (
+                                partial_score,
+                                partial_model,
+                                _root_sign_context or sign,
+                                dict(branch_paths),
+                                dict(partial_binding),
+                                dict(stage_outcomes),
+                            )
+                        )
+                        sign_outcomes[sign] = {
+                            "status": "success_reference_state_only",
+                            "target_state_status": outcome.status,
+                            "score_hartree": partial_score,
+                            "thermal_model": partial_model,
+                            "stages": stage_outcomes,
+                        }
             if (
                 number == 5
                 and outcome.status == "frequency_recovery_required"
                 and _round + 1 < _max_rounds
+                and not reference_partial_for_sign
             ):
                 nested_safety: Dict[str, Any] = {}
+                partial_count_before_nested = len(partial_reference_candidates)
                 nested = _frequency_recovery(
                     job=job,
                     job_root=branch_root,
@@ -3568,6 +7481,11 @@ def _frequency_recovery(
                     _session_path=_session_path,
                     _session_id=_session_id,
                     _selection_metadata=nested_safety,
+                    _escalation_endpoints=_escalation_endpoints,
+                    _trusted_job_root=_trusted_job_root,
+                    _partial_reference_sink=partial_reference_candidates,
+                    _root_sign_context=_root_sign_context or sign,
+                    _resume_branch_force_zero=_resume_branch_force_zero,
                 )
                 if nested is not None:
                     branch_paths = nested
@@ -3581,6 +7499,13 @@ def _frequency_recovery(
                         },
                     }
                     break
+                if len(partial_reference_candidates) > partial_count_before_nested:
+                    reference_partial_for_sign = True
+                    sign_outcomes[sign] = {
+                        "status": "success_reference_state_only",
+                        "source": "nested_frequency_recovery",
+                        "stages": stage_outcomes,
+                    }
             if outcome.status not in {"success", "skipped_current", "dry_run"}:
                 success = False
                 break
@@ -3628,13 +7553,131 @@ def _frequency_recovery(
                 (0.0, protocol.thermal_model, sign, dict(branch_paths), {})
             )
             sign_outcomes[sign] = {"status": "dry_run", "stages": stage_outcomes}
+        elif reference_partial_for_sign:
+            # Already recorded above; keep it distinct from a failed reference
+            # branch while the opposite displacement sign is still attempted.
+            pass
         else:
             sign_outcomes[sign] = {"status": "failed", "stages": stage_outcomes}
+    if (
+        root_selection_call
+        and partial_reference_candidates
+        and state_label == "reference_q"
+    ):
+        selected_partial = min(partial_reference_candidates, key=lambda item: item[0])
+        best_complete_score = min((item[0] for item in candidates), default=math.inf)
+        if selected_partial[0] < best_complete_score:
+            (
+                partial_score,
+                partial_model,
+                partial_sign,
+                partial_paths,
+                partial_binding,
+                _,
+            ) = selected_partial
+            reference_success_count = len(
+                {item[2] for item in partial_reference_candidates}
+                | {item[2] for item in candidates}
+            )
+            reference_both_signs = reference_success_count == 2
+            session = _safe_load(_session_path)
+            reference_safety = {
+                "frequency_recovery_session_id": _session_id,
+                "frequency_recovery_source_attempt_id": session.get(
+                    "source_attempt_id"
+                ),
+                "frequency_recovery_action_id": session.get("action_id"),
+                "frequency_recovery_diagnostic_sha256": file_sha256(diagnostic_path),
+                "selected_mode_index_zero_based": int(
+                    most_negative["mode_index_zero_based"]
+                ),
+                "selected_sign": partial_sign,
+                "selection_thermal_model": partial_model,
+                "selected_state_gibbs_hartree": partial_score,
+                "frequency_recovery_round": _round,
+                "max_frequency_recovery_rounds": _max_rounds,
+                "frequency_tree_correction_budget": _tree_budget.limit,
+                "frequency_tree_corrections_used": _tree_budget.used,
+                "minimum_validated": True,
+                "both_signs_succeeded": reference_both_signs,
+                "partial_sign_success": not reference_both_signs,
+                "minimum_not_guaranteed": not reference_both_signs,
+                "sign_outcomes": dict(sign_outcomes),
+            }
+            _publish_pending_common_reference(
+                job=job,
+                job_root=_trusted_job_root,
+                source_direction=direction,
+                selected=partial_paths,
+                session_path=_session_path,
+                session_id=_session_id,
+                partial_binding=partial_binding,
+                reference_safety=reference_safety,
+                protocol=protocol,
+            )
+            return None
     # Both signs are always attempted.  A sole state-valid positive minimum is
     # usable, but the pointer records that the two-sided minimum comparison is
     # incomplete rather than pretending the failed branch never existed.
     if not candidates:
-        if root_call:
+        if root_selection_call:
+            session = _safe_load(_session_path)
+            _atomic_json(
+                _session_path,
+                {
+                    **dict(session),
+                    "status": "running",
+                    "frequency_tree_corrections_used": _tree_budget.used,
+                    "sign_outcomes": sign_outcomes,
+                    "updated_at": time.time(),
+                },
+            )
+            if (
+                _tree_budget.used == _tree_budget.limit
+                and _escalation_endpoints
+                and int(
+                    _safe_load(_session_path).get(
+                        "exact_hessian_correction_budget", 0
+                    )
+                )
+                > 0
+            ):
+                selected_endpoint, endpoint_selection = (
+                    _select_frequency_endpoint(_escalation_endpoints)
+                )
+                selection_session = _safe_load(_session_path)
+                _atomic_json(
+                    _session_path,
+                    {
+                        **dict(selection_session),
+                        "exact_hessian_endpoint_selection": endpoint_selection,
+                        "updated_at": time.time(),
+                    },
+                )
+                selected_exact = _run_exact_hessian_escalation(
+                    job=job,
+                    job_root=_trusted_job_root,
+                    direction=direction,
+                    endpoint=selected_endpoint,
+                    protocol=protocol,
+                    run_id=run_id,
+                    retry_policy=retry_policy,
+                    admission=admission,
+                    job_lock_fd=job_lock_fd,
+                    session_path=_session_path,
+                    session_id=_session_id,
+                    tree_budget=_tree_budget,
+                )
+                if selected_exact is not None and _selection_metadata is not None:
+                    exact_pointer = _safe_load(
+                        _trusted_job_root
+                        / "pipeline"
+                        / f"active_paths.{direction}.json"
+                    )
+                    _selection_metadata.update(
+                        _frequency_pointer_safety(exact_pointer)
+                    )
+                return selected_exact
             session = _safe_load(_session_path)
             _atomic_json(
                 _session_path,
@@ -3643,6 +7686,13 @@ def _frequency_recovery(
                     "status": "failed",
                     "frequency_tree_corrections_used": _tree_budget.used,
                     "sign_outcomes": sign_outcomes,
+                    "exact_hessian_status": (
+                        "ineligible_displacement_budget_not_exhausted"
+                        if _tree_budget.used != _tree_budget.limit
+                        else "ineligible_no_authenticated_endpoint"
+                        if not _escalation_endpoints
+                        else "disabled"
+                    ),
                     "completed_at": time.time(),
                 },
             )
@@ -3655,9 +7705,23 @@ def _frequency_recovery(
         or safety.get("partial_sign_success") is True
         for _, _, _, _, safety in candidates
     )
-    partial_sign_success = len(candidates) == 1 or nested_minimum_not_guaranteed
-    minimum_not_guaranteed = len(candidates) == 1 or nested_minimum_not_guaranteed
-    both_signs_succeeded = len(candidates) == 2 and not minimum_not_guaranteed
+    reference_candidate_count = (
+        len(
+            {item[2] for item in candidates}
+            | {item[2] for item in partial_reference_candidates}
+        )
+        if state_label == "reference_q"
+        else len(candidates)
+    )
+    partial_sign_success = (
+        reference_candidate_count == 1 or nested_minimum_not_guaranteed
+    )
+    minimum_not_guaranteed = (
+        reference_candidate_count == 1 or nested_minimum_not_guaranteed
+    )
+    both_signs_succeeded = (
+        reference_candidate_count == 2 and not minimum_not_guaranteed
+    )
     if not dry_run:
         pointer_payload = {
             "schema_version": 1,
@@ -3685,6 +7749,11 @@ def _frequency_recovery(
             "both_signs_succeeded": both_signs_succeeded,
             "partial_sign_success": partial_sign_success,
             "minimum_not_guaranteed": minimum_not_guaranteed,
+            "minimum_validated": True,
+            "minimum_validation_scope": (
+                "harmonic_local_minimum_for_the_selected_state_and_geometry; "
+                "not_a_global_conformer_minimum_claim"
+            ),
             "selected_candidate_nested_frequency_recovery_safety": (
                 dict(selected_safety) if selected_safety else None
             ),
@@ -3698,11 +7767,48 @@ def _frequency_recovery(
                 if path.is_file()
             },
         }
-        _atomic_json(
-            job_root / "pipeline" / f"active_paths.{direction}.json",
-            pointer_payload,
+        inherited_reference_safety = _authenticated_reference_safety_for_paths(
+            job_root=job_root,
+            job=job,
+            direction=direction,
+            protocol=protocol,
+            expected_paths=selected,
         )
-        if root_call:
+        pointer_payload = {
+            **pointer_payload,
+            **_merge_frequency_pointer_safety(
+                pointer_payload, inherited_reference_safety
+            ),
+        }
+        if state_label == "reference_q" and root_selection_call:
+            _publish_full_common_reference(
+                job=job,
+                job_root=_trusted_job_root,
+                source_direction=direction,
+                selected=selected,
+                source_payload=pointer_payload,
+                session_path=_session_path,
+                session_id=_session_id,
+                protocol=protocol,
+                session_updates={
+                    "frequency_tree_corrections_used": _tree_budget.used,
+                    "selected_sign": selected_sign,
+                    "partial_sign_success": partial_sign_success,
+                    "minimum_not_guaranteed": minimum_not_guaranteed,
+                    "minimum_validated": True,
+                    "both_signs_succeeded": both_signs_succeeded,
+                    "selected_candidate_nested_frequency_recovery_safety": (
+                        dict(selected_safety) if selected_safety else None
+                    ),
+                    "sign_outcomes": sign_outcomes,
+                },
+            )
+        else:
+            _atomic_json(
+                job_root / "pipeline" / f"active_paths.{direction}.json",
+                pointer_payload,
+            )
+        if root_selection_call and state_label != "reference_q":
             session = _safe_load(_session_path)
             _atomic_json(
                 _session_path,
@@ -3713,6 +7819,7 @@ def _frequency_recovery(
                     "selected_sign": selected_sign,
                     "partial_sign_success": partial_sign_success,
                     "minimum_not_guaranteed": minimum_not_guaranteed,
+                    "minimum_validated": True,
                     "both_signs_succeeded": both_signs_succeeded,
                     "selected_candidate_nested_frequency_recovery_safety": (
                         dict(selected_safety) if selected_safety else None
@@ -3749,6 +7856,12 @@ def _execute_job_unlocked(
     job_root = project_root / "jobs" / job.tag
     if not dry_run:
         job_root.mkdir(parents=True, exist_ok=True)
+    if force == 0 and not dry_run:
+        _reconcile_interrupted_pending_publications(
+            job_root=job_root,
+            job=job,
+            protocol=protocol,
+        )
     record: Dict[str, Any] = {
         "case_id": job.case_id,
         "conformer_id": job.conformer_id,
@@ -3804,8 +7917,19 @@ def _execute_job_unlocked(
     shared_reference_override: Optional[Dict[int, Path]] = None
     shared_reference_safety: Dict[str, Any] = {}
     shared_reference_source_direction: Optional[str] = None
+    sequential_pending_stop = False
     for direction in job.directions:
         outcomes = dict(shared_outcomes)
+        if sequential_pending_stop:
+            record["directions"][direction] = {
+                "stages": outcomes,
+                "status": "failed",
+                "pending_reason": (
+                    "new common reference selected; target-state frequency "
+                    "recovery starts with a fresh budget on the next FORCE=0 run"
+                ),
+            }
+            continue
         if not shared_ok:
             record["directions"][direction] = {
                 "stages": outcomes,
@@ -3956,34 +8080,12 @@ def _execute_job_unlocked(
                                     "a later direction selected a different "
                                     "reference-state frequency-recovery minimum; rerun required"
                                 )
-                                prior_paths = _active_paths(
-                                    job_root, job.tag, prior_direction, force=0
-                                )
-                                prior_paths[1] = paths[1]
-                                prior_paths[2] = paths[2]
-                                _atomic_json(
-                                    job_root
-                                    / "pipeline"
-                                    / f"active_paths.{prior_direction}.json",
-                                    {
-                                        **selected_reference_safety,
-                                        "schema_version": 1,
-                                        "status": "selected_frequency_recovery",
-                                        "tag": job.tag,
-                                        "direction": prior_direction,
-                                        "selection_policy": "new_common_reference_pending_direction_recompute",
-                                        "state_label": "reference_q",
-                                        "stage_result_paths": {
-                                            str(key): str(value)
-                                            for key, value in prior_paths.items()
-                                        },
-                                        "stage_result_sha256": {
-                                            str(key): file_sha256(value)
-                                            for key, value in prior_paths.items()
-                                            if value.is_file()
-                                        },
-                                    },
-                                )
+                                # The job-wide publication transaction already
+                                # installed an authenticated pending pointer for
+                                # every non-source direction before the source
+                                # recovery returned.  Rewriting it here would
+                                # create an unauthenticated mixed-reference
+                                # crash window.
                         if (
                             paths_before_recovery[1] == paths[1]
                             and paths_before_recovery[2] == paths[2]
@@ -3991,6 +8093,55 @@ def _execute_job_unlocked(
                             raise RuntimeError(
                                 "reference frequency recovery did not replace shared Stage 1/2 paths"
                             )
+                    break
+                pending_pointer = _safe_load(
+                    job_root / "pipeline" / f"active_paths.{direction}.json"
+                )
+                if (
+                    frequency_state_label == "reference_q"
+                    and pending_pointer.get("pending_common_reference_policy_version")
+                    == PENDING_COMMON_REFERENCE_POLICY_VERSION
+                    and _pending_common_reference_payload_valid(
+                        pending_pointer,
+                        job_root=job_root,
+                        job=job,
+                        direction=direction,
+                        protocol=protocol,
+                    )
+                ):
+                    pending_paths = _validated_active_paths(
+                        job=job,
+                        job_root=job_root,
+                        direction=direction,
+                        protocol=protocol,
+                        force=0,
+                        run_id=run_id,
+                        mutate=False,
+                    )
+                    shared_reference_override = {
+                        1: pending_paths[1],
+                        2: pending_paths[2],
+                    }
+                    shared_reference_safety = _frequency_pointer_safety(
+                        pending_pointer
+                    )
+                    shared_reference_source_direction = direction
+                    outcomes["frequency_recovery"] = {
+                        "status": "pending_target_frequency_recovery",
+                        "selection_policy": pending_pointer.get("selection_policy"),
+                        "selected_reference_paths": {
+                            "1": str(pending_paths[1]),
+                            "2": str(pending_paths[2]),
+                        },
+                    }
+                    for prior in record["directions"].values():
+                        prior["status"] = "failed"
+                        prior["invalidated_reason"] = (
+                            "new common reference minimum selected; direction-specific "
+                            "Stage 4/5 must be recomputed"
+                        )
+                    required_failed = True
+                    sequential_pending_stop = True
                     break
             if outcome.status not in accepted:
                 required_failed = True
@@ -4143,7 +8294,12 @@ def execute_job(
             # FORCE=1 starts a canonical lineage.  Ignoring an old selected
             # frequency branch only in memory is insufficient: a later
             # FORCE=0 would resurrect that pointer after canonical success.
-            for direction in job.directions:
+            _supersede_pending_common_reference_sessions(
+                job_root=job_root,
+                job=job,
+                run_id=run_id,
+            )
+            for direction in SUPPORTED_REDOX_DIRECTIONS:
                 _retire_active_paths_pointer(
                     job_root,
                     tag=job.tag,
@@ -4197,6 +8353,7 @@ _MANIFEST_PROTOCOL_FIELDS: Mapping[str, str] = {
     "scf_recovery_seed_basis": "optional_str",
     "scf_recovery_final_seed_basis": "optional_str",
     "scf_recovery_newton": "bool",
+    "frequency_exact_hessian_max": "int",
 }
 _MANIFEST_EXECUTION_FIELDS: Mapping[str, str] = {
     "max_parallel": "int",
@@ -4527,6 +8684,7 @@ def _protocol_from_args(args: argparse.Namespace) -> Protocol:
         scf_recovery_seed_basis=seed_basis,
         scf_recovery_final_seed_basis=final_seed_basis,
         scf_recovery_newton=args.scf_recovery_newton,
+        frequency_exact_hessian_max=args.frequency_exact_hessian_max,
     )
 
 
@@ -4602,6 +8760,15 @@ def build_parser() -> argparse.ArgumentParser:
             "density must still pass production DIIS cleanup."
         ),
     )
+    parser.add_argument(
+        "--frequency-exact-hessian-max",
+        type=int,
+        default=1,
+        help=(
+            "One-shot fresh same-method exact initial Hessian escalation after "
+            "the signed displacement tree is exhausted (0 disables, 1 enables)."
+        ),
+    )
     parser.add_argument("--max-total-corrections", type=int, default=20)
     parser.add_argument("--max-same-failure", type=int, default=6)
     parser.add_argument("--dry-run", action="store_true")
@@ -4653,6 +8820,8 @@ def main() -> int:
         raise ValueError("geometry step budgets must be positive")
     if args.geometry_retry_max < 0:
         raise ValueError("--geometry-retry-max must be non-negative")
+    if args.frequency_exact_hessian_max not in {0, 1}:
+        raise ValueError("--frequency-exact-hessian-max must be 0 or 1")
     if args.geometry_trend_window < 2:
         raise ValueError("--geometry-trend-window must be at least 2")
     if args.geometry_retry_trust <= 0 or args.geometry_retry_tmax <= 0:

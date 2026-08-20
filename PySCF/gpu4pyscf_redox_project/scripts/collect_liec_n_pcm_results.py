@@ -176,6 +176,95 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _exact_pointer_artifact_is_valid(
+    pointer: Mapping[str, Any], trusted_root: Path
+) -> bool:
+    trusted = trusted_root.expanduser().resolve()
+
+    def proof_is_valid(proof: Any) -> bool:
+        artifact = proof.get("artifact") if isinstance(proof, Mapping) else None
+        if (
+            not isinstance(artifact, Mapping)
+            or not isinstance(artifact.get("path"), str)
+            or not isinstance(artifact.get("sha256"), str)
+        ):
+            return False
+        artifact_path = Path(str(artifact["path"])).expanduser().resolve()
+        try:
+            artifact_path.relative_to(trusted)
+            return (
+                artifact_path.is_file()
+                and _file_sha256(artifact_path) == artifact["sha256"]
+            )
+        except (OSError, ValueError):
+            return False
+
+    if pointer.get("exact_hessian_status") == "success" and (
+        pointer.get("minimum_validated") is not True
+        or not proof_is_valid(pointer.get("exact_hessian_proof"))
+    ):
+        return False
+
+    def lineage_exact_stages(value: Any) -> Tuple[set[int], bool]:
+        stages: set[int] = set()
+        invalid = False
+        if isinstance(value, Mapping):
+            if value.get("exact_hessian_status") == "success":
+                endpoint = value.get("exact_hessian_endpoint")
+                stage = (
+                    endpoint.get("affected_stage")
+                    if isinstance(endpoint, Mapping)
+                    else None
+                )
+                if stage in {1, 4}:
+                    stages.add(int(stage))
+                else:
+                    invalid = True
+            for item in value.values():
+                child_stages, child_invalid = lineage_exact_stages(item)
+                stages.update(child_stages)
+                invalid = invalid or child_invalid
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                child_stages, child_invalid = lineage_exact_stages(item)
+                stages.update(child_stages)
+                invalid = invalid or child_invalid
+        return stages, invalid
+
+    lineage_stages, invalid_lineage = lineage_exact_stages(
+        pointer.get("frequency_recovery_lineage")
+    )
+    recoveries = pointer.get("exact_hessian_recoveries")
+    if recoveries is None:
+        if invalid_lineage or lineage_stages:
+            return False
+        return True
+    selected = pointer.get("stage_result_paths")
+    if (
+        not isinstance(recoveries, Mapping)
+        or not recoveries
+        or not isinstance(selected, Mapping)
+    ):
+        return False
+    recorded_stages = {
+        int(stage) for stage in recoveries if str(stage) in {"1", "4"}
+    }
+    if invalid_lineage or not lineage_stages.issubset(recorded_stages):
+        return False
+    for raw_stage, raw_record in recoveries.items():
+        if (
+            str(raw_stage) not in {"1", "4"}
+            or not isinstance(raw_record, Mapping)
+            or raw_record.get("status") != "success"
+            or raw_record.get("minimum_validated") is not True
+            or str(raw_record.get("affected_stage")) != str(raw_stage)
+            or not isinstance(selected.get(str(raw_stage)), str)
+            or not proof_is_valid(raw_record.get("proof"))
+        ):
+            return False
+    return True
+
+
 def _authenticated_active_stage_paths(
     job_root: Path, tag: str, direction: str
 ) -> Dict[int, Path]:
@@ -277,6 +366,8 @@ def _authenticated_active_stage_paths(
     )
     if opt_reason is not None or opt_path != authenticated[1]:
         return {}
+    if not _exact_pointer_artifact_is_valid(pointer, trusted_root):
+        return {}
     return authenticated
 
 
@@ -305,6 +396,9 @@ def _authenticated_active_pointer_safety(
             return {}
     except OSError:
         return {}
+    exact_status = pointer.get("exact_hessian_status")
+    if not _exact_pointer_artifact_is_valid(pointer, job_root):
+        return {}
     sign_outcomes = pointer.get("sign_outcomes")
     return {
         "status": pointer.get("status"),
@@ -317,6 +411,15 @@ def _authenticated_active_pointer_safety(
         ),
         "partial_sign_success": pointer.get("partial_sign_success") is True,
         "minimum_not_guaranteed": pointer.get("minimum_not_guaranteed") is True,
+        "minimum_validated": pointer.get("minimum_validated") is True,
+        "exact_hessian_status": exact_status,
+        "exact_hessian_correction_budget": pointer.get(
+            "exact_hessian_correction_budget"
+        ),
+        "exact_hessian_corrections_used": pointer.get(
+            "exact_hessian_corrections_used"
+        ),
+        "exact_hessian_endpoint_id": pointer.get("exact_hessian_endpoint_id"),
         "sign_outcomes": dict(sign_outcomes)
         if isinstance(sign_outcomes, Mapping)
         else None,
@@ -402,6 +505,8 @@ def _authenticated_pending_reference_paths(
         sha_key="input_opt_json_sha256",
     )
     if reason is not None or opt_path != reference_paths[1]:
+        return {}
+    if not _exact_pointer_artifact_is_valid(pointer, trusted_root):
         return {}
     return reference_paths
 
@@ -1961,6 +2066,15 @@ def main() -> int:
             )
             row["frequency_recovery_minimum_not_guaranteed"] = (
                 pointer_safety.get("minimum_not_guaranteed") is True
+            )
+            row["frequency_recovery_minimum_validated"] = (
+                pointer_safety.get("minimum_validated") is True
+            )
+            row["frequency_recovery_exact_hessian_status"] = (
+                pointer_safety.get("exact_hessian_status")
+            )
+            row["frequency_recovery_exact_hessian_corrections_used"] = (
+                pointer_safety.get("exact_hessian_corrections_used")
             )
             row["frequency_recovery_sign_outcomes"] = pointer_safety.get(
                 "sign_outcomes"

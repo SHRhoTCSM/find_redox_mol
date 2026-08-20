@@ -29,6 +29,7 @@ set -euo pipefail
 #   AUTO_GEOM_RETRY=1 GEOM_RETRY_MAX=3            # bounded geometry corrections
 #   GEOM_CONTINUE_STEPS=50 GEOM_TREND_WINDOW=20   # checkpoint continuation policy
 #   GEOM_RETRY_TRUST=0.05 GEOM_RETRY_TMAX=0.15    # used only when progress stalls
+#   FREQUENCY_EXACT_HESSIAN_MAX=1                  # one CalcFC-like retry after 3/3 mode displacements
 #   ALLOW_LEGACY_GEOM_RETRY=0                       # explicit unsafe one-time import opt-in
 #   SCF_RECOVERY_FRESH_GUESSES="atom huckel"        # safe Stage4 GPU fresh-density order
 #   SCF_RECOVERY_SEED_BASIS=def2-svp                # density only; use none to disable
@@ -87,6 +88,7 @@ GEOM_CONTINUE_STEPS="${GEOM_CONTINUE_STEPS:-50}"
 GEOM_TREND_WINDOW="${GEOM_TREND_WINDOW:-20}"
 GEOM_RETRY_TRUST="${GEOM_RETRY_TRUST:-0.05}"
 GEOM_RETRY_TMAX="${GEOM_RETRY_TMAX:-0.15}"
+FREQUENCY_EXACT_HESSIAN_MAX="${FREQUENCY_EXACT_HESSIAN_MAX:-1}"
 ALLOW_LEGACY_GEOM_RETRY="${ALLOW_LEGACY_GEOM_RETRY:-0}"
 SCF_RECOVERY_FRESH_GUESSES="${SCF_RECOVERY_FRESH_GUESSES:-atom huckel}"
 SCF_RECOVERY_SEED_BASIS="${SCF_RECOVERY_SEED_BASIS:-def2-svp}"
@@ -142,6 +144,10 @@ if [[ "${ALLOW_EXTREME_CHARGE}" != "0" && "${ALLOW_EXTREME_CHARGE}" != "1" ]]; t
 fi
 if [[ "${SCF_RECOVERY_NEWTON}" != "0" && "${SCF_RECOVERY_NEWTON}" != "1" ]]; then
   echo "SCF_RECOVERY_NEWTON must be 0 or 1; got: ${SCF_RECOVERY_NEWTON}" >&2
+  exit 2
+fi
+if [[ "${FREQUENCY_EXACT_HESSIAN_MAX}" != "0" && "${FREQUENCY_EXACT_HESSIAN_MAX}" != "1" ]]; then
+  echo "FREQUENCY_EXACT_HESSIAN_MAX must be 0 or 1; got: ${FREQUENCY_EXACT_HESSIAN_MAX}" >&2
   exit 2
 fi
 read -r -a SCF_RECOVERY_GUESS_LIST <<< "${SCF_RECOVERY_FRESH_GUESSES}"
@@ -332,7 +338,7 @@ if [[ "${#ONLY_TAG_LIST[@]}" -gt 0 ]]; then
 fi
 
 SELECTED_JOB_COUNT="${#JOB_ROWS[@]}"
-echo "LiECn run configuration: RETRY_ENGINE=${RETRY_ENGINE} FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX} SCF_RECOVERY=${SCF_RECOVERY_FRESH_GUESSES}/${SCF_RECOVERY_SEED_BASIS}/${SCF_RECOVERY_FINAL_SEED_BASIS}/newton:${SCF_RECOVERY_NEWTON}"
+echo "LiECn run configuration: RETRY_ENGINE=${RETRY_ENGINE} FORCE=${FORCE} RUN_STAGE5=${RUN_STAGE5} MAX_PARALLEL=${MAX_PARALLEL} DEVICE=${DEVICE} jobs=${SELECTED_JOB_COUNT}/${EXPECTED_JOB_COUNT} AUTO_GEOM_RETRY=${AUTO_GEOM_RETRY} GEOM_RETRY_MAX=${GEOM_RETRY_MAX} FREQUENCY_EXACT_HESSIAN_MAX=${FREQUENCY_EXACT_HESSIAN_MAX} SCF_RECOVERY=${SCF_RECOVERY_FRESH_GUESSES}/${SCF_RECOVERY_SEED_BASIS}/${SCF_RECOVERY_FINAL_SEED_BASIS}/newton:${SCF_RECOVERY_NEWTON}"
 
 # The composition-independent handler owns stage dispatch, typed evidence,
 # correction selection, retry state, and parallel admission.  The original
@@ -365,6 +371,7 @@ if [[ "${RETRY_ENGINE}" == "handler" ]]; then
     --geometry-trend-window "${GEOM_TREND_WINDOW}"
     --geometry-retry-trust "${GEOM_RETRY_TRUST}"
     --geometry-retry-tmax "${GEOM_RETRY_TMAX}"
+    --frequency-exact-hessian-max "${FREQUENCY_EXACT_HESSIAN_MAX}"
     --thermal-model "${THERMAL_MODEL}"
     --reference-profile-json "${REFERENCE_PROFILE_JSON}"
     --cube-resolution-bohr "${CUBE_RESOLUTION_BOHR}"

@@ -7,6 +7,7 @@ grid level 3, SCF tolerance 1e-5.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -68,6 +69,7 @@ def optimize_reference_q(
     frequency_recovery_diagnostic_json: Optional[str] = None,
     frequency_recovery_seed_xyz: Optional[str] = None,
     frequency_recovery_parent_json: Optional[str] = None,
+    optimizer_exact_initial_hessian: bool = False,
 ) -> Dict[str, Any]:
     started_at = time.time()
     raw_metadata = load_json(metadata_json)
@@ -91,6 +93,20 @@ def optimize_reference_q(
 
     retry_start: Optional[Dict[str, Any]] = None
     retry_identity: Optional[Dict[str, Any]] = None
+    exact_initial_hessian_request: Optional[Dict[str, Any]] = (
+        {
+            "requested": True,
+            "prepared": False,
+            "used": False,
+            "mode": "fresh_same_method_exact_hessian",
+            "stage": "stage1_optimize_reference_q",
+            "tag": tag,
+        }
+        if optimizer_exact_initial_hessian
+        else None
+    )
+    exact_initial_hessian_artifact_path: Optional[Path] = None
+    geometry_optimization_info: Optional[Dict[str, Any]] = None
     try:
         elems = list(normalized["elements"])
         xyz = np.asarray(normalized["xyz_angstrom"], dtype=float)
@@ -129,6 +145,12 @@ def optimize_reference_q(
         ):
             raise ValueError(
                 "Frequency recovery requires diagnostic JSON, seed XYZ, and parent JSON"
+            )
+        if optimizer_exact_initial_hessian and not all(
+            value is not None for value in frequency_recovery_values
+        ):
+            raise ValueError(
+                "Exact initial Hessian requires an authenticated frequency-recovery seed"
             )
         if all(value is not None for value in frequency_recovery_values) and (
             restart_xyz is not None or restart_checkpoint_json is not None
@@ -285,6 +307,42 @@ def optimize_reference_q(
                 "optimizer_state_restored": False,
                 "electronic_density_restored": False,
             }
+        if optimizer_exact_initial_hessian:
+            start_geometry_hash = geometry_sha256(start_elems, start_xyz)
+            method_signature = settings_signature(method)
+            exact_attempt_identity = str(
+                geometry_attempt_id or retry_generation_id or "direct-stage1"
+            )
+            exact_attempt_token = hashlib.sha256(
+                exact_attempt_identity.encode("utf-8")
+            ).hexdigest()[:16]
+            exact_initial_hessian_artifact_path = (
+                layout["root"]
+                / "hessian"
+                / (
+                    f"{tag}.reference_q.{start_geometry_hash[:16]}."
+                    f"{method_signature[:16]}.{exact_attempt_token}."
+                    "exact_initial_hessian.txt"
+                )
+            )
+            exact_initial_hessian_request = {
+                "requested": True,
+                "prepared": False,
+                "used": False,
+                "mode": "fresh_same_method_exact_hessian",
+                "stage": "stage1_optimize_reference_q",
+                "tag": tag,
+                "state_label": "reference_q",
+                "state": dict(reference_state),
+                "method_signature": method_signature,
+                "starting_geometry_sha256": start_geometry_hash,
+                "calculation_attempt_identity": exact_attempt_identity,
+                "calculation_attempt_token": exact_attempt_token,
+                "frequency_recovery": dict(retry_start or {}),
+                "expected_artifact_path": str(
+                    exact_initial_hessian_artifact_path.resolve()
+                ),
+            }
         mol = build_mol(
             start_elems,
             start_xyz,
@@ -323,6 +381,25 @@ def optimize_reference_q(
                 }.items()
                 if value is not None
             },
+            exact_initial_hessian=optimizer_exact_initial_hessian,
+            initial_hessian_artifact_path=exact_initial_hessian_artifact_path,
+            initial_hessian_context=(
+                {
+                    "stage": "stage1_optimize_reference_q",
+                    "tag": tag,
+                    "state_label": "reference_q",
+                    "state": dict(reference_state),
+                    "method_signature": settings_signature(method),
+                    "starting_geometry_sha256": geometry_sha256(
+                        start_elems, start_xyz
+                    ),
+                    "calculation_attempt_identity": exact_attempt_identity,
+                    "calculation_attempt_token": exact_attempt_token,
+                    "frequency_recovery": dict(retry_start or {}),
+                }
+                if optimizer_exact_initial_hessian
+                else None
+            ),
         )
 
         elems_opt = [mol_opt.atom_symbol(i) for i in range(mol_opt.natm)]
@@ -384,6 +461,40 @@ def optimize_reference_q(
             failed["geometry_optimization_start"] = retry_start
         if retry_identity is not None:
             failed["geometry_retry_identity"] = retry_identity
+        if exact_initial_hessian_request is not None:
+            hessian_failure = getattr(
+                exc, "exact_initial_hessian_provenance", None
+            )
+            if isinstance(geometry_optimization_info, dict):
+                failed["geometry_optimization"] = dict(
+                    geometry_optimization_info
+                )
+                hessian_failure = geometry_optimization_info.get(
+                    "initial_hessian"
+                )
+            if not isinstance(hessian_failure, dict):
+                hessian_failure = dict(exact_initial_hessian_request)
+                if (
+                    exact_initial_hessian_artifact_path is not None
+                    and exact_initial_hessian_artifact_path.is_file()
+                ):
+                    hessian_failure.update(
+                        {
+                            "prepared": True,
+                            "artifact": {
+                                "path": str(
+                                    exact_initial_hessian_artifact_path.resolve()
+                                ),
+                                "sha256": file_sha256(
+                                    exact_initial_hessian_artifact_path
+                                ),
+                            },
+                        }
+                    )
+            if "geometry_optimization" not in failed:
+                failed["geometry_optimization"] = {
+                    "initial_hessian": hessian_failure
+                }
         failed["geometry_attempt_id"] = geometry_attempt_id
         failed["retry_generation_id"] = retry_generation_id
         atomic_write_json(json_path, failed)
@@ -451,6 +562,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--frequency-recovery-parent-json",
         default=None,
         help="Immutable successful Stage-1 result whose minimum produced the Hessian.",
+    )
+    parser.add_argument(
+        "--optimizer-exact-initial-hessian",
+        action="store_true",
+        help=(
+            "After authenticating a displaced frequency-recovery seed, converge "
+            "its production SCF, calculate and validate a fresh same-method "
+            "PCM/D3 Hessian, and use it as geomeTRIC's initial Hessian."
+        ),
     )
     parser.add_argument(
         "--protocol-initial-maxsteps",
@@ -532,6 +652,7 @@ def main() -> None:
         frequency_recovery_diagnostic_json=args.frequency_recovery_diagnostic_json,
         frequency_recovery_seed_xyz=args.frequency_recovery_seed_xyz,
         frequency_recovery_parent_json=args.frequency_recovery_parent_json,
+        optimizer_exact_initial_hessian=args.optimizer_exact_initial_hessian,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

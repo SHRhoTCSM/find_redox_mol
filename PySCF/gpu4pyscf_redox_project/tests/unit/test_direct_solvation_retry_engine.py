@@ -261,7 +261,7 @@ def test_handlers_classify_structured_evidence_and_emit_declarative_actions(
     assert isinstance(decision.action.parameters.to_dict(), dict)
 
 
-def test_frequency_handler_consumes_current_stage5_diagnostic_schema() -> None:
+def test_frequency_handler_runs_displacements_before_exact_hessian() -> None:
     result = _failed("ImaginaryFrequencyError", "target failed the non-positive-frequency hard gate")
     result["stage"] = "stage5_thermochemistry"
     result["error"]["imaginary_frequency"] = {
@@ -283,13 +283,41 @@ def test_frequency_handler_consumes_current_stage5_diagnostic_schema() -> None:
         capabilities={
             "optimizer_initial_hessian_capability": True,
             "verified_frequency_diagnostic": True,
+            "mode_displacement_seeds": True,
         },
     )
-    decision = RetryEngine().evaluate(evidence, _attempt(stage="stage5_thermochemistry"))
+    attempt = _attempt(stage="stage5_thermochemistry")
+    decision = RetryEngine().evaluate(evidence, attempt)
     assert decision.events[0].handler == "FrequencyFlatteningHandler"
-    assert decision.action.action_type == "frequency_flatten_with_exact_hessian"
+    assert decision.action.action_type == "frequency_flatten_from_mode_displacements"
     assert decision.action.parameters["affected_state"] == "target_state"
     assert decision.action.parameters["positive_frequency_gate_required"] is True
+
+    exhausted_evidence = StageEvidence.from_result(
+        result,
+        discover_artifacts=False,
+        metadata={"frequency_displacement_budget_exhausted": True},
+        capabilities={
+            "optimizer_initial_hessian_capability": True,
+            "verified_frequency_diagnostic": True,
+            "mode_displacement_seeds": True,
+        },
+    )
+    history = CorrectionHistory(
+        tuple(
+            CorrectionRecord(
+                source_attempt_id=attempt.attempt_id,
+                failure=decision.events[0],
+                action=decision.action,
+                outcome="applied",
+            )
+            for _ in range(3)
+        )
+    )
+    exact = RetryEngine().evaluate(exhausted_evidence, attempt, history)
+    assert exact.status == "retry"
+    assert exact.action.action_type == "frequency_flatten_with_exact_hessian"
+    assert exact.action.parameters["fresh_same_method_hessian_required"] is True
 
 
 def test_frequency_handler_falls_back_to_both_displacement_signs() -> None:

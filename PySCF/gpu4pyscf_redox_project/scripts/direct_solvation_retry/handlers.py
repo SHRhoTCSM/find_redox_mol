@@ -934,27 +934,10 @@ class FrequencyFlatteningHandler(ErrorHandler):
 
     def corrections(self, event, evidence, attempt, history):
         details = event.details
-        actions = []
-        if (
-            evidence.capabilities.get("optimizer_initial_hessian_capability") is True
-            and details.get("diagnostic_npz_path")
-        ):
-            actions.append(
-                self._action(
-                    event,
-                    "frequency_flatten_with_exact_hessian",
-                    "Feed the verified state-specific Hessian into the next optimization, then recompute frequencies.",
-                    parameters={
-                        "hessian_artifact": details.get("diagnostic_npz_path"),
-                        "affected_state": details.get("state_label"),
-                        "optimization_then_frequency": True,
-                        "positive_frequency_gate_required": True,
-                    },
-                    invalidates=("affected_state_geometry_and_downstream",),
-                    prerequisites=("optimizer_initial_hessian_capability", "verified_frequency_diagnostic"),
-                )
-            )
-        actions.append(
+        # Phase 1 is always the bounded two-sign displacement tree.  The
+        # coordinator owns its shared cumulative ledger and only exposes the
+        # exact-Hessian phase after that ledger is explicitly exhausted.
+        actions = [
             self._action(
                 event,
                 "frequency_flatten_from_mode_displacements",
@@ -971,7 +954,28 @@ class FrequencyFlatteningHandler(ErrorHandler):
                 prerequisites=("mode_displacement_seeds",),
                 max_applications=3,
             )
-        )
+        ]
+        if (
+            evidence.metadata.get("frequency_displacement_budget_exhausted") is True
+            and evidence.capabilities.get("optimizer_initial_hessian_capability") is True
+            and details.get("diagnostic_npz_path")
+        ):
+            actions.append(
+                self._action(
+                    event,
+                    "frequency_flatten_with_exact_hessian",
+                    "After displacement exhaustion, compute a fresh same-method exact Hessian at an authenticated nonzero seed, optimize, then recompute frequencies.",
+                    parameters={
+                        "terminal_diagnostic_artifact": details.get("diagnostic_npz_path"),
+                        "affected_state": details.get("state_label"),
+                        "fresh_same_method_hessian_required": True,
+                        "optimization_then_frequency": True,
+                        "positive_frequency_gate_required": True,
+                    },
+                    invalidates=("affected_state_geometry_and_downstream",),
+                    prerequisites=("optimizer_initial_hessian_capability", "verified_frequency_diagnostic"),
+                )
+            )
         return tuple(actions)
 
 

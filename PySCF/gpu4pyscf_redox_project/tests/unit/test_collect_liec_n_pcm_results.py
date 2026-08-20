@@ -437,6 +437,94 @@ def test_finds_generic_handler_result_and_prefers_active_frequency_branch(
     assert collect._find_stage5_jsons(tmp_path, 2, "reduction") == [canonical.resolve()]
 
 
+def test_exact_hessian_pointer_safety_requires_immutable_proof_artifact(
+    tmp_path: Path,
+) -> None:
+    tag = "LiEC2_conf01"
+    job_root = tmp_path / "jobs" / tag
+    branch = job_root / "frequency_recovery" / "reduction" / "exact"
+    selected_paths = _write_authenticated_chain(branch, tag)
+    artifact = branch / "results_stage4" / "reduction" / "hessian" / "exact.txt"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("1.0 0.0 0.0\n0.0 1.0 0.0\n0.0 0.0 1.0\n", encoding="utf-8")
+    reference_artifact = branch / "results_stage1" / "hessian" / "exact.txt"
+    reference_artifact.parent.mkdir(parents=True, exist_ok=True)
+    reference_artifact.write_text("2.0\n", encoding="utf-8")
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "selection_policy": "exact_initial_hessian_after_displacement_exhaustion",
+                "minimum_validated": True,
+                "minimum_not_guaranteed": False,
+                "exact_hessian_status": "success",
+                "exact_hessian_correction_budget": 1,
+                "exact_hessian_corrections_used": 1,
+                "exact_hessian_endpoint_id": "endpoint",
+                "exact_hessian_proof": {
+                    "artifact": {
+                        "path": str(artifact.resolve()),
+                        "sha256": collect._file_sha256(artifact),
+                    }
+                },
+                "exact_hessian_recoveries": {
+                    "1": {
+                        "status": "success",
+                        "minimum_validated": True,
+                        "affected_stage": 1,
+                        "proof": {
+                            "artifact": {
+                                "path": str(reference_artifact.resolve()),
+                                "sha256": collect._file_sha256(reference_artifact),
+                            }
+                        },
+                    },
+                    "4": {
+                        "status": "success",
+                        "minimum_validated": True,
+                        "affected_stage": 4,
+                        "proof": {
+                            "artifact": {
+                                "path": str(artifact.resolve()),
+                                "sha256": collect._file_sha256(artifact),
+                            }
+                        },
+                    },
+                },
+                "stage_result_paths": {
+                    str(stage): str(path) for stage, path in selected_paths.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in selected_paths.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    safety = collect._authenticated_active_pointer_safety(
+        job_root, tag, "reduction"
+    )
+    assert safety["minimum_validated"] is True
+    assert safety["exact_hessian_status"] == "success"
+    assert safety["exact_hessian_corrections_used"] == 1
+
+    reference_artifact.write_text("tampered-reference\n", encoding="utf-8")
+    assert collect._authenticated_active_pointer_safety(
+        job_root, tag, "reduction"
+    ) == {}
+    reference_artifact.write_text("2.0\n", encoding="utf-8")
+    artifact.write_text("tampered\n", encoding="utf-8")
+    assert collect._authenticated_active_pointer_safety(
+        job_root, tag, "reduction"
+    ) == {}
+
+
 def test_current_manifest_exposes_expected_tags_by_n(tmp_path: Path) -> None:
     manifest = {
         "jobs": [

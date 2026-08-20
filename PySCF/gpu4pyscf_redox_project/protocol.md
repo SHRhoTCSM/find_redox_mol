@@ -172,6 +172,84 @@ preoptimization, smearing, MOM/state following은 현재 production recovery에 
 [SCF 사용 문서](https://pyscf.org/user/scf.html)와
 [`pyscf.scf` API](https://pyscf.org/pyscf_api_docs/pyscf.scf.html)를 따른다.
 
+### 5.2 Local-minimum frequency recovery
+
+Stage 1/4 geometry optimizer의 gradient convergence만으로 minimum을 확정하지 않는다.
+Stage 5가 각 state의 projected vibrational frequency를 검사하며 하나라도 `<=0 cm^-1`이면
+thermal result를 실패 처리하고 diagnostic Hessian/mode 및 각 mode의 `±0.10 Å` seed를
+성공 cache 밖에 저장한다. Frequency의 절댓값 치환, mode 삭제 또는 nonminimum에서의
+RRHO/qRRHO 계산은 금지한다.
+
+현재 handler coordinator의 v2 recovery는 두 phase다.
+
+1. 매 round 현재 most-negative mode의 `+0.10 Å`와 `-0.10 Å` seed를 affected
+   upstream state에서 각각 재최적화하고 Stage 5 Hessian을 다시 계산한다. Reference
+   state면 Stage 1→2→4→5, target state면 Stage 4→5를 실행한다. Effective shared
+   budget은 남은 handler/displacement-action/global budget과 hard cap 3의 최솟값이다.
+2. 두 sign tree에서 local minimum을 얻지 못하고 그 effective budget을 모두 소진했을
+   때만 별도 one-shot exact-initial-Hessian phase를 연다. Validated common reference를
+   보존하는 target/Stage 4 endpoint를 reference/Stage 1보다 우선한다. 이후 동일 state
+   안에서만 worst frequency가 0에 가까운 것, center electronic energy가 낮은 것,
+   immutable ID 순으로 고르며 서로 다른 charge state의 절대 energy는 비교하지 않는다.
+   선택 diagnostic의 most-negative mode `plus` nonzero seed를 사용한다. Mode 전체
+   부호는 임의이므로 `plus`는 deterministic orientation일 뿐이다. 선택 priority/rank와
+   sign rationale는 session/plan provenance에 저장한다.
+
+Exact phase의 한도는 `--frequency-exact-hessian-max`(기본 1), exact action,
+FrequencyFlattening handler 및 global correction budget의 잔여량을 모두 만족해야 1이다.
+Stage 1/4의 시작점 production SCF가 mandatory unshifted cleanup까지 수렴한 뒤에만 같은
+optimization XC/basis/solvent/dispersion method의 fresh Hessian을 계산한다. 이 Hessian은
+Stage 5와 동일한 reviewed backend policy, finite/symmetry/component gate를 사용하고
+project-level/full numerical fallback은 허용하지 않는다. Stage-local immutable
+Cartesian artifact로 저장해 PySCF `hessian=True` bridge로 geomeTRIC에 전달하며 실제
+factory/kernel consumption을 증명하지 못하면 결과를 거부한다. Optimization 후 Stage
+5는 이 initial Hessian을 재사용해 minimum으로 가정하지 않고 독립적으로 same-phase
+Hessian/frequency를 다시 계산한다.
+
+Reference와 target이 한 tree에서 차례로 nonminimum일 수 있다. Reference-recovery
+branch의 `reference_q`가 positive-frequency gate를 통과했지만 target이 실패하면 Stage
+5 전체 success가 아니라 `success_reference_state_only` proof를 쓴다. 이 proof는
+reference state JSON/NPZ와 실제 thermal protocol 및 mandatory reference-profile
+path/SHA/signature, Stage 1/2 upstream, target diagnostic을 고정한다. Root의 양쪽 sign을
+마친 뒤 full/reference-only candidate의 reference Gibbs를 같은 척도로 비교한다.
+Reference-only minimum이 선택되면 모든 direction을 common-reference pending으로 두고,
+다음 `FORCE=0`에서 그 Stage 1/2를 보존한 채 direction별 target Stage 4/5에 새 3+1
+frequency budget을 준다. Pending proof는 reaction thermochemistry나 whole-stage success가
+아니며 collector도 success로 집계하지 않는다.
+
+Whole-stage reference recovery도 source direction만 먼저 갱신하지 않는다. Source의
+인증된 full 1/2/4/5와 peer direction의 selected 1/2 + canonical 4/5 pending payload를
+하나의 durable intent로 게시·reconcile해 모든 direction의 common reference를 맞춘다.
+
+현재 reviewed Hessian capability policy는
+`bench_mf_hessian_internal_component_fd_v3`이다. Hessian 객체의 `base`가 인증된
+production SCF 객체와 동일한지 확인한 뒤, SCF의 `conv_tol_cpscf=1e-8`과 Hessian의
+`max_cycle=100`, `level_shift=0`을 런타임에 설정하고 실제 유지된 값을 provenance에
+기록한다. Exact initial Hessian 파일명에는 starting-geometry hash, method signature와
+함께 calculation-attempt identity에서 만든 SHA-256 16자리 token을 넣어 attempt마다
+고유하게 하고, 같은 경로의 다른 내용은 덮어쓰지 않는다. Hessian 계산 뒤 optimizer의
+첫 평가에서는 backend 전에 freeze한 seed와 geometry SHA가 같고 좌표 최대 절대차가
+`<=1e-8 Å`이며 production-SCF energy가 Hessian root를 `<=1e-7 Eh`로 재현해야 한다.
+SHA, 좌표 또는 energy가 어긋나면 backend mutation/다른 시작점/root switch 가능성을
+허용하지 않고 첫 gradient 전에 fail closed한다.
+
+Exact branch의 authenticated frequency diagnostic/seed/parent와 geometry checkpoint는
+서로 배타적이다. 선택적 SCF/OOM/preemption retry는 원래 seed의 pristine inputs를
+replay한다. Checkpoint가 필요한 geometry correction은 기존 seed/Hessian과 혼합하지 않고
+fail closed하며 새 authenticated seed/Hessian branch가 필요하다.
+
+이 구현은 Gaussian `CalcFC`와 목적은 같지만 geomeTRIC/PySCF optimizer-identical
+reproduction은 아니다. 또한 Stage 5 Hessian implementation 자체가 unsupported하거나
+불완전할 때 alternate/transient backend를 선택하는 `HessianCapabilityHandler`와
+구분한다. 그 backend-switch recipe는 현재 adapter에서 blocked이고, v2 bridge는 허용된
+현재 same-method backend를 그대로 사용하므로 capability failure를 우회하지 않는다.
+
+Positive-frequency gate를 통과한 pointer의 `minimum_validated=true`는 선택한
+state/geometry의 harmonic **local** minimum만 의미한다. 두 sign 비교가 일부 실패한
+displacement result는 `partial_sign_success`/`minimum_not_guaranteed`를 별도로 유지한다.
+Exact-Hessian success가 `minimum_not_guaranteed=false`이더라도 conformer search,
+multiplicity/root search 또는 global basin 탐색을 수행했다는 뜻은 아니다.
+
 ## 6. 298 K solution redox potential
 
 redox potential 방법론의 장기 목표로는 gas geometry/frequency와 same-geometry
@@ -319,7 +397,7 @@ runtime dependency), SHA-256
 | SCF | `conv_tol=1e-8`, `direct_scf_tol=1e-8`, initial `max_cycle=50`; canonical damping/shift retry details are logged and a shifted retry must finish with an unshifted cleanup SCF. Stage-4 v3 outer recovery changes only the failure phase's density path (`atom`, `huckel`, geometry `SVP→SVPD` or final-SP `TZVP→TZVPD` projection, bounded Newton seed), never the accepted production Hamiltonian |
 | density fitting | enabled; `def2-universal-jkfit` recorded in the resolved method |
 | continuum surface | PCM/SMD `lebedev_order=29` unless an explicit, profile-matched PCM order is supplied |
-| Hessian | GPU4PySCF `mf.Hessian().kernel()`, `auxbasis_response=2`; no project/full numerical Hessian or fallback |
+| Hessian | Stage 5와 frequency-v2 Stage 1/4 initial Hessian 모두 capability policy `bench_mf_hessian_internal_component_fd_v3`의 GPU4PySCF `mf.Hessian().kernel()`, `auxbasis_response=2`; authenticated owner에서 CPSCF `conv_tol_cpscf=1e-8`, `max_cycle=100`, `level_shift=0`을 pin/검증/기록; no project/full numerical Hessian or fallback. Initial Hessian은 production SCF 뒤 계산해 attempt-token별 immutable artifact로 저장하고 PySCF `hessian=True` transport의 실제 사용 및 pre-Hessian seed 대비 첫 optimizer SHA equality/좌표차(`<=1e-8 Å`)/energy(`<=1e-7 Eh`) 연속성을 증명 |
 | thermochemistry | PySCF `harmonic_analysis` and raw RRHO at profile-matched `T`/`P` (normally 298.15 K, 101325 Pa) |
 
 The copied scope does not include the bench code's Sella optimizer; stages 1/4
@@ -327,10 +405,13 @@ retain geomeTRIC. It also does not copy the bench script's permissive behavior
 after failed SCF/optimization or imaginary modes: the canonical lane fails
 closed instead.  The LiEC runner may launch a new, bounded optimization attempt
 from a provenance-validated geometry checkpoint as described in
-`geometry_retry.md`; this does not relax the rule.  Every individual attempt
-still fails closed, and only a newly converged result is promoted.  A displaced
-imaginary-mode seed is diagnostic input to a future upstream optimization, not
-an accepted minimum or an automatic replacement for the canonical result.
+`geometry_retry.md`; this does not relax the rule. Every individual attempt
+still fails closed, and only a newly converged result is promoted. A displaced
+imaginary-mode seed 자체는 accepted minimum이 아니지만, handler coordinator는 그
+authenticated seed를 별도 branch의 upstream optimization 입력으로 실제 사용한다.
+Default shared displacement tree를 소진하면 위 5.2절의 one-shot same-method exact initial
+Hessian bridge가 실행될 수 있고, 어느 경로든 새 Stage 5 positive-frequency gate를
+통과하기 전에는 canonical result로 승격하지 않는다.
 
 The implemented v2 direct lane is
 
@@ -362,7 +443,8 @@ paper setting.
 Significant imaginary modes, unconverged center SCFs, excessive
 center gradient, excessive Hessian antisymmetry, mixed thermal Hamiltonians,
 and changed geometry hashes are hard failures. A project-level/full numerical
-Hessian, displaced-geometry fallback, CPU/semi-analytical Hessian, or unknown
+Hessian, an uneoptimized displaced geometry accepted as a thermal fallback,
+CPU/semi-analytical Hessian, or unknown
 backend component is forbidden. The accepted GPU4PySCF
 `mf.Hessian().kernel` path may internally finite-difference only SMD CDS and
 D3/D3BJ dispersion components. Each used component, its backend displacement
@@ -372,6 +454,10 @@ is allowed only with that D3 evidence; it is not described as fully analytic.
 D4 is outside the audited allowlist and fails closed. The primary composite
 protocol remains B3LYP thermal/geometry plus a
 wB97X-D3BJ final electronic single point and is not paper-exact parity.
+
+The first-optimizer energy comparison is a bounded root-switch safeguard, not
+an SCF stability analysis or proof that the selected electronic root is the
+global lowest root. Those electronic-state checks remain separate.
 
 The validation paper's Table 5 uses gas-frequency Born–Haber thermochemistry.
 Direct-solution Hessian results must not be scored as a reproduction of that

@@ -64,6 +64,95 @@ def _job_root(project_root: Path, job: WorkflowJob) -> Path:
     return generic
 
 
+def _exact_pointer_artifacts_valid(
+    payload: Mapping[str, Any], trusted_root: Path
+) -> bool:
+    trusted = trusted_root.expanduser().resolve()
+
+    def proof_is_valid(proof: Any) -> bool:
+        artifact = proof.get("artifact") if isinstance(proof, Mapping) else None
+        if (
+            not isinstance(artifact, Mapping)
+            or not isinstance(artifact.get("path"), str)
+            or not isinstance(artifact.get("sha256"), str)
+        ):
+            return False
+        artifact_path = Path(str(artifact["path"])).expanduser().resolve()
+        try:
+            artifact_path.relative_to(trusted)
+            return (
+                artifact_path.is_file()
+                and file_sha256(artifact_path) == artifact["sha256"]
+            )
+        except (OSError, ValueError):
+            return False
+
+    if payload.get("exact_hessian_status") == "success" and (
+        payload.get("minimum_validated") is not True
+        or not proof_is_valid(payload.get("exact_hessian_proof"))
+    ):
+        return False
+
+    def lineage_exact_stages(value: Any) -> Tuple[set[int], bool]:
+        stages: set[int] = set()
+        invalid = False
+        if isinstance(value, Mapping):
+            if value.get("exact_hessian_status") == "success":
+                endpoint = value.get("exact_hessian_endpoint")
+                stage = (
+                    endpoint.get("affected_stage")
+                    if isinstance(endpoint, Mapping)
+                    else None
+                )
+                if stage in {1, 4}:
+                    stages.add(int(stage))
+                else:
+                    invalid = True
+            for item in value.values():
+                child_stages, child_invalid = lineage_exact_stages(item)
+                stages.update(child_stages)
+                invalid = invalid or child_invalid
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                child_stages, child_invalid = lineage_exact_stages(item)
+                stages.update(child_stages)
+                invalid = invalid or child_invalid
+        return stages, invalid
+
+    lineage_stages, invalid_lineage = lineage_exact_stages(
+        payload.get("frequency_recovery_lineage")
+    )
+    recoveries = payload.get("exact_hessian_recoveries")
+    if recoveries is None:
+        if invalid_lineage or lineage_stages:
+            return False
+        return True
+    selected = payload.get("stage_result_paths")
+    if (
+        not isinstance(recoveries, Mapping)
+        or not recoveries
+        or not isinstance(selected, Mapping)
+    ):
+        return False
+    recorded_stages = {
+        int(stage) for stage in recoveries if str(stage) in {"1", "4"}
+    }
+    return bool(
+        not invalid_lineage
+        and lineage_stages.issubset(recorded_stages)
+        and all(
+            str(stage) in {"1", "4"}
+            and isinstance(record, Mapping)
+            and record.get("status") == "success"
+            and record.get("minimum_validated") is True
+            and str(record.get("affected_stage")) == str(stage)
+            and isinstance(selected.get(str(stage)), str)
+            and proof_is_valid(record.get("proof"))
+            for stage, record in recoveries.items()
+        )
+    )
+
+
 def _stage_paths(root: Path, tag: str, direction: str) -> Dict[int, Path]:
     paths = {
         1: root / "results_stage1" / "json" / f"{tag}.opt_q.json",
@@ -86,6 +175,10 @@ def _stage_paths(root: Path, tag: str, direction: str) -> Dict[int, Path]:
     payload, _ = _safe_json(pointer)
     selected = payload.get("stage_result_paths") if isinstance(payload, Mapping) else None
     hashes = payload.get("stage_result_sha256") if isinstance(payload, Mapping) else None
+    exact_proof_valid = bool(
+        isinstance(payload, Mapping)
+        and _exact_pointer_artifacts_valid(payload, root)
+    )
     if (
         isinstance(payload, Mapping)
         and payload.get("status") == "selected_frequency_recovery"
@@ -93,6 +186,7 @@ def _stage_paths(root: Path, tag: str, direction: str) -> Dict[int, Path]:
         and payload.get("direction") == direction
         and isinstance(selected, Mapping)
         and isinstance(hashes, Mapping)
+        and exact_proof_valid
     ):
         trusted_root = root.expanduser().resolve()
         for stage in paths:
@@ -178,6 +272,7 @@ def _pending_common_reference_recompute(
     return bool(
         stage2_stage1 == authenticated[1]
         and stage2.get("input_opt_json_sha256") == stage1_sha
+        and _exact_pointer_artifacts_valid(payload, trusted_root)
     )
 
 
@@ -226,6 +321,9 @@ def _active_frequency_pointer_summary(
             valid = False
         if not valid:
             return {}
+    exact_status = payload.get("exact_hessian_status")
+    if not _exact_pointer_artifacts_valid(payload, trusted_root):
+        return {}
     return {
         "status": payload.get("status"),
         "selection_policy": payload.get("selection_policy"),
@@ -233,6 +331,15 @@ def _active_frequency_pointer_summary(
         "both_signs_succeeded": payload.get("both_signs_succeeded"),
         "partial_sign_success": payload.get("partial_sign_success"),
         "minimum_not_guaranteed": payload.get("minimum_not_guaranteed"),
+        "minimum_validated": payload.get("minimum_validated") is True,
+        "exact_hessian_status": exact_status,
+        "exact_hessian_correction_budget": payload.get(
+            "exact_hessian_correction_budget"
+        ),
+        "exact_hessian_corrections_used": payload.get(
+            "exact_hessian_corrections_used"
+        ),
+        "exact_hessian_endpoint_id": payload.get("exact_hessian_endpoint_id"),
         "sign_outcomes": payload.get("sign_outcomes"),
         "pointer_path": str(pointer_path.resolve()),
     }
@@ -1372,6 +1479,15 @@ def collect_job(
         "frequency_recovery_minimum_not_guaranteed": (
             frequency_pointer.get("minimum_not_guaranteed") is True
         ),
+        "frequency_recovery_minimum_validated": (
+            frequency_pointer.get("minimum_validated") is True
+        ),
+        "frequency_recovery_exact_hessian_status": frequency_pointer.get(
+            "exact_hessian_status"
+        ),
+        "frequency_recovery_exact_hessian_corrections_used": frequency_pointer.get(
+            "exact_hessian_corrections_used"
+        ),
         "status": (
             "success"
             if all(diagnostics[stage]["status"] == "success" for stage in required_stages)
@@ -1668,6 +1784,9 @@ def _write_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
         "pending_common_reference_recompute",
         "frequency_recovery_partial_sign_success",
         "frequency_recovery_minimum_not_guaranteed",
+        "frequency_recovery_minimum_validated",
+        "frequency_recovery_exact_hessian_status",
+        "frequency_recovery_exact_hessian_corrections_used",
         "failure_stage",
         "failure_kind",
         "failure_type",

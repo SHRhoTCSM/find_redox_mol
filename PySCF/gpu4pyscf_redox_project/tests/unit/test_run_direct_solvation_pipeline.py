@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import threading
 from pathlib import Path
@@ -22,6 +23,7 @@ from direct_solvation_retry import (
 
 
 def _protocol(tmp_path: Path, **overrides) -> runner.Protocol:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     profile = tmp_path / "reference_profile.json"
     profile.write_text("{}", encoding="utf-8")
     values = {
@@ -101,6 +103,617 @@ def _write_result(path: Path, value) -> None:
         path.write_text(value, encoding="utf-8")
     else:
         path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_cross_state_frequency_failure_does_not_charge_reference_ledger() -> None:
+    ledger = runner.FrequencyCorrectionLedger(
+        limit=1,
+        used=1,
+        state_label="reference_q",
+    )
+
+    assert ledger.try_consume(state_label="reduction_q_minus_1") is True
+    assert ledger.used == 1
+    assert ledger.try_consume(state_label="reference_q") is False
+    assert ledger.used == 1
+
+
+def test_pending_common_reference_payload_targets_future_opposite_direction(
+    tmp_path: Path,
+) -> None:
+    job = _job(tmp_path / "inputs", directions=("reduction",))
+    job_root = tmp_path / "job"
+    selected = runner._canonical_paths(job_root / "selected", job.tag, "reduction")
+    for number in (1, 2):
+        _write_result(selected[number], {"stage": runner.STAGE_NAME[number]})
+    protocol_root = tmp_path / "protocol"
+    protocol_root.mkdir()
+    protocol = _protocol(protocol_root)
+
+    payloads = runner._pending_common_reference_pointer_payloads(
+        job=job,
+        job_root=job_root,
+        source_direction="reduction",
+        selected=selected,
+        session_id="session-id",
+        source_attempt_id="attempt-id",
+        action_id="action-id",
+        partial_binding={"binding": "immutable"},
+        reference_safety={},
+        protocol=protocol,
+    )
+
+    assert set(payloads) == {"reduction", "oxidation"}
+    assert payloads["oxidation"]["direction"] == "oxidation"
+    assert payloads["oxidation"]["stage_result_paths"]["1"] == str(
+        selected[1].resolve()
+    )
+    assert payloads["oxidation"]["pending_common_reference_proof"][
+        "protocol_identity"
+    ] == protocol.identity()
+
+
+def test_force_one_supersedes_running_and_pending_reference_sessions(
+    tmp_path: Path,
+) -> None:
+    job = _job(tmp_path / "inputs")
+    job_root = tmp_path / "job"
+    session_root = job_root / "pipeline" / "frequency_recovery_sessions"
+    for index, status in enumerate(
+        ("running", "pending_pointer_publication", "pending_target_frequency_recovery")
+    ):
+        _write_result(
+            session_root / f"session_{index}.json",
+            {"schema_version": 1, "tag": job.tag, "status": status},
+        )
+
+    runner._supersede_pending_common_reference_sessions(
+        job_root=job_root,
+        job=job,
+        run_id="force-one",
+    )
+
+    for path in session_root.glob("session_*.json"):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        assert payload["status"] == "superseded_by_force_1"
+        assert payload["superseded_by_run_id"] == "force-one"
+
+
+def test_multiple_live_pending_publications_fail_closed(tmp_path: Path) -> None:
+    job = _job(tmp_path / "inputs")
+    job_root = tmp_path / "job"
+    session_root = job_root / "pipeline" / "frequency_recovery_sessions"
+    for index in range(2):
+        _write_result(
+            session_root / f"session_{index}.json",
+            {
+                "schema_version": 1,
+                "tag": job.tag,
+                "direction": "reduction",
+                "status": "pending_pointer_publication",
+            },
+        )
+
+    with pytest.raises(RuntimeError, match="multiple live pending"):
+        protocol_root = tmp_path / "protocol"
+        protocol_root.mkdir()
+        runner._reconcile_interrupted_pending_publications(
+            job_root=job_root,
+            job=job,
+            protocol=_protocol(protocol_root),
+        )
+
+
+def test_pending_pointer_copy_archive_never_removes_live_pointer(
+    tmp_path: Path,
+) -> None:
+    job_root = tmp_path / "job"
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    _write_result(pointer, {"status": "selected_frequency_recovery"})
+    original_sha = runner.file_sha256(pointer)
+
+    archived = runner._archive_active_paths_pointer_copy(
+        job_root,
+        direction="reduction",
+    )
+
+    assert archived is not None and archived.is_file()
+    assert pointer.is_file()
+    assert runner.file_sha256(pointer) == original_sha
+    assert runner.file_sha256(archived) == original_sha
+
+
+def test_expected_root_signs_survive_plus_observation_before_minus_plan() -> None:
+    session = {
+        "state_label": "reference_q",
+        "expected_root_signs": ["plus", "minus"],
+    }
+
+    outstanding = runner._outstanding_expected_root_signs(
+        session,
+        observed_root_signs={"plus"},
+        inflight_plans=[{"root_sign": "plus"}],
+        legacy_policy=False,
+    )
+
+    assert outstanding == {"minus"}
+
+
+def test_expected_root_signs_accept_attempted_terminal_orientation() -> None:
+    session = {
+        "state_label": "reference_q",
+        "expected_root_signs": ["plus", "minus"],
+        "sign_outcomes": {
+            "plus": {"status": "success_reference_state_only"},
+            "minus": {"status": "failed"},
+        },
+    }
+
+    assert runner._outstanding_expected_root_signs(
+        session,
+        observed_root_signs={"plus"},
+        inflight_plans=[],
+        legacy_policy=False,
+    ) == set()
+
+
+def test_full_reference_publication_reconciles_crash_after_source_pointer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = _job(tmp_path / "inputs", directions=("reduction", "oxidation"))
+    job_root = tmp_path / "job"
+    protocol_root = tmp_path / "protocol"
+    protocol_root.mkdir()
+    protocol = _protocol(protocol_root)
+    selected = runner._canonical_paths(
+        job_root / "frequency_recovery" / "selected-reference",
+        job.tag,
+        "reduction",
+    )
+    for number in (1, 2, 4, 5):
+        _write_result(
+            selected[number],
+            {
+                "schema_version": 2,
+                "stage": runner.STAGE_NAME[number],
+                "status": "success",
+                "tag": job.tag,
+                "direction": "reduction" if number >= 3 else None,
+            },
+        )
+    canonical_oxidation = runner._canonical_paths(job_root, job.tag, "oxidation")
+    for number in (1, 2, 4, 5):
+        _write_result(
+            canonical_oxidation[number],
+            {"status": "old-lineage", "stage": runner.STAGE_NAME[number]},
+        )
+    old_stage1_sha = runner.file_sha256(canonical_oxidation[1])
+    old_pointer = job_root / "pipeline" / "active_paths.oxidation.json"
+    _write_result(
+        old_pointer,
+        {
+            "schema_version": 1,
+            "status": "selected_frequency_recovery",
+            "tag": job.tag,
+            "direction": "oxidation",
+            "state_label": "reference_q",
+            "stage_result_paths": {
+                str(number): str(canonical_oxidation[number])
+                for number in (1, 2, 4, 5)
+            },
+            "stage_result_sha256": {
+                str(number): runner.file_sha256(canonical_oxidation[number])
+                for number in (1, 2, 4, 5)
+            },
+        },
+    )
+    session_id = "full-reference-session"
+    session_path = (
+        job_root
+        / "pipeline"
+        / "frequency_recovery_sessions"
+        / f"session_{session_id}.json"
+    )
+    _write_result(
+        session_path,
+        {
+            "schema_version": 1,
+            "status": "running",
+            "frequency_recovery_session_id": session_id,
+            "tag": job.tag,
+            "direction": "reduction",
+            "state_label": "reference_q",
+        },
+    )
+    source_payload = {
+        "schema_version": 1,
+        "status": "selected_frequency_recovery",
+        "tag": job.tag,
+        "direction": "reduction",
+        "selection_policy": "test_full_reference_success",
+        "state_label": "reference_q",
+        "frequency_recovery_session_id": session_id,
+        "minimum_validated": True,
+        "both_signs_succeeded": True,
+        "partial_sign_success": False,
+        "minimum_not_guaranteed": False,
+        "stage_result_paths": {
+            str(number): str(selected[number]) for number in (1, 2, 4, 5)
+        },
+        "stage_result_sha256": {
+            str(number): runner.file_sha256(selected[number])
+            for number in (1, 2, 4, 5)
+        },
+    }
+    monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: True)
+    real_atomic_json = runner._atomic_json
+    pointer_writes = 0
+
+    def crash_before_second_pointer(path: Path, payload) -> None:
+        nonlocal pointer_writes
+        if Path(path).name.startswith("active_paths."):
+            pointer_writes += 1
+            if pointer_writes == 2:
+                raise RuntimeError("publication crash")
+        real_atomic_json(path, payload)
+
+    monkeypatch.setattr(runner, "_atomic_json", crash_before_second_pointer)
+    with pytest.raises(RuntimeError, match="publication crash"):
+        runner._publish_full_common_reference(
+            job=job,
+            job_root=job_root,
+            source_direction="reduction",
+            selected=selected,
+            source_payload=source_payload,
+            session_path=session_path,
+            session_id=session_id,
+            protocol=protocol,
+        )
+
+    interrupted = json.loads(session_path.read_text(encoding="utf-8"))
+    assert interrupted["status"] == "pending_pointer_publication"
+    assert set(interrupted["pending_common_reference_pointer_payloads"]) == {
+        "reduction",
+        "oxidation",
+    }
+    source_pointer = json.loads(
+        (job_root / "pipeline" / "active_paths.reduction.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert source_pointer["stage_result_paths"]["4"] == str(selected[4])
+    assert runner.file_sha256(canonical_oxidation[1]) == old_stage1_sha
+
+    monkeypatch.setattr(runner, "_atomic_json", real_atomic_json)
+    runner._reconcile_interrupted_pending_publications(
+        job_root=job_root,
+        job=job,
+        protocol=protocol,
+    )
+
+    reduction = json.loads(
+        (job_root / "pipeline" / "active_paths.reduction.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    oxidation = json.loads(old_pointer.read_text(encoding="utf-8"))
+    for number in (1, 2):
+        assert reduction["stage_result_paths"][str(number)] == str(selected[number])
+        assert oxidation["stage_result_paths"][str(number)] == str(selected[number])
+        assert oxidation["stage_result_sha256"][str(number)] == runner.file_sha256(
+            selected[number]
+        )
+        assert oxidation["stage_result_sha256"][str(number)] != (
+            old_stage1_sha if number == 1 else ""
+        )
+    assert oxidation["selection_policy"] == (
+        "new_common_reference_pending_direction_recompute"
+    )
+    assert oxidation["canonical_downstream_stage_result_paths"] == {
+        "4": str(canonical_oxidation[4]),
+        "5": str(canonical_oxidation[5]),
+    }
+    completed = json.loads(session_path.read_text(encoding="utf-8"))
+    assert completed["status"] == "success"
+    assert completed["reconciled_pending_pointer_publication"] is True
+
+    # A completed transaction is never replayed over later direction work.
+    oxidation_sha = runner.file_sha256(old_pointer)
+    runner._reconcile_interrupted_pending_publications(
+        job_root=job_root,
+        job=job,
+        protocol=protocol,
+    )
+    assert runner.file_sha256(old_pointer) == oxidation_sha
+
+
+def _frequency_failure_chain(
+    root: Path,
+    job: WorkflowJob,
+    *,
+    direction: str = "reduction",
+    state_label: str = "reduction_q_minus_1",
+    frequency_cm1: float = -12.0,
+):
+    paths = runner._canonical_paths(root, job.tag, direction)
+    reference_state = {"charge": 0, "spin": 0}
+    target_state = {
+        "charge": -1 if direction == "reduction" else 1,
+        "spin": 1,
+    }
+    optimization_method = {
+        "xc": "wb97x-d3bj",
+        "basis": "def2-svpd",
+        "solvent_model": "pcm",
+    }
+    method_signature = runner._settings_signature(optimization_method)
+    _write_result(
+        paths[1],
+        {
+            "stage": runner.STAGE_NAME[1],
+            "status": "success",
+            "tag": job.tag,
+            "geometry_sha256": "reference-geometry",
+            "reference_state": reference_state,
+            "method": optimization_method,
+            "method_signature": method_signature,
+        },
+    )
+    _write_result(
+        paths[2],
+        {
+            "stage": runner.STAGE_NAME[2],
+            "status": "success",
+            "tag": job.tag,
+            "input_opt_json": str(paths[1].resolve()),
+            "input_opt_json_sha256": runner.file_sha256(paths[1]),
+        },
+    )
+    _write_result(
+        paths[4],
+        {
+            "stage": runner.STAGE_NAME[4],
+            "status": "success",
+            "tag": job.tag,
+            "direction": direction,
+            "input_frontier_json": str(paths[2].resolve()),
+            "input_frontier_json_sha256": runner.file_sha256(paths[2]),
+            "relaxed_geometry_sha256": "target-geometry",
+            "target_state": target_state,
+            "geometry_optimization_method": optimization_method,
+            "geometry_optimization_method_signature": method_signature,
+        },
+    )
+    diagnostic_root = paths[5].parent.parent.parent / "diagnostics" / state_label
+    plus = diagnostic_root / "mode_0000_plus.xyz"
+    minus = diagnostic_root / "mode_0000_minus.xyz"
+    plus.parent.mkdir(parents=True, exist_ok=True)
+    plus.write_text("1\nplus\nH 0.1 0 0\n", encoding="utf-8")
+    minus.write_text("1\nminus\nH -0.1 0 0\n", encoding="utf-8")
+    diagnostic = diagnostic_root / "imaginary_frequency.json"
+    geometry = (
+        "reference-geometry" if state_label == "reference_q" else "target-geometry"
+    )
+    _write_result(
+        diagnostic,
+        {
+            "stage": "stage5_imaginary_frequency_diagnostic",
+            "status": "failed_nonpositive_frequency_hard_gate",
+            "tag": job.tag,
+            "state_label": state_label,
+            "diagnostic_json_path": str(diagnostic.resolve()),
+            "geometry_sha256": geometry,
+            "method_signature": method_signature,
+            "center_electronic_energy_hartree": -100.0,
+            "nonpositive_frequencies_cm1": [frequency_cm1],
+            "displaced_seed_xyz": [
+                {
+                    "mode_index_zero_based": 0,
+                    "frequency_cm1": frequency_cm1,
+                    "plus_xyz_path": str(plus.resolve()),
+                    "plus_xyz_sha256": runner.file_sha256(plus),
+                    "minus_xyz_path": str(minus.resolve()),
+                    "minus_xyz_sha256": runner.file_sha256(minus),
+                }
+            ],
+        },
+    )
+    failed = {
+        "stage": runner.STAGE_NAME[5],
+        "status": "failed",
+        "tag": job.tag,
+        "direction": direction,
+        "input_path": str(paths[2].resolve()),
+        "input_frontier_json": str(paths[2].resolve()),
+        "input_frontier_json_sha256": runner.file_sha256(paths[2]),
+        "input_adiabatic_json": str(paths[4].resolve()),
+        "input_adiabatic_json_sha256": runner.file_sha256(paths[4]),
+        "error": {
+            "imaginary_frequency": {
+                "state_label": state_label,
+                "diagnostic_json_path": str(diagnostic.resolve()),
+            }
+        },
+    }
+    _write_result(paths[5], failed)
+    endpoint = runner._frequency_endpoint_from_failure(
+        job=job,
+        trusted_job_root=root,
+        direction=direction,
+        branch_paths=paths,
+        failed_result=failed,
+    )
+    assert endpoint is not None
+    return paths, failed, diagnostic, endpoint
+
+
+def _write_exact_success(
+    request,
+    job: WorkflowJob,
+    *,
+    direction: str,
+    endpoint: runner.FrequencyEscalationEndpoint,
+    protocol: runner.Protocol,
+) -> None:
+    _, natm = runner._xyz_geometry_identity(endpoint.seed_path)
+    dimension = 3 * natm
+    parent = json.loads(endpoint.parent_path.read_text(encoding="utf-8"))
+    state_key = "reference_state" if request.number == 1 else "target_state"
+    method_key = "method" if request.number == 1 else "geometry_optimization_method"
+    signature_key = (
+        "method_signature"
+        if request.number == 1
+        else "geometry_optimization_method_signature"
+    )
+    state = parent[state_key]
+    method_signature = parent[signature_key]
+    recovery = {
+        "diagnostic_json_sha256": endpoint.diagnostic_sha256,
+        "seed_xyz_sha256": endpoint.seed_sha256,
+        "parent_result_json_sha256": endpoint.parent_sha256,
+        "selected_sign": endpoint.seed_sign,
+        "mode_index_zero_based": endpoint.mode_index_zero_based,
+    }
+    attempt_identity = "fixture-exact-hessian-attempt"
+    attempt_token = hashlib.sha256(attempt_identity.encode("utf-8")).hexdigest()[:16]
+    hessian_root = request.output_dir / direction / "hessian"
+    if request.number == 1:
+        hessian_root = request.output_dir / "hessian"
+    hessian = hessian_root / (
+        f"fixture.{endpoint.seed_geometry_sha256[:16]}."
+        f"{method_signature[:16]}.{attempt_token}.exact_initial_hessian.txt"
+    )
+    hessian.parent.mkdir(parents=True, exist_ok=True)
+    hessian.write_text(
+        "\n".join(
+            " ".join(
+                "1.0" if row == column else "0.0"
+                for column in range(dimension)
+            )
+            for row in range(dimension)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    root_consistency = {
+        "reference_energy_hartree": -100.0,
+        "first_gradient_energy_hartree": -100.0,
+        "absolute_energy_delta_hartree": 0.0,
+        "energy_tolerance_hartree": 1.0e-7,
+        "reference_geometry_sha256": endpoint.seed_geometry_sha256,
+        "first_gradient_geometry_sha256": endpoint.seed_geometry_sha256,
+        "max_abs_coordinate_delta_angstrom": 0.0,
+        "coordinate_tolerance_angstrom": 1.0e-8,
+    }
+    _write_result(
+        request.result_json,
+        {
+            "stage": runner.STAGE_NAME[request.number],
+            "status": "success",
+            "tag": job.tag,
+            "direction": direction if request.number >= 3 else None,
+            "geometry_attempt_id": attempt_identity,
+            state_key: state,
+            method_key: parent[method_key],
+            signature_key: method_signature,
+            "geometry_optimization_start": recovery,
+            "geometry_optimization": {
+                "converged": True,
+                "scf_convergence_gate": {
+                    "evaluations": [
+                        {
+                            "evaluation": 1,
+                            "scf_converged": True,
+                            "gradient_evaluated": True,
+                            "exact_initial_hessian_root_consistency": root_consistency,
+                        }
+                    ]
+                },
+                "initial_hessian": {
+                    "requested": True,
+                    "prepared": True,
+                    "used": True,
+                    "mode": runner.EXACT_INITIAL_HESSIAN_MODE,
+                    "policy_version": runner.EXACT_INITIAL_HESSIAN_POLICY_VERSION,
+                    "starting_geometry_sha256": endpoint.seed_geometry_sha256,
+                    "charge": state["charge"],
+                    "spin": state["spin"],
+                    "method_signature": method_signature,
+                    "context": {
+                        "stage": runner.STAGE_NAME[request.number],
+                        "tag": job.tag,
+                        "state_label": endpoint.state_label,
+                        "state": state,
+                        "method_signature": method_signature,
+                        "starting_geometry_sha256": endpoint.seed_geometry_sha256,
+                        "calculation_attempt_identity": attempt_identity,
+                        "calculation_attempt_token": attempt_token,
+                        "frequency_recovery": recovery,
+                    },
+                    "scf_convergence_gate": {
+                        "converged": True,
+                        "phase": "exact_initial_hessian",
+                        "hessian_evaluated_only_after_convergence": True,
+                        "attempts": [{"attempt": 1, "converged": True}],
+                    },
+                    "optimizer_transport_evidence": {
+                        "factory_calls": 1,
+                        "kernel_calls": 1,
+                    },
+                    "hessian": {
+                        "validation": {
+                            "relative_antisymmetry_before_symmetrization": 0.0,
+                        },
+                        "backend": {
+                            "mode": "mf_hessian_backend_component_fd_allowed",
+                            "hessian_api": "mf.Hessian().kernel",
+                            "is_gpu_backend": True,
+                            "allowlist_match": True,
+                            "thermal_phase": "pcm",
+                            "pcm_method": protocol.pcm_method,
+                            "project_numerical_hessian": False,
+                            "full_numerical_hessian": False,
+                            "finite_difference_fallback_allowed": False,
+                            "auxbasis_response": 2,
+                            "capability_policy": {
+                                "policy_id": "bench_mf_hessian_internal_component_fd_v3",
+                                "hessian_api": "mf.Hessian().kernel",
+                            },
+                            "cpscf_runtime_controls": {
+                                "conv_tol_cpscf": 1.0e-8,
+                                "max_cycle": 100,
+                                "level_shift": 0.0,
+                                "conv_tol_owner": "authenticated_scf_object",
+                                "hessian_base_is_scf_object": True,
+                            },
+                            "dispersion_active": True,
+                            "dispersion_family": "d3",
+                            "component_provenance": {
+                                "d3_dispersion": {
+                                    "backend_inclusion_evidence": {"finite": True}
+                                }
+                            },
+                            "solvent_hessian_assembly_evidence": {
+                                "components": ["de_solute", "de_solvent"],
+                                "relative_residual": 0.0,
+                                "maximum_relative_residual": 1.0e-10,
+                                "reconstructs_returned_hessian": True,
+                            },
+                        },
+                    },
+                    "artifact": {
+                        "path": str(hessian.resolve()),
+                        "sha256": runner.file_sha256(hessian),
+                        "format": "geometric_cartesian_hessian_text",
+                        "shape": [dimension, dimension],
+                        "units": "hartree_per_bohr2",
+                        "immutable": True,
+                    },
+                }
+            },
+        },
+    )
 
 
 def test_atomic_json_thaws_nested_retry_metadata_but_rejects_unknown_types(
@@ -1225,6 +1838,120 @@ def test_pending_common_reference_keeps_only_current_reference_and_canonical_dow
     assert recomputed["sign_outcomes"]["minus"]["status"] == "failed"
     assert Path(recomputed["stage_result_paths"]["1"]) == selected[1]
     assert Path(recomputed["stage_result_paths"]["4"]) == canonical[4]
+
+
+@pytest.mark.parametrize(
+    ("observed_proof", "failure_kind"),
+    [
+        (None, "missing"),
+        ({"exact_hessian_artifact_sha256": "tampered"}, "tampered"),
+    ],
+)
+def test_legacy_pending_exact_reference_requires_authenticated_top_level_proof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    observed_proof,
+    failure_kind: str,
+) -> None:
+    job = _job(tmp_path)
+    job_root = tmp_path / "project" / "jobs" / job.tag
+    protocol = _protocol(tmp_path)
+    canonical = runner._canonical_paths(job_root, job.tag, "reduction")
+    selected = dict(canonical)
+    for number in (1, 2):
+        branch = (
+            job_root
+            / "frequency_recovery"
+            / f"legacy-pending-{failure_kind}"
+            / f"stage{number}"
+            / canonical[number].name
+        )
+        _write_result(
+            branch,
+            {"stage": runner.STAGE_NAME[number], "status": "success", "tag": job.tag},
+        )
+        selected[number] = branch
+
+    endpoint_record = {"endpoint_id": "legacy-reference-endpoint"}
+    recorded_proof = {"exact_hessian_artifact_sha256": "recorded"}
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    _write_result(
+        pointer,
+        {
+            "schema_version": 1,
+            "status": "selected_frequency_recovery",
+            "tag": job.tag,
+            "direction": "reduction",
+            "selection_policy": "new_common_reference_pending_direction_recompute",
+            "state_label": "reference_q",
+            "exact_hessian_status": "success",
+            "exact_hessian_endpoint_id": "legacy-reference-endpoint",
+            "exact_hessian_seed_sha256": "seed-sha",
+            "exact_hessian_seed_geometry_sha256": "seed-geometry-sha",
+            "exact_hessian_endpoint_rank": [1, 8.0, -100.0, "legacy-reference-endpoint"],
+            "exact_hessian_seed_orientation": "plus",
+            "exact_hessian_source_direction": "reduction",
+            "exact_hessian_endpoint": endpoint_record,
+            "exact_hessian_proof": recorded_proof,
+            # Deliberately pre-ledger: this is the legacy path that previously
+            # bypassed top-level proof authentication in the pending branch.
+            "stage_result_paths": {
+                "1": str(selected[1].resolve()),
+                "2": str(selected[2].resolve()),
+            },
+            "stage_result_sha256": {
+                "1": runner.file_sha256(selected[1]),
+                "2": runner.file_sha256(selected[2]),
+            },
+        },
+    )
+    endpoint = SimpleNamespace(
+        affected_stage=1,
+        endpoint_id="legacy-reference-endpoint",
+        seed_sha256="seed-sha",
+        seed_geometry_sha256="seed-geometry-sha",
+        seed_sign="plus",
+        rank=lambda: (1, 8.0, -100.0, "legacy-reference-endpoint"),
+    )
+    monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        runner,
+        "_frequency_endpoint_from_record",
+        lambda value, **kwargs: endpoint if value == endpoint_record else None,
+    )
+    monkeypatch.setattr(
+        runner,
+        "_exact_hessian_proof",
+        lambda *args, **kwargs: observed_proof,
+    )
+
+    rejected = runner._validated_active_paths(
+        job=job,
+        job_root=job_root,
+        direction="reduction",
+        protocol=protocol,
+        force=0,
+        run_id=f"legacy-pending-{failure_kind}",
+        mutate=False,
+    )
+    assert rejected[1] == canonical[1]
+    assert rejected[2] == canonical[2]
+
+    # Even if canonical paths happen to equal the publication caller's
+    # expected paths, an unauthenticated top-level proof must not be promoted
+    # into a synthetic Stage-1 recovery ledger.
+    monkeypatch.setattr(
+        runner,
+        "_validated_active_paths",
+        lambda **kwargs: dict(canonical),
+    )
+    assert runner._authenticated_reference_safety_for_paths(
+        job_root=job_root,
+        job=job,
+        direction="reduction",
+        protocol=protocol,
+        expected_paths=canonical,
+    ) == {}
 
 
 def test_oom_retry_is_executed_under_exclusive_admission(
@@ -2446,6 +3173,407 @@ def test_shared_reference_frequency_warning_propagates_to_later_direction(
     ] is True
 
 
+def test_shared_exact_reference_proof_replays_in_other_direction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root = tmp_path / "project"
+    job = _job(tmp_path, directions=("reduction", "oxidation"))
+    job_root = project_root / "jobs" / job.tag
+    selected = runner._canonical_paths(
+        job_root / "frequency_recovery" / "selected-exact-reference",
+        job.tag,
+        "oxidation",
+    )
+    for number in (1, 2, 4, 5):
+        _write_result(
+            selected[number],
+            {
+                "stage": runner.STAGE_NAME[number],
+                "status": "success",
+                "tag": job.tag,
+            },
+        )
+
+    proof = {"prepared": True, "artifact": {"sha256": "proof-sha"}}
+    endpoint_record = {"endpoint_id": "reference-endpoint"}
+    source_safety = {
+        "exact_hessian_status": "success",
+        "exact_hessian_endpoint_id": "reference-endpoint",
+        "exact_hessian_seed_sha256": "seed-sha",
+        "exact_hessian_seed_geometry_sha256": "seed-geometry-sha",
+        "exact_hessian_endpoint_rank": [1, 8.0, -100.0, "reference-endpoint"],
+        "exact_hessian_seed_orientation": "plus",
+        "exact_hessian_source_direction": "reduction",
+        "exact_hessian_endpoint": endpoint_record,
+        "exact_hessian_proof": proof,
+        "exact_hessian_recoveries": {
+            "1": {
+                "status": "success",
+                "minimum_validated": True,
+                "affected_stage": 1,
+                "source_direction": "reduction",
+                "endpoint_id": "reference-endpoint",
+                "seed_sha256": "seed-sha",
+                "seed_geometry_sha256": "seed-geometry-sha",
+                "seed_orientation": "plus",
+                "endpoint_rank": [1, 8.0, -100.0, "reference-endpoint"],
+                "endpoint": endpoint_record,
+                "proof": proof,
+            }
+        },
+        "minimum_validated": True,
+        "minimum_not_guaranteed": False,
+        "partial_sign_success": False,
+        "both_signs_succeeded": True,
+    }
+    propagated = runner._merge_frequency_pointer_safety({}, source_safety)
+    assert propagated["exact_hessian_source_direction"] == "reduction"
+    assert propagated["exact_hessian_endpoint"] == endpoint_record
+    assert propagated["exact_hessian_proof"] == proof
+    assert propagated["exact_hessian_recoveries"]["1"]["proof"] == proof
+    runner._atomic_json(
+        job_root / "pipeline" / "active_paths.oxidation.json",
+        {
+            **propagated,
+            "schema_version": 1,
+            "status": "selected_frequency_recovery",
+            "tag": job.tag,
+            "direction": "oxidation",
+            "selection_policy": "propagated_common_reference",
+            "state_label": "reference_q",
+            "stage_result_paths": {
+                str(number): str(path) for number, path in selected.items()
+            },
+            "stage_result_sha256": {
+                str(number): runner.file_sha256(path)
+                for number, path in selected.items()
+                if path.is_file()
+            },
+        },
+    )
+
+    endpoint = SimpleNamespace(
+        affected_stage=1,
+        endpoint_id="reference-endpoint",
+        seed_sha256="seed-sha",
+        seed_geometry_sha256="seed-geometry-sha",
+        seed_sign="plus",
+        rank=lambda: (1, 8.0, -100.0, "reference-endpoint"),
+    )
+    rebound_directions = []
+
+    def fake_endpoint_from_record(value, *, trusted_job_root, job, direction):
+        assert value == endpoint_record
+        rebound_directions.append(direction)
+        return endpoint
+
+    def fake_proof(result_path, *, output_dir, endpoint, protocol):
+        assert result_path == selected[1]
+        return proof
+
+    monkeypatch.setattr(runner, "_frequency_endpoint_from_record", fake_endpoint_from_record)
+    monkeypatch.setattr(runner, "_exact_hessian_proof", fake_proof)
+    active = runner._active_paths(
+        job_root,
+        job.tag,
+        "oxidation",
+        force=0,
+        job=job,
+        protocol=_protocol(tmp_path),
+    )
+
+    assert rebound_directions == ["reduction", "reduction"]
+    assert active[1] == selected[1]
+    assert active[2] == selected[2]
+    assert active[4] == selected[4]
+    assert active[5] == selected[5]
+
+
+def test_exact_recovery_ledger_authenticates_all_selected_stages_and_pending_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root = tmp_path / "project"
+    job = _job(tmp_path, directions=("reduction", "oxidation"))
+    job_root = project_root / "jobs" / job.tag
+    protocol = _protocol(tmp_path)
+    selected = runner._canonical_paths(
+        job_root / "frequency_recovery" / "combined-exact",
+        job.tag,
+        "oxidation",
+    )
+    for number in (1, 2, 4, 5):
+        _write_result(
+            selected[number],
+            {
+                "stage": runner.STAGE_NAME[number],
+                "status": "success",
+                "tag": job.tag,
+            },
+        )
+
+    endpoints = {
+        "reference-endpoint": SimpleNamespace(
+            affected_stage=1,
+            endpoint_id="reference-endpoint",
+            seed_sha256="reference-seed",
+            seed_geometry_sha256="reference-geometry",
+            seed_sign="plus",
+            rank=lambda: (1, 8.0, -100.0, "reference-endpoint"),
+        ),
+        "target-endpoint": SimpleNamespace(
+            affected_stage=4,
+            endpoint_id="target-endpoint",
+            seed_sha256="target-seed",
+            seed_geometry_sha256="target-geometry",
+            seed_sign="plus",
+            rank=lambda: (0, 4.0, -101.0, "target-endpoint"),
+        ),
+    }
+
+    def record(endpoint_id, source_direction, proof):
+        endpoint = endpoints[endpoint_id]
+        return {
+            "status": "success",
+            "minimum_validated": True,
+            "affected_stage": endpoint.affected_stage,
+            "source_direction": source_direction,
+            "endpoint_id": endpoint.endpoint_id,
+            "seed_sha256": endpoint.seed_sha256,
+            "seed_geometry_sha256": endpoint.seed_geometry_sha256,
+            "seed_orientation": endpoint.seed_sign,
+            "endpoint_rank": list(endpoint.rank()),
+            "endpoint": {"endpoint_id": endpoint_id},
+            "proof": proof,
+        }
+
+    rebound = []
+
+    def fake_endpoint_from_record(value, *, trusted_job_root, job, direction):
+        rebound.append((value["endpoint_id"], direction))
+        return endpoints[value["endpoint_id"]]
+
+    def fake_proof(result_path, *, output_dir, endpoint, protocol):
+        assert result_path == selected[endpoint.affected_stage]
+        return {"authenticated_stage": endpoint.affected_stage}
+
+    monkeypatch.setattr(runner, "_frequency_endpoint_from_record", fake_endpoint_from_record)
+    monkeypatch.setattr(runner, "_exact_hessian_proof", fake_proof)
+    monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: True)
+    combined = {
+        "exact_hessian_recoveries": {
+            "1": record(
+                "reference-endpoint", "reduction", {"authenticated_stage": 1}
+            ),
+            "4": record(
+                "target-endpoint", "oxidation", {"authenticated_stage": 4}
+            ),
+        }
+    }
+    assert runner._exact_hessian_recoveries_valid(
+        combined,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction="oxidation",
+        protocol=protocol,
+    )
+    assert rebound == [
+        ("reference-endpoint", "reduction"),
+        ("target-endpoint", "oxidation"),
+    ]
+    pointer = job_root / "pipeline" / "active_paths.oxidation.json"
+    common_pointer_fields = {
+        "schema_version": 1,
+        "status": "selected_frequency_recovery",
+        "tag": job.tag,
+        "direction": "oxidation",
+        "state_label": "reference_q",
+        "stage_result_paths": {
+            str(number): str(path) for number, path in selected.items()
+        },
+        "stage_result_sha256": {
+            str(number): runner.file_sha256(path)
+            for number, path in selected.items()
+            if path.is_file()
+        },
+    }
+    runner._atomic_json(
+        pointer,
+        {
+            **common_pointer_fields,
+            "selection_policy": "propagated_exact_reference",
+            "exact_hessian_recoveries": {
+                "1": combined["exact_hessian_recoveries"]["1"]
+            },
+        },
+    )
+    preserved_reference = runner._authenticated_reference_safety_for_paths(
+        job_root=job_root,
+        job=job,
+        direction="oxidation",
+        protocol=protocol,
+        expected_paths=selected,
+    )
+    assert set(preserved_reference["exact_hessian_recoveries"]) == {"1"}
+    target_publication = runner._merge_frequency_pointer_safety(
+        {
+            "minimum_validated": True,
+            "exact_hessian_recoveries": {
+                "4": combined["exact_hessian_recoveries"]["4"]
+            },
+        },
+        preserved_reference,
+    )
+    assert set(target_publication["exact_hessian_recoveries"]) == {"1", "4"}
+    runner._atomic_json(
+        pointer,
+        {
+            **common_pointer_fields,
+            **target_publication,
+            "selection_policy": "target_pointer_published_before_job_finalization",
+            "state_label": "target_state",
+        },
+    )
+    assert runner._active_paths(
+        job_root,
+        job.tag,
+        "oxidation",
+        force=0,
+        job=job,
+        protocol=protocol,
+    )[1] == selected[1]
+    crash_window_tamper = json.loads(pointer.read_text(encoding="utf-8"))
+    crash_window_tamper["exact_hessian_recoveries"]["1"]["proof"] = {
+        "authenticated_stage": 9
+    }
+    runner._atomic_json(pointer, crash_window_tamper)
+    assert runner._active_paths(
+        job_root,
+        job.tag,
+        "oxidation",
+        force=0,
+        job=job,
+        protocol=protocol,
+    )[1] != selected[1]
+
+    tampered = json.loads(json.dumps(combined))
+    tampered["exact_hessian_recoveries"]["1"]["proof"] = {
+        "authenticated_stage": 9
+    }
+    assert not runner._exact_hessian_recoveries_valid(
+        tampered,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction="oxidation",
+        protocol=protocol,
+    )
+    legacy_combined = {
+        "frequency_recovery_lineage": {
+            "current_direction": {"minimum_validated": True},
+            "shared_reference": {
+                "exact_hessian_status": "success",
+                "minimum_validated": True,
+            },
+        }
+    }
+    assert not runner._exact_hessian_recoveries_valid(
+        legacy_combined,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction="oxidation",
+        protocol=protocol,
+    )
+    partial_ledger = {
+        "exact_hessian_recoveries": {
+            "4": combined["exact_hessian_recoveries"]["4"]
+        },
+        "frequency_recovery_lineage": {
+            "shared_reference": {
+                "exact_hessian_status": "success",
+                "exact_hessian_endpoint": {"affected_stage": 1},
+            }
+        },
+    }
+    assert not runner._exact_hessian_recoveries_valid(
+        partial_ledger,
+        selected=selected,
+        job_root=job_root,
+        job=job,
+        direction="oxidation",
+        protocol=protocol,
+    )
+
+    canonical = runner._canonical_paths(job_root, job.tag, "oxidation")
+    pending = {
+        "schema_version": 1,
+        "status": "selected_frequency_recovery",
+        "tag": job.tag,
+        "direction": "oxidation",
+        "selection_policy": "new_common_reference_pending_direction_recompute",
+        "state_label": "reference_q",
+        "exact_hessian_recoveries": {
+            "1": combined["exact_hessian_recoveries"]["1"]
+        },
+        "stage_result_paths": {
+            "1": str(selected[1]),
+            "2": str(selected[2]),
+        },
+        "stage_result_sha256": {
+            "1": runner.file_sha256(selected[1]),
+            "2": runner.file_sha256(selected[2]),
+        },
+    }
+    runner._atomic_json(pointer, pending)
+    pending_preserved = runner._authenticated_reference_safety_for_paths(
+        job_root=job_root,
+        job=job,
+        direction="oxidation",
+        protocol=protocol,
+        expected_paths=selected,
+    )
+    assert set(pending_preserved["exact_hessian_recoveries"]) == {"1"}
+    pending_target_publication = runner._merge_frequency_pointer_safety(
+        {
+            "minimum_validated": True,
+            "exact_hessian_recoveries": {
+                "4": combined["exact_hessian_recoveries"]["4"]
+            },
+        },
+        pending_preserved,
+    )
+    assert set(pending_target_publication["exact_hessian_recoveries"]) == {"1", "4"}
+    pending_selected = runner._validated_active_paths(
+        job=job,
+        job_root=job_root,
+        direction="oxidation",
+        protocol=protocol,
+        force=0,
+        run_id="pending-exact-reference",
+        mutate=False,
+    )
+    assert pending_selected[1] == selected[1]
+    assert pending_selected[2] == selected[2]
+
+    pending_tampered = json.loads(json.dumps(pending))
+    pending_tampered["exact_hessian_recoveries"]["1"]["proof"] = {
+        "authenticated_stage": 9
+    }
+    runner._atomic_json(pointer, pending_tampered)
+    rejected = runner._validated_active_paths(
+        job=job,
+        job_root=job_root,
+        direction="oxidation",
+        protocol=protocol,
+        force=0,
+        run_id="pending-exact-reference-tampered",
+        mutate=False,
+    )
+    assert rejected[1] == canonical[1]
+    assert rejected[2] == canonical[2]
+
+
 def test_frequency_score_uses_requested_model_and_affected_state() -> None:
     result = {
         "state_gibbs_components": {
@@ -3102,3 +4230,917 @@ def test_manifest_accepts_known_retry_budget_keys(tmp_path: Path) -> None:
     assert args.manifest_action_budgets == {
         "SCFConvergenceHandler:increase_scf_iterations": 1
     }
+
+
+def test_exact_hessian_budget_respects_all_retry_limits(tmp_path: Path) -> None:
+    protocol = _protocol(tmp_path, frequency_exact_hessian_max=1)
+    snapshot = {"handler_used_before_action": 0, "total_used_before_action": 0}
+    enabled = runner._exact_hessian_budget_basis(
+        protocol=protocol,
+        retry_policy=RetryPolicy(),
+        correction_snapshot=snapshot,
+        displacement_used=3,
+    )
+    assert enabled["effective_limit"] == 1
+
+    handler_limited = RetryPolicy(
+        handler_budgets={
+            **RetryPolicy().handler_budgets.to_dict(),
+            "FrequencyFlatteningHandler": 3,
+        }
+    )
+    assert runner._exact_hessian_budget_basis(
+        protocol=protocol,
+        retry_policy=handler_limited,
+        correction_snapshot=snapshot,
+        displacement_used=3,
+    )["effective_limit"] == 0
+
+
+def test_exact_hessian_request_never_combines_with_geometry_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    protocol = _protocol(tmp_path, frequency_exact_hessian_max=1)
+    snapshot = {
+        "handler_used_before_action": 0,
+        "total_used_before_action": 0,
+    }
+    request = _request(tmp_path / "exact-checkpoint", number=4)
+    request.command.append("--optimizer-exact-initial-hessian")
+    attempt = Attempt(
+        run_id="run-exact-checkpoint",
+        case_id="case-exact-checkpoint",
+        stage=request.name,
+        state_id=request.state_id,
+        generation=0,
+        attempt_index=0,
+        force_mode=0,
+        restart_mode="pristine",
+        metadata={"tag": "fixture", "direction": "reduction"},
+    )
+    monkeypatch.setattr(
+        runner,
+        "_prepare_geometry_checkpoint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("exact request must not materialize a checkpoint")
+        ),
+    )
+    assert runner._geometry_checkpoint_plan(
+        request,
+        attempt,
+        protocol,
+        tmp_path / "state",
+        required=False,
+    ) == ([], ())
+    with pytest.raises(
+        runner.ActionExecutionError, match="cannot use a geometry checkpoint"
+    ):
+        runner._geometry_checkpoint_plan(
+            request,
+            attempt,
+            protocol,
+            tmp_path / "state",
+            required=True,
+        )
+    action_disabled = RetryPolicy(
+        action_budgets={
+            "FrequencyFlatteningHandler:frequency_flatten_with_exact_hessian": 0
+        }
+    )
+    assert runner._exact_hessian_budget_basis(
+        protocol=protocol,
+        retry_policy=action_disabled,
+        correction_snapshot=snapshot,
+        displacement_used=3,
+    )["effective_limit"] == 0
+    assert runner._exact_hessian_budget_basis(
+        protocol=protocol,
+        retry_policy=RetryPolicy(max_total_corrections=3),
+        correction_snapshot=snapshot,
+        displacement_used=3,
+    )["effective_limit"] == 0
+
+
+@pytest.mark.parametrize(
+    ("state_label", "affected_stage", "expected_sequence"),
+    [
+        ("reference_q", 1, [1, 2, 4, 5]),
+        ("reduction_q_minus_1", 4, [4, 5]),
+    ],
+)
+def test_exact_hessian_escalation_routes_state_and_requires_proof(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state_label: str,
+    affected_stage: int,
+    expected_sequence,
+) -> None:
+    job_root = tmp_path / "job"
+    job = _job(tmp_path / "inputs")
+    _, _, _, endpoint = _frequency_failure_chain(
+        job_root / "terminal", job, state_label=state_label
+    )
+    protocol = _protocol(tmp_path)
+    session_path = job_root / "pipeline" / "frequency_recovery_sessions" / "session.json"
+    session_id = "session-exact"
+    _write_result(
+        session_path,
+        {
+            "schema_version": 1,
+            "status": "running",
+            "frequency_recovery_session_id": session_id,
+            "source_attempt_id": "source-attempt",
+            "action_id": "displacement-action",
+            "frequency_tree_correction_budget": 3,
+            "frequency_tree_corrections_used": 3,
+            "exact_hessian_correction_budget": 1,
+            "exact_hessian_corrections_used": 0,
+            "exact_hessian_status": "eligible",
+            "sign_outcomes": {},
+        },
+    )
+    calls = []
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            self.force = kwargs["force"]
+
+        def run(self, request, branch_paths):
+            calls.append((request.number, tuple(request.command), self.force))
+            if request.number == affected_stage:
+                assert "--optimizer-exact-initial-hessian" in request.command
+                _write_exact_success(
+                    request,
+                    job,
+                    direction="reduction",
+                    endpoint=endpoint,
+                    protocol=protocol,
+                )
+            elif request.number == 5:
+                _write_result(
+                    request.result_json,
+                    {
+                        "stage": runner.STAGE_NAME[5],
+                        "status": "success",
+                        "tag": job.tag,
+                        "state_gibbs_components": {
+                            "qrrho": {
+                                "reference_gibbs_hartree": -100.0,
+                                "target_gibbs_hartree": -101.0,
+                            }
+                        },
+                    },
+                )
+            else:
+                _write_result(
+                    request.result_json,
+                    {
+                        "stage": runner.STAGE_NAME[request.number],
+                        "status": "success",
+                        "tag": job.tag,
+                    },
+                )
+            return runner.StageOutcome("success", request, {})
+
+    monkeypatch.setattr(runner, "StageExecutor", FakeExecutor)
+    ledger = runner.FrequencyCorrectionLedger(
+        limit=3, used=3, state_path=session_path, session_id=session_id
+    )
+    selected = runner._run_exact_hessian_escalation(
+        job=job,
+        job_root=job_root,
+        direction="reduction",
+        endpoint=endpoint,
+        protocol=protocol,
+        run_id="exact-routing",
+        retry_policy=RetryPolicy(),
+        admission=None,
+        job_lock_fd=None,
+        session_path=session_path,
+        session_id=session_id,
+        tree_budget=ledger,
+    )
+
+    assert selected is not None
+    assert [number for number, _, _ in calls] == expected_sequence
+    assert all(force == 1 for _, _, force in calls)
+    session = json.loads(session_path.read_text(encoding="utf-8"))
+    assert session["status"] == "success"
+    assert session["exact_hessian_corrections_used"] == 1
+    assert session["minimum_validated"] is True
+    pointer = json.loads(
+        (job_root / "pipeline" / "active_paths.reduction.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert pointer["exact_hessian_status"] == "success"
+    assert pointer["minimum_validated"] is True
+    assert pointer["exact_hessian_recoveries"][str(affected_stage)][
+        "source_direction"
+    ] == "reduction"
+    assert pointer["exact_hessian_recoveries"][str(affected_stage)]["proof"] == pointer[
+        "exact_hessian_proof"
+    ]
+    authenticated = runner._active_paths(
+        job_root,
+        job.tag,
+        "reduction",
+        force=0,
+        job=job,
+        protocol=protocol,
+    )
+    assert authenticated[affected_stage] == selected[affected_stage]
+    pointer_path = job_root / "pipeline" / "active_paths.reduction.json"
+    proof_tampered = json.loads(json.dumps(pointer))
+    proof_tampered["exact_hessian_proof"]["prepared"] = False
+    _write_result(pointer_path, proof_tampered)
+    assert runner._active_paths(
+        job_root,
+        job.tag,
+        "reduction",
+        force=0,
+        job=job,
+        protocol=protocol,
+    ) == runner._canonical_paths(job_root, job.tag, "reduction")
+    _write_result(pointer_path, pointer)
+    artifact = Path(pointer["exact_hessian_proof"]["artifact"]["path"])
+    artifact.write_bytes(b"tampered")
+    rejected = runner._active_paths(
+        job_root,
+        job.tag,
+        "reduction",
+        force=0,
+        job=job,
+        protocol=protocol,
+    )
+    assert rejected == runner._canonical_paths(job_root, job.tag, "reduction")
+
+
+def test_exact_hessian_failure_is_charged_once_and_cannot_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_root = tmp_path / "job"
+    job = _job(tmp_path / "inputs")
+    _, _, _, endpoint = _frequency_failure_chain(job_root / "terminal", job)
+    session_path = job_root / "pipeline" / "frequency_recovery_sessions" / "session.json"
+    session_id = "session-failed-exact"
+    _write_result(
+        session_path,
+        {
+            "schema_version": 1,
+            "status": "running",
+            "frequency_recovery_session_id": session_id,
+            "frequency_tree_correction_budget": 3,
+            "frequency_tree_corrections_used": 3,
+            "exact_hessian_correction_budget": 1,
+            "exact_hessian_corrections_used": 0,
+            "exact_hessian_status": "eligible",
+        },
+    )
+    calls = 0
+
+    class BlockedExecutor:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, request, branch_paths):
+            nonlocal calls
+            calls += 1
+            return runner.StageOutcome("blocked", request, {})
+
+    monkeypatch.setattr(runner, "StageExecutor", BlockedExecutor)
+    ledger = runner.FrequencyCorrectionLedger(
+        limit=3, used=3, state_path=session_path, session_id=session_id
+    )
+    kwargs = {
+        "job": job,
+        "job_root": job_root,
+        "direction": "reduction",
+        "endpoint": endpoint,
+        "protocol": _protocol(tmp_path),
+        "run_id": "exact-failure",
+        "retry_policy": RetryPolicy(),
+        "admission": None,
+        "job_lock_fd": None,
+        "session_path": session_path,
+        "session_id": session_id,
+        "tree_budget": ledger,
+    }
+    assert runner._run_exact_hessian_escalation(**kwargs) is None
+    assert calls == 1
+    assert runner._run_exact_hessian_escalation(**kwargs) is None
+    assert calls == 1
+    session = json.loads(session_path.read_text(encoding="utf-8"))
+    assert session["exact_hessian_corrections_used"] == 1
+    assert session["exact_hessian_status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("field_path", "tampered_value"),
+    [
+        (("geometry_optimization", "initial_hessian", "prepared"), False),
+        (
+            ("geometry_optimization", "initial_hessian", "policy_version"),
+            "unreviewed-policy",
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "scf_convergence_gate",
+                "hessian_evaluated_only_after_convergence",
+            ),
+            False,
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "optimizer_transport_evidence",
+                "factory_calls",
+            ),
+            0,
+        ),
+        (
+            ("geometry_optimization", "initial_hessian", "context", "state_label"),
+            "wrong_state",
+        ),
+        (("geometry_optimization", "initial_hessian", "charge"), 99),
+        (("geometry_optimization_method_signature",), "0" * 64),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "context",
+                "calculation_attempt_token",
+            ),
+            "0" * 16,
+        ),
+        (
+            (
+                "geometry_optimization",
+                "scf_convergence_gate",
+                "evaluations",
+                0,
+                "exact_initial_hessian_root_consistency",
+                "absolute_energy_delta_hartree",
+            ),
+            1.0e-4,
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "hessian",
+                "backend",
+                "allowlist_match",
+            ),
+            False,
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "hessian",
+                "backend",
+                "thermal_phase",
+            ),
+            "gas",
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "hessian",
+                "backend",
+                "cpscf_runtime_controls",
+                "hessian_base_is_scf_object",
+            ),
+            False,
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "hessian",
+                "backend",
+                "solvent_hessian_assembly_evidence",
+                "reconstructs_returned_hessian",
+            ),
+            False,
+        ),
+        (
+            (
+                "geometry_optimization",
+                "initial_hessian",
+                "hessian",
+                "backend",
+                "component_provenance",
+                "d3_dispersion",
+                "backend_inclusion_evidence",
+            ),
+            None,
+        ),
+        (
+            ("geometry_optimization", "initial_hessian", "artifact", "format"),
+            "numpy_npy",
+        ),
+    ],
+)
+def test_exact_hessian_proof_fails_closed_on_semantic_tamper(
+    tmp_path: Path,
+    field_path,
+    tampered_value,
+) -> None:
+    job = _job(tmp_path / "inputs")
+    _, _, _, endpoint = _frequency_failure_chain(tmp_path / "terminal", job)
+    protocol = _protocol(tmp_path)
+    request = _request(tmp_path / "exact", number=4)
+    _write_exact_success(
+        request,
+        job,
+        direction="reduction",
+        endpoint=endpoint,
+        protocol=protocol,
+    )
+    assert runner._exact_hessian_proof(
+        request.result_json,
+        output_dir=request.output_dir,
+        endpoint=endpoint,
+        protocol=protocol,
+    ) is not None
+    payload = json.loads(request.result_json.read_text(encoding="utf-8"))
+    cursor = payload
+    for key in field_path[:-1]:
+        cursor = cursor[key]
+    cursor[field_path[-1]] = tampered_value
+    _write_result(request.result_json, payload)
+    assert runner._exact_hessian_proof(
+        request.result_json,
+        output_dir=request.output_dir,
+        endpoint=endpoint,
+        protocol=protocol,
+    ) is None
+
+
+def test_exact_endpoint_selection_preserves_target_progress_without_cross_charge_energy(
+    tmp_path: Path,
+) -> None:
+    job = _job(tmp_path / "inputs")
+    _, _, _, reference = _frequency_failure_chain(
+        tmp_path / "reference-terminal",
+        job,
+        state_label="reference_q",
+        frequency_cm1=-0.1,
+    )
+    _, _, _, target = _frequency_failure_chain(
+        tmp_path / "target-terminal",
+        job,
+        state_label="reduction_q_minus_1",
+        frequency_cm1=-20.0,
+    )
+    selected, selection = runner._select_frequency_endpoint([reference, target])
+    assert selected.endpoint_id == target.endpoint_id
+    assert selection["cross_charge_energy_comparison"] is False
+    assert selection["ranked_endpoints"][0]["progress_priority"] == (
+        "target_state_preserves_validated_reference"
+    )
+
+
+def test_frequency_endpoint_rejects_tampered_dependency_chain(tmp_path: Path) -> None:
+    job = _job(tmp_path / "inputs")
+    root = tmp_path / "job"
+    paths, failed, _, endpoint = _frequency_failure_chain(root, job)
+    assert endpoint.stage5_provenance_mode == "full_input_path_and_sha256_chain"
+    stage4 = json.loads(paths[4].read_text(encoding="utf-8"))
+    stage4["input_frontier_json_sha256"] = "0" * 64
+    _write_result(paths[4], stage4)
+    assert runner._frequency_endpoint_from_failure(
+        job=job,
+        trusted_job_root=root,
+        direction="reduction",
+        branch_paths=paths,
+        failed_result=failed,
+    ) is None
+
+
+@pytest.mark.parametrize("legacy_status", ["running", "failed"])
+def test_v1_exhausted_frequency_session_migrates_once_without_resetting_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_status: str,
+) -> None:
+    job_root = tmp_path / "job"
+    job = _job(tmp_path / "inputs")
+    base_paths, base_failed, base_diagnostic, _ = _frequency_failure_chain(
+        job_root, job
+    )
+    terminal_paths, _, _, terminal_endpoint = _frequency_failure_chain(
+        job_root / "frequency_recovery" / "recorded-terminal", job,
+        frequency_cm1=-8.0,
+    )
+    source_attempt_id = "legacy-source"
+    action_id = "legacy-displacement"
+    session_id = runner.uuid.uuid5(
+        runner.uuid.NAMESPACE_URL,
+        "|".join(
+            (
+                job.tag,
+                "reduction",
+                "reduction_q_minus_1",
+                source_attempt_id,
+                action_id,
+                runner.file_sha256(base_diagnostic),
+                runner.file_sha256(base_paths[4]),
+                # Simulate a v1 FORCE=1-originated session.  FORCE=0 must
+                # discover this immutable lineage (including status=failed),
+                # authenticate its terminal endpoint, and migrate it once.
+                "legacy-originating-run",
+            )
+        ),
+    ).hex
+    session_path = (
+        job_root
+        / "pipeline"
+        / "frequency_recovery_sessions"
+        / f"session_{session_id}.json"
+    )
+    stages = {
+        f"stage{number}": {"result_json": str(terminal_paths[number].resolve())}
+        for number in (1, 2, 4, 5)
+    }
+    _write_result(
+        session_path,
+        {
+            "schema_version": 1,
+            "status": legacy_status,
+            "frequency_recovery_session_id": session_id,
+            "tag": job.tag,
+            "direction": "reduction",
+            "state_label": "reduction_q_minus_1",
+            "source_attempt_id": source_attempt_id,
+            "action_id": action_id,
+            "diagnostic_path": str(base_diagnostic.resolve()),
+            "diagnostic_sha256": runner.file_sha256(base_diagnostic),
+            "parent_path": str(base_paths[4].resolve()),
+            "parent_sha256": runner.file_sha256(base_paths[4]),
+            "frequency_tree_correction_budget": 3,
+            "frequency_tree_corrections_used": 3,
+            "sign_outcomes": {"plus": {"status": "failed", "stages": stages}},
+        },
+    )
+    failed = runner.StageOutcome(
+        "frequency_recovery_required",
+        _request(tmp_path / "initial-failure", number=5),
+        base_failed,
+        decision={
+            "source_attempt_id": source_attempt_id,
+            "action": {"action_id": action_id},
+            "correction_budget_snapshot": {
+                "handler_used_before_action": 0,
+                "action_used_before_action": 0,
+                "total_used_before_action": 0,
+            },
+        },
+    )
+    calls = 0
+
+    def fake_exact(**kwargs):
+        nonlocal calls
+        calls += 1
+        assert kwargs["endpoint"].endpoint_id == terminal_endpoint.endpoint_id
+        payload = json.loads(session_path.read_text(encoding="utf-8"))
+        assert payload["frequency_tree_corrections_used"] == 3
+        assert payload["exact_hessian_corrections_used"] == 0
+        payload.update(
+            status="failed",
+            exact_hessian_corrections_used=1,
+            exact_hessian_status="failed",
+        )
+        _write_result(session_path, payload)
+        return None
+
+    monkeypatch.setattr(runner, "_run_exact_hessian_escalation", fake_exact)
+    invocation = {
+        "job": job,
+        "job_root": job_root,
+        "direction": "reduction",
+        "base_paths": base_paths,
+        "failed": failed,
+        "protocol": _protocol(tmp_path),
+        "force": 0,
+        "run_id": "migration",
+        "retry_policy": RetryPolicy(),
+        "dry_run": False,
+    }
+    assert runner._frequency_recovery(**invocation) is None
+    assert calls == 1
+    migrated = json.loads(session_path.read_text(encoding="utf-8"))
+    assert migrated["frequency_recovery_policy_version"] == (
+        runner.FREQUENCY_RECOVERY_POLICY_VERSION
+    )
+    assert migrated["frequency_tree_corrections_used"] == 3
+    terminal_decision = dict(failed.decision)
+    terminal_decision["correction_budget_snapshot"] = {
+        "handler_used_before_action": 3,
+        "action_used_before_action": 3,
+        "total_used_before_action": 3,
+    }
+    invocation["failed"] = runner.StageOutcome(
+        failed.status,
+        failed.request,
+        failed.result,
+        action=failed.action,
+        decision=terminal_decision,
+    )
+    assert runner._frequency_recovery(**invocation) is None
+    assert calls == 1
+
+
+def test_v1_migration_with_no_remaining_handler_budget_stays_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_root = tmp_path / "job"
+    job = _job(tmp_path / "inputs")
+    base_paths, base_failed, base_diagnostic, _ = _frequency_failure_chain(
+        job_root, job
+    )
+    terminal_paths, _, _, _ = _frequency_failure_chain(
+        job_root / "frequency_recovery" / "recorded-terminal", job
+    )
+    source_attempt_id = "legacy-source"
+    action_id = "legacy-displacement"
+    session_id = runner.uuid.uuid5(
+        runner.uuid.NAMESPACE_URL,
+        "|".join(
+            (
+                job.tag,
+                "reduction",
+                "reduction_q_minus_1",
+                source_attempt_id,
+                action_id,
+                runner.file_sha256(base_diagnostic),
+                runner.file_sha256(base_paths[4]),
+                "force-zero-lineage",
+            )
+        ),
+    ).hex
+    session_path = job_root / "pipeline" / "frequency_recovery_sessions" / f"session_{session_id}.json"
+    _write_result(
+        session_path,
+        {
+            "schema_version": 1,
+            "status": "failed",
+            "frequency_recovery_session_id": session_id,
+            "tag": job.tag,
+            "direction": "reduction",
+            "state_label": "reduction_q_minus_1",
+            "source_attempt_id": source_attempt_id,
+            "action_id": action_id,
+            "diagnostic_path": str(base_diagnostic.resolve()),
+            "diagnostic_sha256": runner.file_sha256(base_diagnostic),
+            "parent_path": str(base_paths[4].resolve()),
+            "parent_sha256": runner.file_sha256(base_paths[4]),
+            "frequency_tree_correction_budget": 3,
+            "frequency_tree_corrections_used": 3,
+            "sign_outcomes": {
+                "plus": {
+                    "status": "failed",
+                    "stages": {
+                        f"stage{number}": {
+                            "result_json": str(terminal_paths[number].resolve())
+                        }
+                        for number in (1, 2, 4, 5)
+                    },
+                }
+            },
+        },
+    )
+    monkeypatch.setattr(
+        runner,
+        "_run_exact_hessian_escalation",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("zero exact budget must not launch")
+        ),
+    )
+    handler_budgets = RetryPolicy().handler_budgets.to_dict()
+    handler_budgets["FrequencyFlatteningHandler"] = 3
+    failed = runner.StageOutcome(
+        "frequency_recovery_required",
+        _request(tmp_path / "initial-failure", number=5),
+        base_failed,
+        decision={
+            "source_attempt_id": source_attempt_id,
+            "action": {"action_id": action_id},
+            "correction_budget_snapshot": {
+                "handler_used_before_action": 0,
+                "action_used_before_action": 0,
+                "total_used_before_action": 0,
+            },
+        },
+    )
+    assert runner._frequency_recovery(
+        job=job,
+        job_root=job_root,
+        direction="reduction",
+        base_paths=base_paths,
+        failed=failed,
+        protocol=_protocol(tmp_path),
+        force=0,
+        run_id="migration-no-budget",
+        retry_policy=RetryPolicy(handler_budgets=handler_budgets),
+        dry_run=False,
+    ) is None
+    terminal = json.loads(session_path.read_text(encoding="utf-8"))
+    assert terminal["status"] == "failed"
+    assert terminal["exact_hessian_correction_budget"] == 0
+    assert terminal["exact_hessian_status"] == "disabled_by_retry_budget"
+
+
+def test_live_displacement_tree_exhausts_three_before_one_exact_escalation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_root = tmp_path / "job"
+    job = _job(tmp_path / "inputs")
+    base_paths, base_failed, _, _ = _frequency_failure_chain(job_root, job)
+    _, _, _, terminal_endpoint = _frequency_failure_chain(
+        job_root / "authenticated-terminal", job, frequency_cm1=-7.0
+    )
+    failed = runner.StageOutcome(
+        "frequency_recovery_required",
+        _request(tmp_path / "initial", number=5),
+        base_failed,
+        decision={
+            "source_attempt_id": "source",
+            "action": {"action_id": "displacement"},
+            "correction_budget_snapshot": {
+                "handler_used_before_action": 0,
+                "action_used_before_action": 0,
+                "total_used_before_action": 0,
+            },
+        },
+    )
+    stage5_calls = 0
+
+    class TreeExecutor:
+        def __init__(self, **kwargs):
+            self.ledger = kwargs["frequency_correction_ledger"]
+
+        def run(self, request, branch_paths):
+            nonlocal stage5_calls
+            if request.number == 4:
+                _write_result(
+                    request.result_json,
+                    {
+                        "stage": runner.STAGE_NAME[4],
+                        "status": "success",
+                        "tag": job.tag,
+                    },
+                )
+                return runner.StageOutcome("success", request, {})
+            assert request.number == 5
+            stage5_calls += 1
+            status = (
+                "frequency_recovery_required"
+                if self.ledger.try_consume()
+                else "exhausted"
+            )
+            return runner.StageOutcome(status, request, base_failed)
+
+    monkeypatch.setattr(runner, "StageExecutor", TreeExecutor)
+    monkeypatch.setattr(
+        runner,
+        "_frequency_endpoint_from_failure",
+        lambda **kwargs: terminal_endpoint,
+    )
+    exact_calls = 0
+
+    def exact_once(**kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        assert kwargs["tree_budget"].used == 3
+        session = json.loads(kwargs["session_path"].read_text(encoding="utf-8"))
+        assert session["frequency_tree_corrections_used"] == 3
+        assert session["exact_hessian_corrections_used"] == 0
+        return dict(terminal_endpoint.stage_paths)
+
+    monkeypatch.setattr(runner, "_run_exact_hessian_escalation", exact_once)
+    selected = runner._frequency_recovery(
+        job=job,
+        job_root=job_root,
+        direction="reduction",
+        base_paths=base_paths,
+        failed=failed,
+        protocol=_protocol(tmp_path),
+        force=0,
+        run_id="live-tree",
+        retry_policy=RetryPolicy(),
+        dry_run=False,
+    )
+    assert selected == dict(terminal_endpoint.stage_paths)
+    assert stage5_calls >= 3
+    assert exact_calls == 1
+
+
+def test_running_exact_plan_resumes_force_zero_without_recharge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_root = tmp_path / "job"
+    job = _job(tmp_path / "inputs")
+    _, _, _, endpoint = _frequency_failure_chain(job_root / "terminal", job)
+    session_path = job_root / "pipeline" / "frequency_recovery_sessions" / "session.json"
+    session_id = "resume-exact"
+    _write_result(
+        session_path,
+        {
+            "schema_version": 1,
+            "status": "running",
+            "frequency_recovery_session_id": session_id,
+            "frequency_tree_correction_budget": 3,
+            "frequency_tree_corrections_used": 3,
+            "exact_hessian_correction_budget": 1,
+            "exact_hessian_corrections_used": 0,
+            "exact_hessian_status": "eligible",
+        },
+    )
+    ledger = runner.FrequencyCorrectionLedger(
+        limit=3, used=3, state_path=session_path, session_id=session_id
+    )
+
+    class CrashedExecutor:
+        def __init__(self, **kwargs):
+            assert kwargs["force"] == 1
+
+        def run(self, request, branch_paths):
+            raise RuntimeError("coordinator crash after durable exact charge")
+
+    monkeypatch.setattr(runner, "StageExecutor", CrashedExecutor)
+    invocation = {
+        "job": job,
+        "job_root": job_root,
+        "direction": "reduction",
+        "endpoint": endpoint,
+        "protocol": _protocol(tmp_path),
+        "run_id": "resume-exact",
+        "retry_policy": RetryPolicy(),
+        "admission": None,
+        "job_lock_fd": None,
+        "session_path": session_path,
+        "session_id": session_id,
+        "tree_budget": ledger,
+    }
+    with pytest.raises(RuntimeError, match="coordinator crash"):
+        runner._run_exact_hessian_escalation(**invocation)
+    charged = json.loads(session_path.read_text(encoding="utf-8"))
+    assert charged["exact_hessian_corrections_used"] == 1
+    assert charged["exact_hessian_status"] == "running"
+    resume_forces = []
+
+    class ResumedExecutor:
+        def __init__(self, **kwargs):
+            resume_forces.append(kwargs["force"])
+
+        def run(self, request, branch_paths):
+            if request.number == 4:
+                _write_exact_success(
+                    request,
+                    job,
+                    direction="reduction",
+                    endpoint=endpoint,
+                    protocol=invocation["protocol"],
+                )
+            else:
+                _write_result(
+                    request.result_json,
+                    {
+                        "stage": runner.STAGE_NAME[5],
+                        "status": "success",
+                        "tag": job.tag,
+                        "state_gibbs_components": {
+                            "qrrho": {
+                                "reference_gibbs_hartree": -100.0,
+                                "target_gibbs_hartree": -101.0,
+                            }
+                        },
+                    },
+                )
+            return runner.StageOutcome("success", request, {})
+
+    monkeypatch.setattr(runner, "StageExecutor", ResumedExecutor)
+    assert runner._run_exact_hessian_escalation(**invocation) is not None
+    assert resume_forces == [0]
+    completed = json.loads(session_path.read_text(encoding="utf-8"))
+    assert completed["exact_hessian_corrections_used"] == 1
+    assert completed["exact_hessian_status"] == "success"
+
+
+def test_frequency_parent_snapshot_is_immutable(tmp_path: Path) -> None:
+    parent = tmp_path / "parent.json"
+    _write_result(parent, {"status": "success", "value": 1})
+    snapshot = runner._snapshot_parent(parent, tmp_path / "provenance", "stage4")
+    first_sha = runner.file_sha256(snapshot)
+    assert runner._snapshot_parent(parent, tmp_path / "provenance", "stage4") == snapshot
+    assert runner.file_sha256(snapshot) == first_sha
+    _write_result(snapshot, {"status": "tampered"})
+    with pytest.raises(RuntimeError, match="immutable"):
+        runner._snapshot_parent(parent, tmp_path / "provenance", "stage4")

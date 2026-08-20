@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -202,6 +203,7 @@ def adiabatic_relaxation(
     frequency_recovery_diagnostic_json: Optional[str] = None,
     frequency_recovery_seed_xyz: Optional[str] = None,
     frequency_recovery_parent_json: Optional[str] = None,
+    optimizer_exact_initial_hessian: bool = False,
 ) -> Dict[str, Any]:
     if direction not in {"reduction", "oxidation"}:
         raise ValueError("direction must be 'reduction' or 'oxidation'")
@@ -257,6 +259,21 @@ def adiabatic_relaxation(
 
     retry_start: Optional[Dict[str, Any]] = None
     retry_identity: Optional[Dict[str, Any]] = None
+    exact_initial_hessian_request: Optional[Dict[str, Any]] = (
+        {
+            "requested": True,
+            "prepared": False,
+            "used": False,
+            "mode": "fresh_same_method_exact_hessian",
+            "stage": STAGE_NAME,
+            "tag": tag,
+            "direction": direction,
+        }
+        if optimizer_exact_initial_hessian
+        else None
+    )
+    exact_initial_hessian_artifact_path: Optional[Path] = None
+    opt_info: Optional[Dict[str, Any]] = None
     recovery_request = {
         "policy_version": SCF_RECOVERY_POLICY_VERSION,
         "fresh_initial_guess": initial_guess,
@@ -389,6 +406,12 @@ def adiabatic_relaxation(
         ):
             raise ValueError(
                 "Frequency recovery requires diagnostic JSON, seed XYZ, and parent JSON"
+            )
+        if optimizer_exact_initial_hessian and not all(
+            value is not None for value in frequency_recovery_values
+        ):
+            raise ValueError(
+                "Exact initial Hessian requires an authenticated frequency-recovery seed"
             )
         if all(value is not None for value in frequency_recovery_values) and (
             restart_xyz is not None or restart_checkpoint_json is not None
@@ -555,6 +578,47 @@ def adiabatic_relaxation(
                 "electronic_density_restored": False,
             }
 
+        if optimizer_exact_initial_hessian:
+            start_geometry_hash = geometry_sha256(start_elems, start_xyz)
+            optimization_method_signature = settings_signature(
+                optimization_method
+            )
+            exact_attempt_identity = str(
+                geometry_attempt_id or retry_generation_id or "direct-stage4"
+            )
+            exact_attempt_token = hashlib.sha256(
+                exact_attempt_identity.encode("utf-8")
+            ).hexdigest()[:16]
+            exact_initial_hessian_artifact_path = (
+                layout["root"]
+                / "hessian"
+                / (
+                    f"{tag}.{state_key}.{start_geometry_hash[:16]}."
+                    f"{optimization_method_signature[:16]}."
+                    f"{exact_attempt_token}."
+                    "exact_initial_hessian.txt"
+                )
+            )
+            exact_initial_hessian_request = {
+                "requested": True,
+                "prepared": False,
+                "used": False,
+                "mode": "fresh_same_method_exact_hessian",
+                "stage": STAGE_NAME,
+                "tag": tag,
+                "state_label": state_key,
+                "state": dict(target_state),
+                "method_signature": optimization_method_signature,
+                "starting_geometry_sha256": start_geometry_hash,
+                "calculation_attempt_identity": exact_attempt_identity,
+                "calculation_attempt_token": exact_attempt_token,
+                "frequency_recovery": dict(retry_start or {}),
+                "direction": direction,
+                "expected_artifact_path": str(
+                    exact_initial_hessian_artifact_path.resolve()
+                ),
+            }
+
         mol_target = build_mol(
             start_elems,
             start_xyz,
@@ -652,6 +716,26 @@ def adiabatic_relaxation(
                 else geometry_fresh_density_provenance
             ),
             initial_scf_solver=(scf_solver if apply_geometry_recovery else "diis"),
+            exact_initial_hessian=optimizer_exact_initial_hessian,
+            initial_hessian_artifact_path=exact_initial_hessian_artifact_path,
+            initial_hessian_context=(
+                {
+                    "stage": STAGE_NAME,
+                    "tag": tag,
+                    "state_label": state_key,
+                    "state": dict(target_state),
+                    "method_signature": settings_signature(optimization_method),
+                    "starting_geometry_sha256": geometry_sha256(
+                        start_elems, start_xyz
+                    ),
+                    "calculation_attempt_identity": exact_attempt_identity,
+                    "calculation_attempt_token": exact_attempt_token,
+                    "frequency_recovery": dict(retry_start or {}),
+                    "direction": direction,
+                }
+                if optimizer_exact_initial_hessian
+                else None
+            ),
         )
         elems_relaxed = [mol_relaxed.atom_symbol(i) for i in range(mol_relaxed.natm)]
         xyz_relaxed = np.asarray(mol_relaxed.atom_coords(unit="Angstrom"), dtype=float)
@@ -986,6 +1070,36 @@ def adiabatic_relaxation(
             failed["geometry_optimization_start"] = retry_start
         if retry_identity is not None:
             failed["geometry_retry_identity"] = retry_identity
+        if exact_initial_hessian_request is not None:
+            hessian_failure = getattr(
+                exc, "exact_initial_hessian_provenance", None
+            )
+            if isinstance(opt_info, dict):
+                failed["geometry_optimization"] = dict(opt_info)
+                hessian_failure = opt_info.get("initial_hessian")
+            if not isinstance(hessian_failure, dict):
+                hessian_failure = dict(exact_initial_hessian_request)
+                if (
+                    exact_initial_hessian_artifact_path is not None
+                    and exact_initial_hessian_artifact_path.is_file()
+                ):
+                    hessian_failure.update(
+                        {
+                            "prepared": True,
+                            "artifact": {
+                                "path": str(
+                                    exact_initial_hessian_artifact_path.resolve()
+                                ),
+                                "sha256": file_sha256(
+                                    exact_initial_hessian_artifact_path
+                                ),
+                            },
+                        }
+                    )
+            if "geometry_optimization" not in failed:
+                failed["geometry_optimization"] = {
+                    "initial_hessian": hessian_failure
+                }
         failed["geometry_attempt_id"] = geometry_attempt_id
         failed["retry_generation_id"] = retry_generation_id
         failed["scf_recovery"] = recovery_request
@@ -1096,6 +1210,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Immutable successful Stage-4 result whose target minimum produced the Hessian.",
     )
     parser.add_argument(
+        "--optimizer-exact-initial-hessian",
+        action="store_true",
+        help=(
+            "After authenticating a displaced frequency-recovery seed, converge "
+            "its production target-state SCF, calculate and validate a fresh "
+            "same-method PCM/D3 Hessian, and use it as geomeTRIC's initial Hessian."
+        ),
+    )
+    parser.add_argument(
         "--protocol-initial-maxsteps",
         type=int,
         default=None,
@@ -1185,6 +1308,7 @@ def main() -> None:
         frequency_recovery_diagnostic_json=args.frequency_recovery_diagnostic_json,
         frequency_recovery_seed_xyz=args.frequency_recovery_seed_xyz,
         frequency_recovery_parent_json=args.frequency_recovery_parent_json,
+        optimizer_exact_initial_hessian=args.optimizer_exact_initial_hessian,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 

@@ -176,6 +176,13 @@ def test_state_cache_identity_includes_state_and_npz_checksum(tmp_path: Path) ->
             "thermal_phase": "pcm",
             "is_gpu_backend": True,
             "auxbasis_response": 2,
+            "cpscf_runtime_controls": {
+                "conv_tol_cpscf": 1.0e-8,
+                "max_cycle": 100,
+                "level_shift": 0.0,
+                "conv_tol_owner": "authenticated_scf_object",
+                "hessian_base_is_scf_object": True,
+            },
             "allowlist_match": True,
             "dispersion_active": False,
             "project_numerical_hessian": False,

@@ -28,6 +28,7 @@ HARTREE2EV = 27.211386245988
 # they do not authenticate the raw/reference geometry or the retry protocol.
 GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION = 2
 GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION = 2
+EXACT_INITIAL_HESSIAN_POLICY_VERSION = "exact-initial-hessian-v1"
 
 # EC SMD descriptors: [n, n25, alpha, beta, gamma, epsilon, phi, psi]
 EC_SMD_DESCRIPTORS = [1.415, 1.415, 0.0, 0.735, 20.2, 18.5, 0.0, 0.0]
@@ -294,6 +295,10 @@ class _SCFConvergenceGatedGradientScanner:
         initial_density: Optional[Any] = None,
         initial_density_provenance: Optional[Mapping[str, Any]] = None,
         initial_scf_solver: str = "diis",
+        exact_hessian_reference_energy_hartree: Optional[float] = None,
+        exact_hessian_reference_geometry_sha256: Optional[str] = None,
+        exact_hessian_reference_coordinates_angstrom: Optional[Any] = None,
+        exact_hessian_energy_tolerance_hartree: float = 1.0e-7,
     ) -> None:
         self._energy_scanner = mf.as_scanner()
         # ``PySCFEngine`` and its diagnostics expect GradScanner-like fields.
@@ -304,6 +309,26 @@ class _SCFConvergenceGatedGradientScanner:
         self._initial_density_provenance = dict(initial_density_provenance or {})
         self._initial_scf_solver = str(initial_scf_solver)
         self._initial_recovery_consumed = False
+        self._exact_hessian_reference_energy_hartree = (
+            None
+            if exact_hessian_reference_energy_hartree is None
+            else float(exact_hessian_reference_energy_hartree)
+        )
+        self._exact_hessian_reference_geometry_sha256 = (
+            None
+            if exact_hessian_reference_geometry_sha256 is None
+            else str(exact_hessian_reference_geometry_sha256)
+        )
+        self._exact_hessian_reference_coordinates_angstrom = (
+            None
+            if exact_hessian_reference_coordinates_angstrom is None
+            else np.asarray(
+                exact_hessian_reference_coordinates_angstrom, dtype=float
+            ).copy()
+        )
+        self._exact_hessian_energy_tolerance_hartree = float(
+            exact_hessian_energy_tolerance_hartree
+        )
 
     @property
     def mol(self) -> Any:
@@ -393,6 +418,72 @@ class _SCFConvergenceGatedGradientScanner:
                 },
             )
 
+        root_consistency: Optional[Dict[str, Any]] = None
+        if (
+            evaluation == 1
+            and self._exact_hessian_reference_energy_hartree is not None
+        ):
+            runtime_geometry_sha256, _, runtime_coordinates = (
+                _runtime_geometry_identity(mol)
+            )
+            reference_coordinates = (
+                self._exact_hessian_reference_coordinates_angstrom
+            )
+            coordinate_delta = (
+                float("inf")
+                if reference_coordinates is None
+                or reference_coordinates.shape != runtime_coordinates.shape
+                else float(
+                    np.max(np.abs(runtime_coordinates - reference_coordinates))
+                )
+            )
+            energy_delta = abs(
+                float(energy) - self._exact_hessian_reference_energy_hartree
+            )
+            root_consistency = {
+                "reference_energy_hartree": (
+                    self._exact_hessian_reference_energy_hartree
+                ),
+                "first_gradient_energy_hartree": float(energy),
+                "absolute_energy_delta_hartree": energy_delta,
+                "energy_tolerance_hartree": (
+                    self._exact_hessian_energy_tolerance_hartree
+                ),
+                "reference_geometry_sha256": (
+                    self._exact_hessian_reference_geometry_sha256
+                ),
+                "first_gradient_geometry_sha256": runtime_geometry_sha256,
+                "max_abs_coordinate_delta_angstrom": coordinate_delta,
+                "coordinate_tolerance_angstrom": 1.0e-8,
+            }
+            if (
+                runtime_geometry_sha256
+                != self._exact_hessian_reference_geometry_sha256
+                or coordinate_delta > 1.0e-8
+                or energy_delta > self._exact_hessian_energy_tolerance_hartree
+            ):
+                self.evaluations.append(
+                    {
+                        "evaluation": evaluation,
+                        "scf_converged": True,
+                        "gradient_evaluated": False,
+                        "initial_density_provenance": None,
+                        "initial_scf_solver": solver,
+                        "exact_initial_hessian_root_consistency": root_consistency,
+                        "attempts": [
+                            dict(attempt)
+                            for attempt in scf_summary.get("attempts", [])
+                        ],
+                    }
+                )
+                error = RuntimeError(
+                    "Exact initial Hessian root-consistency gate failed: the "
+                    "first optimizer energy/geometry does not reproduce the "
+                    "SCF solution used to build the Hessian."
+                )
+                setattr(error, "exact_initial_hessian_root_consistency", root_consistency)
+                raise error
+
         gradient_method = self._energy_scanner.nuc_grad_method()
         if self.atmlst is not None:
             gradient_method.atmlst = self.atmlst
@@ -409,6 +500,7 @@ class _SCFConvergenceGatedGradientScanner:
                     else None
                 ),
                 "initial_scf_solver": solver,
+                "exact_initial_hessian_root_consistency": root_consistency,
                 "attempts": [
                     dict(attempt) for attempt in scf_summary.get("attempts", [])
                 ],
@@ -460,6 +552,282 @@ class _SCFConvergenceGatedMethod:
         return getattr(self._mf, name)
 
 
+class _PrecomputedHessian:
+    """Read-only Hessian adapter for PySCF's geomeTRIC bridge.
+
+    PySCF's ``geometric_solver`` accepts ``hessian=True`` by calling
+    ``g_scanner.base.Hessian().kernel()`` and writing the returned Cartesian
+    Hessian to geomeTRIC's temporary ``file:`` input.  Returning a defensive
+    copy here lets us perform the expensive calculation and all hard-gate
+    validation *before* the optimizer starts, while retaining PySCF's official
+    transport path.
+    """
+
+    def __init__(self, hessian: np.ndarray, usage: Dict[str, int]) -> None:
+        self._hessian = np.asarray(hessian, dtype=float).copy()
+        self._usage = usage
+
+    def kernel(self) -> np.ndarray:
+        self._usage["kernel_calls"] = int(self._usage.get("kernel_calls", 0)) + 1
+        return self._hessian.copy()
+
+
+class _PrecomputedHessianMethod:
+    """Delegate an SCF scanner while pinning its initial Hessian."""
+
+    def __init__(
+        self, method: Any, hessian: np.ndarray, usage: Dict[str, int]
+    ) -> None:
+        self._method = method
+        self._hessian = np.asarray(hessian, dtype=float).copy()
+        self._usage = usage
+
+    @property
+    def mol(self) -> Any:
+        return self._method.mol
+
+    def Hessian(self) -> _PrecomputedHessian:  # noqa: N802 - PySCF API name
+        self._usage["factory_calls"] = int(
+            self._usage.get("factory_calls", 0)
+        ) + 1
+        return _PrecomputedHessian(self._hessian, self._usage)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._method, name)
+
+
+def _runtime_geometry_identity(mol: Any) -> Tuple[str, List[str], np.ndarray]:
+    natm = int(getattr(mol, "natm", 0) or 0)
+    if natm <= 0:
+        raise RuntimeError("Exact initial Hessian requires a non-empty molecule.")
+    elements = [str(mol.atom_symbol(index)) for index in range(natm)]
+    coordinates = np.asarray(mol.atom_coords(unit="Angstrom"), dtype=float)
+    if coordinates.shape != (natm, 3) or not np.all(np.isfinite(coordinates)):
+        raise RuntimeError(
+            "Exact initial Hessian starting geometry is malformed or non-finite."
+        )
+    return geometry_sha256(elements, coordinates), elements, coordinates
+
+
+def _compute_backend_exact_hessian(mf: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Use the reviewed Stage-5 backend Hessian policy without a fallback."""
+
+    # Imported lazily to avoid the module-level redox_frequency -> redox_common
+    # dependency cycle.  This is the same capability gate used by Stage 5, so
+    # PCM/SMD response and active D3/D3BJ contributions must be evidenced.
+    from redox_frequency import (
+        analytic_hessian,
+        symmetrize_and_validate_hessian,
+    )
+
+    raw_hessian, backend_provenance = analytic_hessian(mf)
+    hessian, validation = symmetrize_and_validate_hessian(
+        raw_hessian,
+        int(mf.mol.natm),
+        max_relative_antisymmetry=1.0e-5,
+    )
+    return hessian, {
+        "backend": dict(backend_provenance),
+        "validation": dict(validation),
+    }
+
+
+def _write_immutable_initial_hessian(
+    path: os.PathLike[str] | str,
+    hessian: np.ndarray,
+) -> Dict[str, Any]:
+    """Persist one validated Cartesian Hessian without replacing differing data."""
+
+    target = Path(path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    array = np.asarray(hessian, dtype=float)
+    natm = int(array.shape[0])
+    if array.shape != (natm, natm, 3, 3):
+        raise RuntimeError(
+            "Validated initial Hessian must have shape (natm, natm, 3, 3)."
+        )
+    flat = array.transpose(0, 2, 1, 3).reshape(3 * natm, 3 * natm)
+    if not np.all(np.isfinite(flat)):
+        raise RuntimeError("Validated initial Hessian contains non-finite values.")
+
+    temporary_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            newline="\n",
+            dir=target.parent,
+            delete=False,
+            suffix=".tmp",
+        ) as handle:
+            np.savetxt(handle, flat, fmt="%.18e")
+            temporary_name = handle.name
+        temporary = Path(temporary_name)
+        candidate_sha256 = file_sha256(temporary)
+        if target.exists():
+            if file_sha256(target) != candidate_sha256:
+                raise RuntimeError(
+                    "Refusing to replace an existing immutable initial-Hessian artifact."
+                )
+            temporary.unlink()
+            temporary_name = None
+        else:
+            os.replace(temporary, target)
+            temporary_name = None
+    finally:
+        if temporary_name is not None:
+            temporary = Path(temporary_name)
+            if temporary.exists():
+                temporary.unlink()
+
+    return {
+        "path": str(target),
+        "sha256": file_sha256(target),
+        "sha256_float64_le": hashlib.sha256(
+            np.ascontiguousarray(array, dtype="<f8").tobytes()
+        ).hexdigest(),
+        "format": "geometric_cartesian_hessian_text",
+        "shape": [int(value) for value in flat.shape],
+        "units": "hartree_per_bohr2",
+        "immutable": True,
+    }
+
+
+def _prepare_exact_initial_hessian(
+    mf: Any,
+    *,
+    artifact_path: os.PathLike[str] | str,
+    context: Mapping[str, Any],
+    initial_density: Optional[Any],
+    initial_density_provenance: Optional[Mapping[str, Any]],
+    initial_scf_solver: str,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """SCF-gate, calculate, validate, and persist a fresh starting Hessian."""
+
+    required_context = {
+        "stage",
+        "tag",
+        "state_label",
+        "state",
+        "method_signature",
+        "starting_geometry_sha256",
+        "calculation_attempt_identity",
+        "calculation_attempt_token",
+        "frequency_recovery",
+    }
+    missing = sorted(required_context - set(context))
+    if missing:
+        raise ValueError(
+            "Exact initial Hessian provenance is missing: " + ", ".join(missing)
+        )
+    state = context.get("state")
+    if not isinstance(state, Mapping):
+        raise ValueError("Exact initial Hessian state provenance must be an object.")
+    runtime_geometry_sha256, _, _ = _runtime_geometry_identity(mf.mol)
+    if str(context["starting_geometry_sha256"]) != runtime_geometry_sha256:
+        raise RuntimeError("Exact initial Hessian starting-geometry hash mismatch.")
+    runtime_charge = int(getattr(mf.mol, "charge"))
+    runtime_spin = int(getattr(mf.mol, "spin"))
+    if (
+        int(state.get("charge")) != runtime_charge
+        or int(state.get("spin")) != runtime_spin
+    ):
+        raise RuntimeError("Exact initial Hessian electronic-state mismatch.")
+    method_signature = str(context.get("method_signature") or "")
+    if len(method_signature) != 64 or any(
+        character not in "0123456789abcdef" for character in method_signature.lower()
+    ):
+        raise ValueError("Exact initial Hessian method signature is invalid.")
+    calculation_attempt_identity = str(
+        context.get("calculation_attempt_identity") or ""
+    )
+    calculation_attempt_token = str(context.get("calculation_attempt_token") or "")
+    expected_attempt_token = hashlib.sha256(
+        calculation_attempt_identity.encode("utf-8")
+    ).hexdigest()[:16]
+    if (
+        not calculation_attempt_identity
+        or calculation_attempt_token != expected_attempt_token
+    ):
+        raise ValueError("Exact initial Hessian calculation-attempt identity is invalid.")
+    recovery = context.get("frequency_recovery")
+    if not isinstance(recovery, Mapping) or not recovery:
+        raise ValueError(
+            "Exact initial Hessian requires authenticated frequency-recovery provenance."
+        )
+
+    try:
+        scf_energy, scf_summary = run_scf_with_retry(
+            mf,
+            initial_dm=initial_density,
+            solver=initial_scf_solver,
+        )
+    except SCFConvergenceError as exc:
+        raise SCFConvergenceError(
+            "Exact initial Hessian blocked because its starting-geometry SCF "
+            "did not reach the required unshifted production solution.",
+            exc.attempts,
+            context={
+                **dict(exc.context),
+                "scf_phase": "exact_initial_hessian",
+                "gradient_evaluated": False,
+                "hessian_evaluated": False,
+            },
+        ) from exc
+    if not bool(getattr(mf, "converged", False)):
+        raise SCFConvergenceError(
+            "Exact initial Hessian blocked because its starting-geometry SCF is unconverged.",
+            list(scf_summary.get("attempts", [])),
+            context={
+                "scf_phase": "exact_initial_hessian",
+                "gradient_evaluated": False,
+                "hessian_evaluated": False,
+            },
+        )
+
+    preparation_provenance: Dict[str, Any] = {
+        "requested": True,
+        "prepared": False,
+        "used": False,
+        "policy_version": EXACT_INITIAL_HESSIAN_POLICY_VERSION,
+        "mode": "fresh_same_method_exact_hessian",
+        "optimizer_transport": "pyscf_geometric_hessian_true_prevalidated_proxy",
+        "starting_geometry_sha256": runtime_geometry_sha256,
+        "charge": runtime_charge,
+        "spin": runtime_spin,
+        "method_signature": method_signature,
+        "context": dict(context),
+        "scf_convergence_gate": {
+            **dict(scf_summary),
+            "phase": "exact_initial_hessian",
+            "density_provenance": dict(initial_density_provenance or {}),
+            "hessian_evaluated_only_after_convergence": True,
+            "reference_energy_hartree": float(scf_energy),
+        },
+    }
+    try:
+        hessian, hessian_evidence = _compute_backend_exact_hessian(mf)
+        preparation_provenance["hessian"] = dict(hessian_evidence)
+        artifact = _write_immutable_initial_hessian(artifact_path, hessian)
+    except Exception as exc:
+        try:
+            setattr(
+                exc,
+                "exact_initial_hessian_provenance",
+                dict(preparation_provenance),
+            )
+        except Exception:
+            pass
+        raise
+    preparation_provenance.update(
+        {
+            "prepared": True,
+            "artifact": artifact,
+        }
+    )
+    return hessian, preparation_provenance
+
+
 
 def run_geometry_optimization(
     mf,
@@ -469,6 +837,9 @@ def run_geometry_optimization(
     initial_density: Optional[Any] = None,
     initial_density_provenance: Optional[Mapping[str, Any]] = None,
     initial_scf_solver: str = "diis",
+    exact_initial_hessian: bool = False,
+    initial_hessian_artifact_path: Optional[os.PathLike[str] | str] = None,
+    initial_hessian_context: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Run a geomeTRIC geometry optimization and require explicit convergence.
 
@@ -477,16 +848,86 @@ def run_geometry_optimization(
     is retried at the same nuclear coordinates and a gradient is evaluated only
     after the required unshifted SCF has converged.
     """
-    from pyscf.geomopt.geometric_solver import kernel as geometric_kernel
+    from pyscf.geomopt import geometric_solver
 
     if initial_scf_solver not in {"diis", "newton"}:
         raise ValueError("initial_scf_solver must be 'diis' or 'newton'")
+    if exact_initial_hessian and initial_hessian_artifact_path is None:
+        raise ValueError(
+            "exact_initial_hessian requires initial_hessian_artifact_path"
+        )
+    if exact_initial_hessian and initial_hessian_context is None:
+        raise ValueError("exact_initial_hessian requires initial_hessian_context")
+    if exact_initial_hessian and not callable(
+        getattr(geometric_solver, "_make_hessian", None)
+    ):
+        raise RuntimeError(
+            "Installed PySCF geomeTRIC bridge cannot transport an exact initial "
+            "Hessian; refusing a model-Hessian fallback."
+        )
+    if not exact_initial_hessian and (
+        initial_hessian_artifact_path is not None
+        or initial_hessian_context is not None
+    ):
+        raise ValueError(
+            "Initial-Hessian path/context may only be supplied when exact_initial_hessian=True"
+        )
+
+    precomputed_hessian: Optional[np.ndarray] = None
+    exact_hessian_reference_coordinates: Optional[np.ndarray] = None
+    hessian_transport_usage = {"factory_calls": 0, "kernel_calls": 0}
+    initial_hessian_info: Dict[str, Any] = {
+        "requested": bool(exact_initial_hessian),
+        "used": False,
+        "mode": "model_hessian",
+        "policy_version": EXACT_INITIAL_HESSIAN_POLICY_VERSION,
+    }
+    if exact_initial_hessian:
+        assert initial_hessian_artifact_path is not None
+        assert initial_hessian_context is not None
+        # Freeze the seed coordinates before any backend SCF/Hessian call.  A
+        # backend that accidentally mutates mf.mol must not redefine the
+        # geometry against which the first optimizer evaluation is checked.
+        exact_hessian_reference_coordinates = np.asarray(
+            mf.mol.atom_coords(unit="Angstrom"), dtype=float
+        ).copy()
+        precomputed_hessian, initial_hessian_info = _prepare_exact_initial_hessian(
+            mf,
+            artifact_path=initial_hessian_artifact_path,
+            context=initial_hessian_context,
+            initial_density=initial_density,
+            initial_density_provenance=initial_density_provenance,
+            initial_scf_solver=initial_scf_solver,
+        )
+
     scf_gate = _SCFConvergenceGatedGradientScanner(
         mf,
-        initial_density=initial_density,
-        initial_density_provenance=initial_density_provenance,
-        initial_scf_solver=initial_scf_solver,
+        # The exact-Hessian SCF gate already consumed any one-shot projected
+        # density/Newton seed.  Geometry starts from that converged production
+        # density and must not apply the recovery seed a second time.
+        initial_density=None if exact_initial_hessian else initial_density,
+        initial_density_provenance=(
+            None if exact_initial_hessian else initial_density_provenance
+        ),
+        initial_scf_solver="diis" if exact_initial_hessian else initial_scf_solver,
+        exact_hessian_reference_energy_hartree=(
+            float(initial_hessian_info["scf_convergence_gate"]["reference_energy_hartree"])
+            if exact_initial_hessian
+            else None
+        ),
+        exact_hessian_reference_geometry_sha256=(
+            str(initial_hessian_info["starting_geometry_sha256"])
+            if exact_initial_hessian
+            else None
+        ),
+        exact_hessian_reference_coordinates_angstrom=(
+            exact_hessian_reference_coordinates
+        ),
     )
+    if precomputed_hessian is not None:
+        scf_gate.base = _PrecomputedHessianMethod(
+            scf_gate.base, precomputed_hessian, hessian_transport_usage
+        )
     gated_method = _SCFConvergenceGatedMethod(mf, scf_gate)
     extra_options = dict(optimizer_options or {})
     unsupported = set(extra_options) - {"trust", "tmax", "coordsys"}
@@ -516,33 +957,102 @@ def run_geometry_optimization(
             "Geometry optimizer option 'trust' must be less than or equal to 'tmax'"
         )
 
-    converged, mol = geometric_kernel(
-        gated_method,
-        # Backstop the explicit gate against future scanner/API changes.
-        assert_convergence=True,
-        callback=callback,
-        maxsteps=int(maxsteps),
-        **GEOMETRIC_CONVERGENCE_THRESHOLDS,
-        **extra_options,
-    )
+    geometric_options: Dict[str, Any] = dict(extra_options)
+    if precomputed_hessian is not None:
+        # PySCF writes the already validated proxy return to a private file and
+        # passes it to geomeTRIC as ``file:<path>``.  Unsupported Hessian APIs
+        # cannot be silently ignored because preparation above has already
+        # hard-failed unless a complete backend Hessian was produced.
+        geometric_options["hessian"] = True
+
+    try:
+        converged, mol = geometric_solver.kernel(
+            gated_method,
+            # Backstop the explicit gate against future scanner/API changes.
+            assert_convergence=True,
+            callback=callback,
+            maxsteps=int(maxsteps),
+            **GEOMETRIC_CONVERGENCE_THRESHOLDS,
+            **geometric_options,
+        )
+    except Exception as exc:
+        if precomputed_hessian is not None:
+            initial_hessian_info["optimizer_transport_evidence"] = dict(
+                hessian_transport_usage
+            )
+            initial_hessian_info["used"] = bool(
+                hessian_transport_usage["factory_calls"] >= 1
+                and hessian_transport_usage["kernel_calls"] >= 1
+            )
+            root_consistency = getattr(
+                exc, "exact_initial_hessian_root_consistency", None
+            )
+            if isinstance(root_consistency, Mapping):
+                initial_hessian_info["root_consistency_gate"] = dict(
+                    root_consistency
+                )
+            try:
+                setattr(
+                    exc,
+                    "exact_initial_hessian_provenance",
+                    dict(initial_hessian_info),
+                )
+            except Exception:
+                pass
+        raise
+    if precomputed_hessian is not None:
+        initial_hessian_info["optimizer_transport_evidence"] = dict(
+            hessian_transport_usage
+        )
+        initial_hessian_info["used"] = bool(
+            hessian_transport_usage["factory_calls"] >= 1
+            and hessian_transport_usage["kernel_calls"] >= 1
+        )
+        if (
+            hessian_transport_usage["factory_calls"] < 1
+            or hessian_transport_usage["kernel_calls"] < 1
+        ):
+            error = RuntimeError(
+                "PySCF/geomeTRIC did not consume the validated exact initial "
+                "Hessian; refusing to accept a model-Hessian optimization."
+            )
+            setattr(
+                error,
+                "exact_initial_hessian_provenance",
+                dict(initial_hessian_info),
+            )
+            raise error
     info = {
         "converged": bool(converged),
         "maxsteps": int(maxsteps),
         "convergence_thresholds": dict(GEOMETRIC_CONVERGENCE_THRESHOLDS),
         "optimizer_options": extra_options,
+        "initial_hessian": initial_hessian_info,
         "initial_scf_recovery": {
             "solver": initial_scf_solver,
             "projected_density_supplied": initial_density is not None,
             "density_provenance": dict(initial_density_provenance or {}),
             "one_shot_first_geometry_only": True,
+            "consumed_by_exact_initial_hessian_scf_gate": bool(
+                exact_initial_hessian and (
+                    initial_density is not None or initial_scf_solver != "diis"
+                )
+            ),
         },
         "scf_convergence_gate": scf_gate.summary(),
     }
     if not converged:
-        raise RuntimeError(
+        error = RuntimeError(
             f"Geometry optimization did not converge within {maxsteps} steps "
             "(geomeTRIC reported converged=False)."
         )
+        if precomputed_hessian is not None:
+            setattr(
+                error,
+                "exact_initial_hessian_provenance",
+                dict(initial_hessian_info),
+            )
+        raise error
     return mol, info
 
 

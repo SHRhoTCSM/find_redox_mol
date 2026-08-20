@@ -91,6 +91,7 @@ bash run_liec_n_pcm.sh runs/liec_n_pcm
 | `SCF_RECOVERY_SEED_BASIS` | `def2-svp` | geometry evaluation용 density seed basis; `none`이면 비활성화 |
 | `SCF_RECOVERY_FINAL_SEED_BASIS` | `def2-tzvp` | final SP용 density seed basis; `none`이면 비활성화 |
 | `SCF_RECOVERY_NEWTON` | `1` | 마지막 한 번의 bounded Newton/CIAH density seed; `0`이면 비활성화 |
+| `FREQUENCY_EXACT_HESSIAN_MAX` | `1` | displacement shared tree 소진 뒤 CalcFC형 exact-initial-Hessian escalation 상한; `0` 또는 `1` |
 | `RUN_STAGE3` | `0` | fixed-geometry equilibrium-PCM 진단 실행 여부 |
 | `RUN_STAGE5` | `1` | Hessian/열화학/전위 실행 여부 |
 | `RUN_RADICAL_ANALYSIS` | `1` | Stage 4 in-process radical artifact 생성 |
@@ -122,6 +123,11 @@ Production retry에는 `RETRY_ENGINE=handler`를 사용한다. `legacy`는
 - Input 또는 protocol identity가 바뀌면 이전 checkpoint를 재사용하지 않고 새
   pristine generation을 만든다.
 - 이미 소진된 correction budget을 새 invocation마다 초기화하지 않는다.
+- 이전 displacement-only frequency session이 effective tree budget(기본 3/3)을 이미
+  소진했다면 diagnostic/seed/parent 및 Stage 1→2→4→5 전체 chain이 hash와 의미상
+  일치할 때만 v2 policy로 한 번 migration한다. 기존 3회 사용량은 그대로 두고
+  exact-Hessian 0/1 budget만 계산한다. 이미 charge된 `running` exact plan은 같은
+  immutable plan으로 재개하고, exact failure는 다음 `FORCE=0`에서 반복하지 않는다.
 
 따라서 기존 `LiEC3_conf01`/`LiEC4_conf03` Stage 4 terminal이 old-policy migration
 조건을 만족하고 Stage 1/2 artifact가 current이면 `FORCE=0`은 Stage 1/2를 다시 돌리지
@@ -183,9 +189,71 @@ strategy가 아니라 geometry checkpoint/trust/coordinate handler가 담당한�
 root의 증명이 아니므로 radical/electronic-state gate는 그대로 적용한다.
 
 Stage 5에 non-positive projected frequency가 있으면 결과를 minimum으로 승인하지 않는다.
-Frequency handler는 exact Hessian evidence를 확인한 뒤 가장 음의 mode의 양·음 방향
+Frequency handler는 Stage 5 Hessian/mode evidence를 확인한 뒤 가장 음의 mode의 양·음 방향
 seed를 만들고 해당 state의 upstream optimization부터 재실행한다. Frequency를 삭제하거나
 절댓값으로 바꾸지 않는다.
+
+현재 handler engine의 실제 순서는 다음과 같다.
+
+```text
+Stage 5 non-positive frequency
+  -> current most-negative mode의 +0.10 Å / -0.10 Å seed
+  -> affected state upstream reoptimization
+       reference: Stage 1 -> 2 -> 4 -> 5
+       target:    Stage 4 -> 5
+  -> shared displacement budget 안에서 최대 3 rounds
+  -> success가 없고 effective budget을 모두 사용한 경우에만
+       authenticated best terminal endpoint
+       -> most-negative mode의 deterministic plus nonzero seed
+       -> Stage 1 또는 Stage 4 production SCF 수렴
+       -> same-method fresh exact initial Hessian 계산/검증/optimizer 사용
+       -> Stage 5 Hessian과 positive-frequency gate 재검사
+```
+
+Reference branch에서 reference frequency는 모두 양수인데 target frequency가 실패하면
+reference 결과를 버리거나 Stage 5 success로 꾸미지 않는다. Stage 5는 reference
+JSON/NPZ, Stage 1/2/4/5 chain, target diagnostic 및 계산 당시 profile SHA/signature를 묶은
+`success_reference_state_only` proof를 남긴다. Runner는 root `±0.10 Å` 양쪽을 마친 뒤
+full/reference-only candidate를 같은 reference Gibbs로 비교한다. Reference-only가 더
+낮으면 reduction/oxidation 양쪽에 common-reference pending pointer를 게시하고, 다음
+`FORCE=0`은 selected Stage 1/2를 유지한 채 target Stage 4/5를 새 displacement 3회 +
+exact-Hessian 1회 budget으로 복구한다. 이 pending 상태는 계산 성공이 아니다.
+
+Reference recovery가 whole Stage 5 success인 경우에도 source full 1/2/4/5와 다른
+direction의 selected 1/2 + canonical 4/5 pending payload를 하나의 durable intent로
+게시한다. 따라서 pointer write 중단 뒤에도 `FORCE=0`이 mixed common reference를 쓰지
+않는다.
+
+Exact endpoint는 validated common reference를 보존하는 target/Stage 4를 우선한다.
+그 뒤 동일 state 안에서만 terminal basin의 worst frequency 절댓값이 작은 순서, center
+electronic energy가 낮은 순서, immutable ID 순서로 고르며 다른 charge state의 절대
+energy를 비교하지 않는다. `plus`는 정규모드 부호가 임의라는 점을 전제로 한
+deterministic orientation이지 물리적으로 더 유망하다는 뜻이 아니다. Selection
+priority/rank/sign 근거는 session/plan에 저장한다. Exact correction의 effective budget은 wrapper limit뿐 아니라 남은
+FrequencyFlattening handler/action/global budget을 모두 만족해야 1이 된다.
+
+Stage 1/4는 시작 geometry에서 unshifted production SCF가 수렴한 뒤에만 Hessian을
+계산한다. 같은 optimization XC/basis/IEF-PCM/D3 backend의 검증된 Cartesian Hessian을
+immutable artifact로 저장하고 PySCF `hessian=True` transport가 geomeTRIC에 실제 전달한
+증거가 있어야 한다. 이후 Stage 5는 별도의 same-phase Hessian을 다시 계산하므로 initial
+Hessian 자체가 minimum 판정은 아니다. 이 경로는 Gaussian `CalcFC`와 목적이 유사할
+뿐 optimizer-identical reproduction이 아니며, currently blocked인 Stage 5
+alternate-backend `HessianCapabilityHandler` recipe와도 다르다.
+
+현재 Hessian capability policy v3는 authenticated SCF/Hessian owner chain에서
+`conv_tol_cpscf=1e-8`, `max_cycle=100`, `level_shift=0`을 설정·확인하고 결과에 기록한다.
+Exact artifact 이름에는 calculation-attempt identity의 SHA-256 16자리 token이 포함되어
+attempt별로 분리되며 다른 기존 내용은 덮어쓰지 않는다. Hessian backend 전에 seed
+좌표를 freeze하며 optimizer의 첫 geometry SHA가 같고 좌표 최대 절대차 `<=1e-8 Å`,
+energy 차 `<=1e-7 Eh`여야 첫 gradient를 허용한다.
+
+Exact request는 original frequency diagnostic/seed/parent와 geometry checkpoint를
+혼합하지 않는다. 선택적 SCF/OOM/preemption retry는 pristine seed에서 replay하고,
+checkpoint-required geometry correction은 새 seed/Hessian branch가 없으면 fail closed한다.
+
+성공 pointer의 `minimum_validated=true`는 선택한 LiEC state/geometry의 harmonic local
+minimum이라는 뜻이다. 12개 입력 밖의 conformer/basin이나 다른 electronic root까지
+찾았다는 global-minimum 보장은 아니다.
 
 ## 5. radical artifact
 
@@ -220,13 +288,19 @@ state에서 독립 선택한다. 따라서 전위 조립에 서로 다른 confor
 
 - Stage 1–5 status와 stale-upstream/provenance reason
 - electronic reaction ΔE와 RRHO/qRRHO reaction ΔG/전위
-- frequency recovery와 minimum guarantee 상태
+- frequency recovery branch와 local-minimum/partial-sign 상태. Authenticated pointer와
+  immutable Hessian artifact SHA를 검증한 뒤
+  `frequency_recovery_minimum_validated`, `frequency_recovery_exact_hessian_status`,
+  `frequency_recovery_exact_hessian_corrections_used`를 row/CSV에 기록한다. Exact
+  budget·endpoint·proof의 authoritative 상세는
+  `pipeline/active_paths.<direction>.json`과 session JSON에서 확인
 - radical classification, dominant fragment, standard/meta-Löwdin agreement
 - radical JSON, SVG, PyMOL, SOMO 및 spin-density cube path
 - n=1..4의 method-matched paper comparison 열
 
 `summary_stage_status.csv`는 conformer별 blocking Stage 1/2/4/5, optional Stage 3,
-overall status, 실패 원인과 electronic/RRHO/qRRHO 전위를 한 행에 둔다.
+overall status, 실패 원인, 위 frequency-recovery audit fields와 electronic/RRHO/qRRHO
+전위를 한 행에 둔다.
 `summary_sampled_minima.csv`는 n별 독립 reference/target minimum과 선택 tag를 둔다.
 `matplotlib`가 설치된 환경에서는 색상 상태표 `summary_stage_status.png`도 생성하며,
 plot dependency 문제는 JSON/CSV 수집을 실패시키지 않는다.

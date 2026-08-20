@@ -33,7 +33,7 @@ from redox_thermo import grimme_qrrho_correction_hartree  # noqa: E402
 
 THERMAL_PHASES = {"gas", "pcm", "smd"}
 HESSIAN_MODE = "mf_hessian_backend_component_fd_allowed"
-HESSIAN_POLICY_ID = "bench_mf_hessian_internal_component_fd_v2"
+HESSIAN_POLICY_ID = "bench_mf_hessian_internal_component_fd_v3"
 BACKEND_INTERNAL_FD_DISPLACEMENT_BOHR = {
     "smd_cds": 1.0e-4,
     "d3_dispersion": 1.0e-5,
@@ -613,6 +613,7 @@ def _validate_state_artifact(
             errors,
         )
         capability_policy = hessian.get("capability_policy")
+        cpscf_controls = hessian.get("cpscf_runtime_controls")
         _require(
             isinstance(capability_policy, Mapping)
             and capability_policy.get("policy_id")
@@ -625,6 +626,21 @@ def _validate_state_artifact(
             )
             is True,
             f"{state_label}: Hessian capability policy mismatch",
+            errors,
+        )
+        _require(
+            isinstance(cpscf_controls, Mapping)
+            and cpscf_controls.get("conv_tol_cpscf") == 1.0e-8
+            and cpscf_controls.get("max_cycle") == 100
+            and cpscf_controls.get("level_shift") == 0.0
+            and cpscf_controls.get("conv_tol_owner")
+            == "authenticated_scf_object"
+            and cpscf_controls.get("hessian_base_is_scf_object") is True
+            and isinstance(capability_policy, Mapping)
+            and capability_policy.get("cpscf_conv_tol") == 1.0e-8
+            and capability_policy.get("cpscf_max_cycle") == 100
+            and capability_policy.get("cpscf_level_shift") == 0.0,
+            f"{state_label}: Hessian CPSCF runtime controls mismatch",
             errors,
         )
         expected_components = (

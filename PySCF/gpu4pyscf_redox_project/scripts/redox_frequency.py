@@ -41,9 +41,12 @@ BACKEND_INTERNAL_FD_IMPLEMENTATION = {
 # finite-differencing gradients, but known GPU4PySCF component implementations
 # are permitted and must be reported separately.
 HESSIAN_CAPABILITY_POLICY = {
-    "policy_id": "bench_mf_hessian_internal_component_fd_v2",
+    "policy_id": "bench_mf_hessian_internal_component_fd_v3",
     "hessian_api": "mf.Hessian().kernel",
     "auxbasis_response": 2,
+    "cpscf_conv_tol": 1.0e-8,
+    "cpscf_max_cycle": 100,
+    "cpscf_level_shift": 0.0,
     "project_numerical_hessian_allowed": False,
     "full_numerical_hessian_allowed": False,
     "finite_difference_fallback_allowed": False,
@@ -496,6 +499,49 @@ def analytic_hessian(mf: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
         ) from exc
     if getattr(hessian_object, "auxbasis_response", None) != 2:
         raise RuntimeError("Hessian auxbasis_response was not retained as 2.")
+    hessian_base = getattr(hessian_object, "base", None)
+    if hessian_base is not mf:
+        raise RuntimeError(
+            "Hessian CPSCF owner is not the authenticated production SCF object."
+        )
+    cpscf_conv_tol = float(HESSIAN_CAPABILITY_POLICY["cpscf_conv_tol"])
+    try:
+        mf.conv_tol_cpscf = cpscf_conv_tol
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not set the reviewed SCF CPSCF tolerance {cpscf_conv_tol!r}."
+        ) from exc
+    try:
+        retained_conv_tol = float(getattr(mf, "conv_tol_cpscf"))
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("SCF CPSCF tolerance is not numeric after assignment.") from exc
+    if abs(retained_conv_tol - cpscf_conv_tol) > 1.0e-15:
+        raise RuntimeError(
+            f"SCF CPSCF tolerance was not retained as {cpscf_conv_tol!r}."
+        )
+    hessian_controls = {
+        "max_cycle": int(HESSIAN_CAPABILITY_POLICY["cpscf_max_cycle"]),
+        "level_shift": float(HESSIAN_CAPABILITY_POLICY["cpscf_level_shift"]),
+    }
+    for attribute, requested in hessian_controls.items():
+        try:
+            setattr(hessian_object, attribute, requested)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not set the reviewed Hessian CPSCF control {attribute}={requested!r}."
+            ) from exc
+        observed = getattr(hessian_object, attribute, None)
+        if isinstance(requested, int):
+            retained = observed == requested
+        else:
+            try:
+                retained = abs(float(observed) - requested) <= 1.0e-15
+            except (TypeError, ValueError):
+                retained = False
+        if not retained:
+            raise RuntimeError(
+                f"Hessian CPSCF control {attribute} was not retained as {requested!r}."
+            )
 
     active_fd_displacements = {
         name: BACKEND_INTERNAL_FD_DISPLACEMENT_BOHR[name]
@@ -521,6 +567,12 @@ def analytic_hessian(mf: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
         "dispersion_active": dispersion_family is not None,
         "dispersion_family": dispersion_family,
         "auxbasis_response": 2,
+        "cpscf_runtime_controls": {
+            "conv_tol_cpscf": retained_conv_tol,
+            **dict(hessian_controls),
+            "conv_tol_owner": "authenticated_scf_object",
+            "hessian_base_is_scf_object": True,
+        },
         "project_numerical_hessian": False,
         "full_numerical_hessian": False,
         "finite_difference_fallback_allowed": False,

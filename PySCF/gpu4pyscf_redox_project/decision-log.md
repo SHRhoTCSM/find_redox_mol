@@ -5,6 +5,106 @@
 [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md), 현재 scientific
 경계는 [protocol.md](protocol.md)를 우선한다.
 
+## 2026-08-20 — Hessian capability v3와 exact-Hessian root continuity 채택
+
+**결정:** Current Hessian capability policy를
+`bench_mf_hessian_internal_component_fd_v3`로 올린다. Hessian 객체가 인증된
+production SCF 객체를 owner로 가지는지 확인하고, SCF의
+`conv_tol_cpscf=1e-8`, Hessian의 `max_cycle=100`, `level_shift=0`을 런타임에
+명시적으로 고정한다. 설정값을 다시 읽어 유지 여부를 검증하고 실제 값과 owner 관계를
+Hessian provenance에 기록하며 validator도 같은 계약을 요구한다. 설정할 수 없거나
+유지되지 않으면 capability failure로 fail closed한다.
+
+**Exact-optimizer 연속성:** Exact initial Hessian artifact 경로는 starting geometry와
+method signature뿐 아니라 calculation-attempt identity의 SHA-256 16자리 token도
+포함한다. 다른 attempt가 artifact를 공유하지 않으며, 동일 경로에 다른 tensor가 있으면
+덮어쓰지 않는다. Hessian backend 호출 전에 seed Cartesian을 freeze하고, optimizer 첫
+geometry가 그 seed와 SHA equality 및 최대 절대차 `<=1e-8 Å`를 모두 만족하도록 한다.
+Production-SCF energy도 Hessian root를 `<=1e-7 Eh`로 재현할 때만 첫 gradient를
+계산한다. SHA, 좌표 또는 energy가 허용치를 벗어나면 backend mutation/다른
+시작점/root switch 가능성을 허용하지 않고 provenance와 함께 실패한다.
+
+**Seed/checkpoint 경계:** Exact request는 authenticated frequency
+diagnostic/seed/parent triple과 geometry checkpoint를 혼합하지 않는다. 선택적
+SCF/OOM/preemption은 original seed의 pristine replay만 허용하고, checkpoint가 필요한
+geometry correction은 새 authenticated seed/Hessian branch 없이는 fail closed한다.
+
+**정책 관계:** 이는 아래 2026-08-17의 capability policy v2 결정을 후속 변경한 현재
+계약이다. V2에서 감사한 SMD CDS/D3 backend-internal finite-difference allowlist와
+project/full numerical fallback 금지는 유지하되 CPSCF runtime controls와 owner
+검증을 추가한다. Frequency coordinator의
+`frequency-recovery-v2-displacement-tree-then-exact-initial-hessian`은 별도로 계속 v2이며,
+Hessian capability policy v3와 버전 namespace가 다르다.
+
+## 2026-08-20 — displacement-tree 뒤 one-shot exact initial Hessian 채택
+
+**결정:** Frequency recovery policy를
+`frequency-recovery-v2-displacement-tree-then-exact-initial-hessian`으로 올린다. Stage
+5가 projected frequency `<=0 cm^-1`을 보고하면 먼저 current most-negative mode의
+`±0.10 Å` seed를 각각 affected state에서 재최적화한다. Reference state는 Stage
+1→2→4→5, target state는 Stage 4→5를 실행하고, displacement shared budget은 남은
+handler/action/global budget과 hard cap 3의 최솟값이다.
+
+이 effective budget을 완전히 소진해도 local minimum이 없고 authenticated terminal
+endpoint가 있으면 별도 budget 1회의 CalcFC형 escalation을 허용한다. Endpoint는 worst
+frequency만으로 state 경계를 넘겨 정렬하지 않는다. Validated common reference를
+보존하는 target/Stage 4를 먼저 선택하고, 동일 state 안에서만 `|worst frequency|`가
+작은 순서, center electronic energy가 낮은 순서, immutable ID 순서로 정렬한다. 다른
+charge state의 절대 energy는 비교하지 않으며 selection/rank를 session/plan에 기록한다.
+선택 endpoint의 most-negative mode `plus` nonzero seed를 사용하되,
+normal-mode 부호는 임의이므로 이는 physical sign 선호가 아니라 deterministic
+orientation이다. Stage 1/4는 production SCF의 unshifted cleanup을 먼저 통과한 뒤 같은
+optimization XC/basis/PCM/D3 수준의 fresh Cartesian Hessian을 계산·검증한다. Immutable
+artifact로 저장한 Hessian을 PySCF `hessian=True` bridge로 geomeTRIC에 전달하고 실제
+factory/kernel consumption proof가 없으면 실패한다. Optimization 뒤에는 Stage 5가
+별도 same-phase Hessian과 positive-frequency gate를 다시 수행한다.
+
+**예산/FORCE 결정:** `--frequency-exact-hessian-max`와 LiEC
+`FREQUENCY_EXACT_HESSIAN_MAX`의 기본값은 1이지만, exact action 및 남은 handler/global
+budget과 교집합이 0이면 실행하지 않는다. `FORCE=0`에서 displacement-only v1 session이
+기본 3/3을 이미 사용한 경우 full diagnostic/seed/parent 및 Stage 1→2→4→5 hash·semantic
+chain이 인증될 때만 사용량을 보존해 한 번 v2 migration한다. 과거 FrozenDict 오류로
+`running`에 남은 session도 같은 조건에서만 복구한다. 이미 charge된 exact plan은 같은
+immutable plan으로 resume하며, active pointer가 먼저 기록된 crash는 pointer에서 session
+success를 reconcile한다. Terminal exact failure는 다시 charge하지 않는다.
+
+**구분:** 이 기능은 일반 `GeometryStagnationHandler.rebuild_initial_hessian`을 구현한
+것도, Stage 5 Hessian backend 장애에서 alternate/transient backend를 고르는
+`HessianCapabilityHandler`를 활성화한 것도 아니다. 두 recipe는 현재 adapter에서 계속
+blocked다. Special bridge는 exhausted frequency session에서만 현재 허용된 same-method
+backend를 사용하며 capability failure를 우회하지 않는다. “CalcFC형”은 Gaussian/Sella와
+optimizer-identical하다는 뜻이 아니라 시작점 Hessian을 initial curvature로 사용한다는
+뜻이다.
+
+**해석 경계:** 성공 pointer의 `minimum_validated=true`는 선택한 state/geometry의
+harmonic local minimum만 증명한다. Global conformer/basin minimum, lowest electronic
+root, multiplicity search 또는 충분한 sampling을 주장하지 않는다. 실제
+GPU4PySCF/DF/UKS/IEF-PCM/D3 Hessian과 geomeTRIC 수렴 이득은 GPU integration fixture에서
+별도 검증한다.
+
+## 2026-08-20 — reference/target sequential minimum recovery 채택
+
+**결정:** Reference recovery branch에서 `reference_q`의 projected frequency는 모두
+양수이나 뒤이어 target frequency가 실패한 경우, Stage 5 전체 success를 쓰지 않고
+content-addressed `success_reference_state_only` proof를 남긴다. 이 proof는 reference
+state JSON/NPZ, Stage 1/2/4/5 failure chain, target diagnostic 및 실제 계산에 사용한
+reference-profile path/SHA/signature와 thermal protocol을 묶는다. Root의 양쪽 signed
+branch를 끝낸 뒤 full candidate와 reference-only candidate를 같은 reference Gibbs로
+비교한다. 더 낮은 reference-only candidate를 선택하면 모든 지원 direction에 common
+reference pending pointer를 durable publication하고, 다음 `FORCE=0`이 그 Stage 1/2를
+보존한 채 target Stage 4/5를 독립 3+1 budget으로 복구한다.
+
+**중단/FORCE 결정:** Sign launch 전에 immutable in-flight plan을 session에 기록한다.
+Child 결과 또는 pointer 일부를 쓴 직후 중단되면 `FORCE=0`은 같은 branch를
+`force=0`으로 재진입하며 correction을 다시 charge하거나 완료 artifact를 덮어쓰지
+않는다. Pending publication은 job 시작에서 reconcile한다. 명시적 `FORCE=1`은 이전
+pending session을 supersede하여 후속 `FORCE=0`이 오래된 common reference를
+부활시키지 못하게 한다. Pending 상태는 전체 job success가 아니다.
+
+Whole Stage 5 reference success도 source full pointer와 모든 peer pending pointer를
+하나의 intent로 먼저 기록한다. Source pointer만 보이는 crash window를 허용하지 않고,
+job-entry reconciliation이 동일 payload 묶음을 끝까지 게시한다.
+
 ## 2026-08-20 — Stage 4 SCF recovery ladder와 terminal-policy migration 채택
 
 **결정:** Stage 4의 한 process 안에서는 기존 production SCF ladder인 ordinary DIIS
@@ -71,11 +171,17 @@ reaction ΔG만 보고하며, same-geometry gas/continuum solvation pair, confor
 Frequency recovery는 most-negative non-positive mode의 `+/-` seed를 bounded tree로
 재최적화한다. 한 sign만 성공한 결과는 `partial_sign_success=true`와
 `minimum_not_guaranteed=true`를 유지하며 paper/global minimum으로 승격하지 않는다.
+이 문단은 당시 displacement phase만 기술한 것이며, tree 소진 뒤 exact-initial-Hessian
+phase는 위 2026-08-20 후속 결정이 추가한다.
 Literature catalog는 현재 ChemRxiv v2에 checksum/provenance를 고정한 역사 dataset이며,
 사용자가 제공한 v4는 아직 machine-readable manifest/CSV로 재감사·이관되지 않았다.
 V4 반영 시 v2 행을 덮어쓰지 않고 새 dataset version을 추가한다.
 
 ## 2026-08-17 — bench-compatible phase/Hessian 정책으로 후속 변경
+
+> **역사 상태:** 아래 capability policy v2는 위 2026-08-20 v3 결정으로 후속
+> 변경되었다. Component allowlist의 근거는 보존하지만 현재 runtime 계약에는 v3를
+> 적용한다.
 
 **결정:** schema-v2 thermal phase를 `gas|pcm|smd`로 확장하고 upstream
 phase와 exact match시킨다. Project-level/full numerical Hessian, 사용자

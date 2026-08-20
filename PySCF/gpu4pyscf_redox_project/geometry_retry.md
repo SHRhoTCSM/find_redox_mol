@@ -14,6 +14,11 @@ Standalone `scripts/run_direct_solvation_pipeline.py`의 handler engine은 기�
 `run_liec_n_pcm.sh`의 `GEOM_RETRY_MAX` 기본값도 현재 3이며 handler CLI와 legacy
 loop에 전달된다. 두 engine의 attempt/budget 파일을 같은 것으로 해석하지 않는다.
 
+Handler engine의 frequency recovery v2에는 displacement tree 뒤 전용
+exact-initial-Hessian bridge가 있지만, 이 문서의 legacy shell loop에는 없다. 따라서
+legacy의 `GEOM_RETRY_MAX`와 handler의 `frequency_tree_correction_budget` 또는
+`exact_hessian_correction_budget`을 같은 budget으로 해석하지 않는다.
+
 Stage 4의 `atom`/`huckel` fresh density, lower-basis density projection 및 Newton/CIAH
 seed는 handler engine의 **SCF recovery**이고 이 legacy geometry checkpoint 문서의
 기능이 아니다. Canonical damping/level-shift와 mandatory zero-shift cleanup을 포함한
@@ -137,9 +142,38 @@ legacy bounded max-step retry와 의도적으로 분리했다. 기본 handler en
 non-positive mode의 두 부호를 시도하고 Stage 5 positive-frequency gate를 다시
 통과시킨다. 전체 round 수는 handler/action/global budget의 남은 값과 hard cap 3 중
 가장 작다. 한 부호만 성공하면 결과를 사용할 수 있지만
-`partial_sign_success=true`, `minimum_not_guaranteed=true`가 남는다. 현재 adapter는
-optimizer에 exact Hessian을 주입하는 `calc_fc`형 action은 구현하지 않았고 mode
-displacement branch만 실행한다.
+`partial_sign_success=true`, `minimum_not_guaranteed=true`가 남는다.
+
+Handler의 `frequency-recovery-v2-displacement-tree-then-exact-initial-hessian`은
+effective displacement budget을 완전히 소진한 뒤에도 minimum이 없으면 별도 budget
+1회의 CalcFC형 escalation을 실행할 수 있다. Hash/semantic chain으로 인증된 terminal
+endpoint들 중 validated reference를 보존하는 target/Stage 4 endpoint를 먼저 고른다.
+그 뒤 동일 state 안에서만 worst mode가 0에 가까운 순서, center energy, endpoint ID를
+비교하며 다른 charge의 절대 energy는 비교하지 않는다. 선택 diagnostic의 most-negative
+mode `plus` `0.10 Å` seed에서 Stage 1 또는 Stage 4 production SCF를 먼저 수렴시킨다.
+이어 같은 optimization method의 fresh Hessian을 계산·검증해 geomeTRIC initial
+Hessian으로 실제 사용한 뒤 Stage 5 frequency를 다시 검사한다. Reference failure는
+Stage 1→2→4→5, target failure는 Stage 4→5를 재실행한다.
+
+이 exact 경로의 Hessian capability policy v3는 CPSCF를
+`conv_tol_cpscf=1e-8`, `max_cycle=100`, `level_shift=0`으로 런타임 고정·검증하고
+기록한다. Artifact path는 geometry/method와 calculation-attempt identity token을 함께
+사용하며 내용이 다른 기존 artifact를 덮어쓰지 않는다. Hessian backend 전에 seed
+좌표를 freeze하고, optimizer의 첫 geometry SHA가 같고 좌표 최대 절대차가
+`<=1e-8 Å`이며 energy가 `<=1e-7 Eh` 안에서 같은 root를 재현해야만 첫 gradient를
+허용한다.
+
+Original authenticated frequency seed와 이 문서의 geometry checkpoint는 exact request에
+동시에 넣지 않는다. 선택적 SCF/OOM/preemption retry는 seed의 pristine replay이고,
+checkpoint-required geometry correction은 fail closed한다. 그 좌표를 쓰려면 새
+seed/Hessian branch를 인증해야 한다.
+
+이 bridge는 legacy shell geometry retry도, `HessianCapabilityHandler`의 Stage 5
+alternate-backend recipe도 아니다. 후자는 현재 adapter에서 blocked이며, generic
+geometry-stagnation initial-Hessian rebuild 역시 구현되지 않았다. Exact bridge는
+오직 authenticated frequency session에서만 실행되고 실패하면 한 번 charge된 terminal
+상태로 남는다. 성공의 `minimum_validated=true`는 선택된 state/geometry의 harmonic
+local minimum만 뜻하며 global conformer minimum을 보장하지 않는다.
 
 ## legacy engine 환경 변수 (`run_liec_n_pcm.sh`이 handler에도 일부 전달)
 
@@ -151,6 +185,7 @@ displacement branch만 실행한다.
 | `GEOM_TREND_WINDOW` | `20` | 진행/정체 및 seed 선택에 사용하는 최근 frame 수 |
 | `GEOM_RETRY_TRUST` | `0.05` | 정체 retry의 initial trust radius |
 | `GEOM_RETRY_TMAX` | `0.15` | 정체 retry의 maximum trust radius |
+| `FREQUENCY_EXACT_HESSIAN_MAX` | `1` | handler engine에서 displacement tree 소진 뒤 exact-initial-Hessian escalation 상한(`0` 또는 `1`); legacy loop에는 효과 없음 |
 | `ALLOW_LEGACY_GEOM_RETRY` | `0` | 예전 unbound trajectory의 일회성 import 허용(명시적 위험 승인) |
 | `MAXSTEPS` | `200` | 최초 attempt의 최대 step |
 
@@ -247,6 +282,10 @@ SCF가 수렴했다는 뜻이다. 최종 redox 결과로 인정하려면 추가�
 2. 원하는 electronic state/localization 확인
 3. stage5의 reference와 target Hessian 성공
 4. 모든 projected vibrational frequency가 `> 0 cm-1`
+
+Handler frequency recovery의 `minimum_validated=true`도 위 3–4를 통과한 local harmonic
+minimum이라는 뜻이다. 서로 다른 conformer/basin/electronic root를 모두 탐색했다는
+global-minimum 증거는 아니다.
 
 따라서 retry 후 geometry가 수렴해도 imaginary frequency 또는 잘못된
 Li-centered root가 남으면 최종 성공으로 간주하지 않는다.
