@@ -29,8 +29,10 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
@@ -52,6 +54,35 @@ def _benchmark_case_id(n: int, direction: str) -> Optional[str]:
 
 HARTREE_TO_EV = 27.211386245988
 BLOCKING_STAGE_ORDER = ("stage1", "stage2", "stage4", "stage5")
+SUMMARY_SCHEMA_VERSION = 2
+
+# These fields describe how a converged calculation was reached, not the
+# Hamiltonian whose energy is being compared.  Preserve their original hashes
+# as provenance, but do not make a larger retry budget look like a different
+# XC/basis/continuum method when selecting conformers of one cluster size.
+WORKFLOW_ONLY_METHOD_FIELDS = frozenset(
+    {
+        "level",
+        "max_cycle",
+        "max_geometry_steps",
+        "maxsteps",
+        "protocol_initial_maxsteps",
+        "current_attempt_maxsteps",
+        "geometry_retry_max",
+        "geometry_continue_steps",
+        "geometry_trend_window",
+        "optimizer_trust",
+        "optimizer_tmax",
+        "optimizer_coordinate_system",
+        "geometry_attempt_id",
+        "retry_generation_id",
+        "restart_checkpoint_json",
+        "frequency_recovery_diagnostic_json",
+        "frequency_recovery_seed_xyz",
+        "frequency_recovery_parent_json",
+        "optimizer_exact_initial_hessian",
+    }
+)
 
 
 def _load_benchmark_rows(benchmark_csv: Path) -> Dict[str, Dict[str, str]]:
@@ -166,6 +197,42 @@ def _join_expected_results(
 def _load_json(path: Path) -> Dict[str, Any]:
     with path.open(encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Publish a complete summary or leave the previous summary untouched."""
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary_name: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_name = handle.name
+            json.dump(
+                payload,
+                handle,
+                indent=2,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, target)
+        temporary_name = None
+    finally:
+        if temporary_name is not None:
+            try:
+                Path(temporary_name).unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _file_sha256(path: Path) -> str:
@@ -1431,6 +1498,7 @@ def _radical_analysis_fields(
         "radical_meta_lowdin_conservative_veto_applied": None,
         "radical_assignment_reason": None,
         "radical_ambiguity_reason": None,
+        "radical_analysis_error": None,
         "radical_analysis_json": None,
         "radical_population_svg": None,
         "radical_pymol_script": None,
@@ -1626,34 +1694,407 @@ def _radical_analysis_fields(
     return fields
 
 
+def _safe_radical_analysis_fields(
+    job_root: Optional[Path], tag: Optional[str], direction: str
+) -> Dict[str, Any]:
+    """Isolate a malformed optional radical artifact to its conformer row."""
+
+    try:
+        return _radical_analysis_fields(job_root, tag, direction)
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
+        fields = _radical_analysis_fields(None, None, direction)
+        message = f"{type(exc).__name__}: {exc}"
+        fields.update(
+            {
+                "radical_analysis_status": "invalid_artifact",
+                "radical_analysis_error": message,
+                "radical_assignment_reason": (
+                    "Radical-analysis artifact failed its contract: " + message
+                ),
+            }
+        )
+        return fields
+
+
+def _method_payload_signature(method: Mapping[str, Any]) -> str:
+    encoded = json.dumps(
+        dict(method), sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _physical_method_payload(method: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return Hamiltonian/numerical-accuracy settings without retry controls."""
+
+    return {
+        str(key): value
+        for key, value in method.items()
+        if str(key) not in WORKFLOW_ONLY_METHOD_FIELDS
+    }
+
+
+def _method_identity_contract(
+    data: Mapping[str, Any],
+    *,
+    tag: str,
+    method_key: str,
+    signature_key: str,
+    label: str,
+) -> Dict[str, Any]:
+    method = data.get(method_key)
+    raw_signature = data.get(signature_key)
+    if not isinstance(method, Mapping):
+        raise ValueError(f"Successful result {tag} lacks {label} method payload")
+    if not isinstance(raw_signature, str) or not raw_signature:
+        raise ValueError(f"Successful result {tag} lacks {label} raw method signature")
+    try:
+        calculated_raw_signature = _method_payload_signature(method)
+        physical_method = _physical_method_payload(method)
+        physical_signature = _method_payload_signature(physical_method)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Successful result {tag} has non-canonical {label} method payload"
+        ) from exc
+    if raw_signature != calculated_raw_signature:
+        raise ValueError(
+            f"Successful result {tag} {label} raw method signature does not match "
+            f"its method payload"
+        )
+    return {
+        "raw_signature": raw_signature,
+        "physical_signature": physical_signature,
+        "physical_method": physical_method,
+    }
+
+
+def _thermal_protocol_identity_contract(
+    data: Mapping[str, Any], *, tag: str
+) -> Dict[str, Any]:
+    """Canonicalize the Stage-5 thermochemistry/Hessian protocol.
+
+    This is deliberately a reviewed allow-list of scientific protocol fields.
+    Geometry/SCF retry controls are not part of this identity, while pressure,
+    qRRHO, frequency scaling, and Hessian acceptance/capability policy are.
+    """
+
+    thermal_model = data.get("thermal_model")
+    if thermal_model not in {"rrho", "qrrho", "both"}:
+        raise ValueError(
+            f"Successful result {tag} has invalid thermal_model={thermal_model!r}"
+        )
+    thermal_phase = data.get("thermal_phase")
+    hessian_mode = data.get("hessian_mode")
+    hessian_policy_id = data.get("hessian_policy_id")
+    reference_profile_signature = data.get("reference_profile_signature")
+    for label, value in (
+        ("thermal_phase", thermal_phase),
+        ("hessian_mode", hessian_mode),
+        ("hessian_policy_id", hessian_policy_id),
+        ("reference_profile_signature", reference_profile_signature),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Successful result {tag} lacks non-empty {label}")
+
+    qrrho = data.get("thermal_qrrho")
+    if not isinstance(qrrho, Mapping) or not qrrho:
+        raise ValueError(f"Successful result {tag} lacks thermal_qrrho policy")
+    profile = data.get("reference_profile")
+    if not isinstance(profile, Mapping):
+        raise ValueError(f"Successful result {tag} lacks embedded reference_profile")
+    try:
+        calculated_profile_signature = _method_payload_signature(profile)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Successful result {tag} has non-canonical reference_profile"
+        ) from exc
+    if calculated_profile_signature != reference_profile_signature:
+        raise ValueError(
+            f"Successful result {tag} reference_profile_signature does not match "
+            "its embedded profile"
+        )
+    if profile.get("thermal_qrrho") != qrrho:
+        raise ValueError(
+            f"Successful result {tag} thermal_qrrho differs from reference_profile"
+        )
+    applicability = profile.get("applicability")
+    if not isinstance(applicability, Mapping):
+        raise ValueError(
+            f"Successful result {tag} reference_profile lacks applicability"
+        )
+    calibration_applicability = dict(applicability)
+    calibration_applicability.pop("temperature_K", None)
+    calibration_applicability.pop("pressure_Pa", None)
+    calibration_profile = {
+        key: profile.get(key)
+        for key in (
+            "schema_version",
+            "calibration_mode",
+            "electron_count",
+            "reference_electrode",
+        )
+    }
+    calibration_profile["applicability"] = calibration_applicability
+    if any(value is None for value in calibration_profile.values()):
+        raise ValueError(
+            f"Successful result {tag} reference_profile lacks calibration identity"
+        )
+    try:
+        calibration_profile_signature = _method_payload_signature(
+            calibration_profile
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Successful result {tag} has non-canonical calibration profile"
+        ) from exc
+
+    numeric_fields = {
+        key: _numeric(data.get(key), key, tag)
+        for key in (
+            "temperature_K",
+            "pressure_Pa",
+            "frequency_scale_factor",
+            "max_center_gradient_au",
+            "max_hessian_antisymmetry",
+        )
+    }
+    for key in (
+        "temperature_K",
+        "pressure_Pa",
+        "frequency_scale_factor",
+        "max_center_gradient_au",
+        "max_hessian_antisymmetry",
+    ):
+        if numeric_fields[key] <= 0.0:
+            raise ValueError(f"Successful result {tag} requires positive {key}")
+    qrrho_scale = _numeric(
+        qrrho.get("frequency_scale_factor"),
+        "thermal_qrrho.frequency_scale_factor",
+        tag,
+    )
+    if qrrho_scale != numeric_fields["frequency_scale_factor"]:
+        raise ValueError(
+            f"Successful result {tag} frequency_scale_factor differs from "
+            "thermal_qrrho policy"
+        )
+    for key in ("temperature_K", "pressure_Pa"):
+        profile_value = _numeric(
+            applicability.get(key), f"reference_profile.applicability.{key}", tag
+        )
+        if profile_value != numeric_fields[key]:
+            raise ValueError(
+                f"Successful result {tag} {key} differs from reference_profile"
+            )
+
+    policy_flags: Dict[str, bool] = {}
+    for key, required in (
+        ("project_numerical_hessian_allowed", False),
+        ("backend_internal_component_finite_difference_allowed", True),
+    ):
+        value = data.get(key)
+        if not isinstance(value, bool):
+            raise ValueError(f"Successful result {tag} lacks boolean {key}")
+        if value is not required:
+            raise ValueError(
+                f"Successful result {tag} has unsupported {key}={value!r}"
+            )
+        policy_flags[key] = value
+    fragmented_override = data.get("fragmented_target_override_used")
+    if not isinstance(fragmented_override, bool):
+        raise ValueError(
+            f"Successful result {tag} lacks boolean fragmented_target_override_used"
+        )
+    policy_flags["fragmented_target_override_used"] = fragmented_override
+
+    payload = {
+        "thermal_protocol_identity_schema_version": 1,
+        "thermal_phase": thermal_phase,
+        "thermal_model": thermal_model,
+        **numeric_fields,
+        "thermal_qrrho": dict(qrrho),
+        "reference_profile_signature": reference_profile_signature,
+        "hessian_mode": hessian_mode,
+        "hessian_policy_id": hessian_policy_id,
+        **policy_flags,
+    }
+    try:
+        signature = _method_payload_signature(payload)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Successful result {tag} has non-canonical thermal protocol"
+        ) from exc
+    return {
+        "payload": payload,
+        "signature": signature,
+        "calibration_profile_identity": calibration_profile,
+        "calibration_profile_signature": calibration_profile_signature,
+    }
+
+
 def _calibration_contract(data: Mapping[str, Any]) -> Dict[str, Any]:
     calibration = data.get("reference_electrode_calibration")
     if not isinstance(calibration, Mapping):
         raise ValueError(f"Successful stage-5 result {data.get('tag')} lacks calibration")
+    tag = str(data.get("tag"))
+    high_level = _method_identity_contract(
+        data,
+        tag=tag,
+        method_key="high_level_method",
+        signature_key="high_level_method_signature",
+        label="high-level",
+    )
+    thermal = _method_identity_contract(
+        data,
+        tag=tag,
+        method_key="thermal_method",
+        signature_key="thermal_method_signature",
+        label="thermal",
+    )
+    thermal_protocol = _thermal_protocol_identity_contract(data, tag=tag)
+
+    # Stage 5 deliberately repeats the calibration identity beside the signed
+    # embedded reference profile.  Treat those repeated fields as cross-checks,
+    # not as independent inputs: otherwise a uniformly tampered multiplier,
+    # electron count, or reference potential could pass collection and silently
+    # change every reported voltage.
+    profile = data.get("reference_profile")
+    if not isinstance(profile, Mapping):  # established by the protocol validator
+        raise ValueError(f"Successful result {tag} lacks embedded reference_profile")
+    profile_reference = profile.get("reference_electrode")
+    if not isinstance(profile_reference, Mapping):
+        raise ValueError(
+            f"Successful result {tag} reference_profile lacks reference_electrode"
+        )
+
+    direction = data.get("direction")
+    expected_multiplier_by_direction = {"reduction": -1.0, "oxidation": 1.0}
+    if direction not in expected_multiplier_by_direction:
+        raise ValueError(f"Successful result {tag} has invalid direction={direction!r}")
+    reaction_definition = data.get("reaction_definition")
+    if reaction_definition != "target_minus_reference":
+        raise ValueError(
+            f"Successful result {tag} has invalid reaction_definition="
+            f"{reaction_definition!r}"
+        )
+    for key, expected in (
+        ("direction", direction),
+        ("reaction_definition", reaction_definition),
+    ):
+        if calibration.get(key) != expected:
+            raise ValueError(
+                f"Successful result {tag} calibration {key} does not match "
+                f"top-level {key}"
+            )
+
+    direction_multiplier = _numeric(
+        calibration.get("direction_multiplier"), "direction_multiplier", tag
+    )
+    expected_multiplier = expected_multiplier_by_direction[str(direction)]
+    if direction_multiplier != expected_multiplier:
+        raise ValueError(
+            f"Successful result {tag} direction_multiplier must be "
+            f"{expected_multiplier:+.1f} for {direction}"
+        )
+
+    profile_electron_count = profile.get("electron_count")
+    calibration_electron_count = calibration.get("electron_count")
+    for label, value in (
+        ("reference_profile.electron_count", profile_electron_count),
+        ("reference_electrode_calibration.electron_count", calibration_electron_count),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value != 1:
+            raise ValueError(
+                f"Successful result {tag} {label} must be the producer-supported "
+                "one-electron integer 1"
+            )
+    if calibration_electron_count != profile_electron_count:
+        raise ValueError(
+            f"Successful result {tag} calibration electron_count does not match "
+            "reference_profile"
+        )
+
+    profile_absolute_potential = _numeric(
+        profile_reference.get("absolute_potential_V"),
+        "reference_profile.reference_electrode.absolute_potential_V",
+        tag,
+    )
+    calibration_absolute_potential = _numeric(
+        calibration.get("absolute_reference_potential_V"),
+        "absolute_reference_potential_V",
+        tag,
+    )
+    if calibration_absolute_potential != profile_absolute_potential:
+        raise ValueError(
+            f"Successful result {tag} calibration absolute_reference_potential_V "
+            "does not match reference_profile"
+        )
+
+    calibration_identity_fields = (
+        ("reference_profile_id", profile.get("profile_id")),
+        ("reference_electrode_label", profile_reference.get("label")),
+        ("potential_zero", profile_reference.get("potential_zero")),
+    )
+    for key, expected in calibration_identity_fields:
+        if not isinstance(expected, str) or not expected.strip():
+            raise ValueError(
+                f"Successful result {tag} reference_profile lacks non-empty {key} identity"
+            )
+        if calibration.get(key) != expected:
+            raise ValueError(
+                f"Successful result {tag} calibration {key} does not match "
+                "reference_profile"
+            )
+    if profile_reference.get("potential_zero") != "electron_at_rest_in_vacuum":
+        raise ValueError(
+            f"Successful result {tag} calibration potential_zero must be "
+            "'electron_at_rest_in_vacuum'"
+        )
+    equation_id = calibration.get("equation_id")
+    if equation_id != "target_minus_reference_delta_g_to_vs_reference_v1":
+        raise ValueError(
+            f"Successful result {tag} calibration equation_id does not match the "
+            "production redox-reference equation"
+        )
+
     contract = {
-        "direction": data.get("direction"),
-        "reaction_definition": data.get("reaction_definition"),
+        "direction": direction,
+        "reaction_definition": reaction_definition,
         "temperature_K": data.get("temperature_K"),
+        "pressure_Pa": thermal_protocol["payload"]["pressure_Pa"],
         "thermal_phase": data.get("thermal_phase"),
         "phase": data.get("phase"),
-        "high_level_method_signature": data.get("high_level_method_signature"),
-        "thermal_method_signature": data.get("thermal_method_signature"),
+        "physical_high_level_method_signature": high_level["physical_signature"],
+        "physical_thermal_method_signature": thermal["physical_signature"],
+        "raw_high_level_method_signature": high_level["raw_signature"],
+        "raw_thermal_method_signature": thermal["raw_signature"],
+        "thermal_protocol_signature": thermal_protocol["signature"],
+        "thermal_protocol_identity": thermal_protocol["payload"],
+        "calibration_profile_signature": thermal_protocol[
+            "calibration_profile_signature"
+        ],
+        "calibration_profile_identity": thermal_protocol[
+            "calibration_profile_identity"
+        ],
         "reference_profile_signature": data.get("reference_profile_signature"),
-        "equation_id": calibration.get("equation_id"),
-        "direction_multiplier": calibration.get("direction_multiplier"),
-        "electron_count": calibration.get("electron_count"),
-        "absolute_reference_potential_V": calibration.get(
-            "absolute_reference_potential_V"
-        ),
+        "equation_id": equation_id,
+        "direction_multiplier": direction_multiplier,
+        "electron_count": calibration_electron_count,
+        "absolute_reference_potential_V": calibration_absolute_potential,
     }
     required = (
         "direction",
         "reaction_definition",
         "temperature_K",
+        "pressure_Pa",
         "thermal_phase",
         "phase",
-        "high_level_method_signature",
-        "thermal_method_signature",
+        "physical_high_level_method_signature",
+        "physical_thermal_method_signature",
+        "raw_high_level_method_signature",
+        "raw_thermal_method_signature",
+        "thermal_protocol_signature",
+        "thermal_protocol_identity",
+        "calibration_profile_signature",
+        "calibration_profile_identity",
         "reference_profile_signature",
         "equation_id",
         "direction_multiplier",
@@ -1666,9 +2107,11 @@ def _calibration_contract(data: Mapping[str, Any]) -> Dict[str, Any]:
             f"Successful stage-5 result {data.get('tag')} has incomplete "
             f"calibration contract: {missing}"
         )
-    tag = str(data.get("tag"))
     contract["temperature_K"] = _numeric(
         contract["temperature_K"], "temperature_K", tag
+    )
+    contract["pressure_Pa"] = _numeric(
+        contract["pressure_Pa"], "pressure_Pa", tag
     )
     contract["direction_multiplier"] = _numeric(
         contract["direction_multiplier"], "direction_multiplier", tag
@@ -1695,32 +2138,353 @@ def _validated_common_contract(
 ) -> Dict[str, Any]:
     first_tag, first_data = tagged_results[0]
     contract = _calibration_contract(first_data)
-    required = (
+    comparison_fields = (
         "direction",
         "reaction_definition",
         "temperature_K",
+        "pressure_Pa",
         "thermal_phase",
         "phase",
-        "high_level_method_signature",
-        "thermal_method_signature",
+        "physical_high_level_method_signature",
+        "physical_thermal_method_signature",
+        "thermal_protocol_signature",
         "reference_profile_signature",
+        "calibration_profile_signature",
         "equation_id",
         "direction_multiplier",
         "electron_count",
         "absolute_reference_potential_V",
     )
-    missing = [key for key in required if contract.get(key) is None]
+    missing = [key for key in comparison_fields if contract.get(key) is None]
     if missing:
         raise ValueError(f"n={n} result {first_tag} has incomplete contract: {missing}")
+    raw_by_tag = {
+        first_tag: {
+            "high_level_method_signature": contract[
+                "raw_high_level_method_signature"
+            ],
+            "thermal_method_signature": contract["raw_thermal_method_signature"],
+        }
+    }
     for tag, data in tagged_results[1:]:
         candidate = _calibration_contract(data)
-        if candidate != contract:
-            differing = sorted(key for key in contract if contract[key] != candidate.get(key))
+        differing = sorted(
+            key
+            for key in comparison_fields
+            if contract[key] != candidate.get(key)
+        )
+        if differing:
             raise ValueError(
                 f"Cannot combine n={n} conformers with different contracts; "
                 f"{first_tag} vs {tag}, differing fields={differing}"
             )
-    return contract
+        raw_by_tag[tag] = {
+            "high_level_method_signature": candidate[
+                "raw_high_level_method_signature"
+            ],
+            "thermal_method_signature": candidate[
+                "raw_thermal_method_signature"
+            ],
+        }
+
+    raw_high = sorted(
+        {value["high_level_method_signature"] for value in raw_by_tag.values()}
+    )
+    raw_thermal = sorted(
+        {value["thermal_method_signature"] for value in raw_by_tag.values()}
+    )
+    common = {key: contract[key] for key in comparison_fields}
+    common.update(
+        {
+            # Existing unqualified aliases retain their Stage-5/raw meaning.
+            # A retry-only difference makes the alias non-uniform (null) while
+            # the explicit physical_* identities can still be equal.
+            "high_level_method_signature": (
+                raw_high[0] if len(raw_high) == 1 else None
+            ),
+            "thermal_method_signature": (
+                raw_thermal[0] if len(raw_thermal) == 1 else None
+            ),
+            "thermal_protocol_identity": contract["thermal_protocol_identity"],
+            "calibration_profile_identity": contract[
+                "calibration_profile_identity"
+            ],
+            "method_signature_semantics": "physical_method_retry_controls_excluded",
+            "workflow_only_method_fields_excluded": sorted(
+                WORKFLOW_ONLY_METHOD_FIELDS
+            ),
+            "raw_high_level_method_signatures": raw_high,
+            "raw_thermal_method_signatures": raw_thermal,
+            "raw_method_signatures_by_tag": raw_by_tag,
+            "raw_method_signatures_uniform_within_n": {
+                "high_level": len(raw_high) == 1,
+                "thermal": len(raw_thermal) == 1,
+            },
+        }
+    )
+    return common
+
+
+def _validated_collection_contract(
+    successful_by_n: Mapping[int, Sequence[Tuple[str, Mapping[str, Any]]]],
+) -> Dict[str, Any]:
+    """Validate only the contract fields that are genuinely common across ``n``.
+
+    State energies are combined across conformers *within* one cluster size, so
+    each ``n`` must retain one complete method/calibration contract.  Energies
+    from different cluster sizes are never subtracted or pooled, however.  A
+    method-signature change between ``n`` values is therefore reported as a
+    cross-size comparability warning rather than making result collection fail
+    before the CSV/PNG renderer can run.
+    """
+
+    per_n = {
+        int(n): _validated_common_contract(int(n), tagged_results)
+        for n, tagged_results in sorted(successful_by_n.items())
+        if tagged_results
+    }
+    if not per_n:
+        raise ValueError("Cannot build a collection contract without successful results")
+
+    shared_fields = (
+        "direction",
+        "reaction_definition",
+        "temperature_K",
+        "pressure_Pa",
+        "thermal_phase",
+        "phase",
+        "calibration_profile_signature",
+        "equation_id",
+        "direction_multiplier",
+        "electron_count",
+        "absolute_reference_potential_V",
+    )
+    first_n = min(per_n)
+    shared = {key: per_n[first_n][key] for key in shared_fields}
+    for n, contract in per_n.items():
+        differing = [key for key in shared_fields if contract.get(key) != shared[key]]
+        if differing:
+            raise ValueError(
+                "Cannot compare per-n summaries with different calibration/thermal "
+                f"contracts; n={first_n} vs n={n}, differing fields={sorted(differing)}"
+            )
+
+    physical_high_by_n = {
+        str(n): contract["physical_high_level_method_signature"]
+        for n, contract in per_n.items()
+    }
+    physical_thermal_by_n = {
+        str(n): contract["physical_thermal_method_signature"]
+        for n, contract in per_n.items()
+    }
+    thermal_protocol_by_n = {
+        str(n): contract["thermal_protocol_signature"]
+        for n, contract in per_n.items()
+    }
+    thermal_protocol_identity_by_n = {
+        str(n): contract["thermal_protocol_identity"]
+        for n, contract in per_n.items()
+    }
+    reference_profile_by_n = {
+        str(n): contract["reference_profile_signature"]
+        for n, contract in per_n.items()
+    }
+    raw_high_by_n = {
+        str(n): list(contract["raw_high_level_method_signatures"])
+        for n, contract in per_n.items()
+    }
+    raw_thermal_by_n = {
+        str(n): list(contract["raw_thermal_method_signatures"])
+        for n, contract in per_n.items()
+    }
+    raw_high_values = {
+        signature for signatures in raw_high_by_n.values() for signature in signatures
+    }
+    raw_thermal_values = {
+        signature
+        for signatures in raw_thermal_by_n.values()
+        for signature in signatures
+    }
+    raw_high_uniform = len(raw_high_values) == 1
+    raw_thermal_uniform = len(raw_thermal_values) == 1
+    physical_high_uniform = len(set(physical_high_by_n.values())) == 1
+    physical_thermal_uniform = len(set(physical_thermal_by_n.values())) == 1
+    physical_methods_uniform = physical_high_uniform and physical_thermal_uniform
+    thermal_protocol_uniform = len(set(thermal_protocol_by_n.values())) == 1
+    reference_profile_uniform = len(set(reference_profile_by_n.values())) == 1
+    warnings: list[str] = []
+    if not physical_methods_uniform:
+        warnings.append(
+            "physical method signatures differ across cluster sizes; per-n minima "
+            "remain valid, but the n-series is not a same-method cluster-size comparison"
+        )
+    if not thermal_protocol_uniform:
+        warnings.append(
+            "thermal protocol signatures differ across cluster sizes; per-n minima "
+            "remain valid, but the n-series is not a same-thermochemistry-protocol "
+            "cluster-size comparison"
+        )
+
+    if physical_methods_uniform and thermal_protocol_uniform:
+        cross_n_status = "same_physical_methods_and_thermal_protocol"
+    elif not physical_methods_uniform and not thermal_protocol_uniform:
+        cross_n_status = (
+            "physical_method_and_thermal_protocol_mismatch_reported_"
+            "no_cross_n_energy_combination"
+        )
+    elif not physical_methods_uniform:
+        cross_n_status = (
+            "physical_method_mismatch_reported_no_cross_n_energy_combination"
+        )
+    else:
+        cross_n_status = (
+            "thermal_protocol_mismatch_reported_no_cross_n_energy_combination"
+        )
+
+    return {
+        **shared,
+        "aggregation_scope": "independent_state_minima_within_each_n_only",
+        "cross_n_energy_combination_performed": False,
+        "method_signature_semantics": "physical_method_retry_controls_excluded",
+        "per_n_contracts": {str(n): contract for n, contract in per_n.items()},
+        "high_level_method_signature": (
+            next(iter(raw_high_values)) if raw_high_uniform else None
+        ),
+        "thermal_method_signature": (
+            next(iter(raw_thermal_values)) if raw_thermal_uniform else None
+        ),
+        "high_level_method_signatures_by_n": {
+            str(n): contract["high_level_method_signature"]
+            for n, contract in per_n.items()
+        },
+        "thermal_method_signatures_by_n": {
+            str(n): contract["thermal_method_signature"]
+            for n, contract in per_n.items()
+        },
+        "physical_high_level_method_signature": (
+            next(iter(physical_high_by_n.values()))
+            if physical_high_uniform
+            else None
+        ),
+        "physical_thermal_method_signature": (
+            next(iter(physical_thermal_by_n.values()))
+            if physical_thermal_uniform
+            else None
+        ),
+        "physical_high_level_method_signatures_by_n": physical_high_by_n,
+        "physical_thermal_method_signatures_by_n": physical_thermal_by_n,
+        "raw_high_level_method_signatures_by_n": raw_high_by_n,
+        "raw_thermal_method_signatures_by_n": raw_thermal_by_n,
+        "method_signature_uniformity_across_n": {
+            "high_level": raw_high_uniform,
+            "thermal": raw_thermal_uniform,
+        },
+        "physical_method_signature_uniformity_across_n": {
+            "high_level": physical_high_uniform,
+            "thermal": physical_thermal_uniform,
+        },
+        "thermal_protocol_signature": (
+            next(iter(thermal_protocol_by_n.values()))
+            if thermal_protocol_uniform
+            else None
+        ),
+        "thermal_protocol_signatures_by_n": thermal_protocol_by_n,
+        "thermal_protocol_identities_by_n": thermal_protocol_identity_by_n,
+        "thermal_protocol_uniformity_across_n": thermal_protocol_uniform,
+        "reference_profile_signature": (
+            next(iter(reference_profile_by_n.values()))
+            if reference_profile_uniform
+            else None
+        ),
+        "reference_profile_signatures_by_n": reference_profile_by_n,
+        "reference_profile_uniformity_across_n": reference_profile_uniform,
+        "cross_n_comparison_status": cross_n_status,
+        "warnings": warnings,
+    }
+
+
+def _collection_comparability_diagnostic(
+    collection_contract: Optional[Mapping[str, Any]],
+    collection_contract_error: Optional[str],
+    *,
+    has_successful_results: bool,
+) -> Dict[str, Any]:
+    """Build stable flat/structured fields for console and summary renderers."""
+
+    if collection_contract_error:
+        return {
+            "status": "error",
+            "message": collection_contract_error,
+            "cross_n_comparison_status": "invalid_collection_contract",
+            "warnings": [],
+            "error": collection_contract_error,
+            "aggregation_scope": None,
+            "cross_n_energy_combination_performed": False,
+        }
+    if not has_successful_results or collection_contract is None:
+        return {
+            "status": "not_applicable",
+            "message": "No successful Stage-5 results are available for aggregation.",
+            "cross_n_comparison_status": "not_applicable_no_successful_results",
+            "warnings": [],
+            "error": None,
+            "aggregation_scope": None,
+            "cross_n_energy_combination_performed": False,
+        }
+    raw_warnings = collection_contract.get("warnings")
+    warnings = [str(value) for value in raw_warnings] if isinstance(
+        raw_warnings, list
+    ) else []
+    status = "warning" if warnings else "valid"
+    message = "; ".join(warnings) if warnings else (
+        "All successful per-n aggregation contracts are valid."
+    )
+    return {
+        "status": status,
+        "message": message,
+        "cross_n_comparison_status": collection_contract.get(
+            "cross_n_comparison_status"
+        ),
+        "warnings": warnings,
+        "error": None,
+        "aggregation_scope": collection_contract.get("aggregation_scope"),
+        "cross_n_energy_combination_performed": bool(
+            collection_contract.get("cross_n_energy_combination_performed", False)
+        ),
+    }
+
+
+def _annotate_collection_comparability(
+    rows: Sequence[Dict[str, Any]], diagnostic: Mapping[str, Any]
+) -> None:
+    """Expose global comparability without overwriting each calculation status."""
+
+    for row in rows:
+        row["collection_comparability_status"] = diagnostic.get("status")
+        row["collection_comparability_message"] = diagnostic.get("message")
+        row["cross_n_comparison_status"] = diagnostic.get(
+            "cross_n_comparison_status"
+        )
+
+
+def _summary_payload(
+    *,
+    collection_contract: Optional[Mapping[str, Any]],
+    collection_contract_error: Optional[str],
+    collection_comparability: Mapping[str, Any],
+    conformer_results: Sequence[Mapping[str, Any]],
+    sampled_state_minima: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    return {
+        "schema_version": SUMMARY_SCHEMA_VERSION,
+        "collection_contract": (
+            dict(collection_contract) if collection_contract is not None else None
+        ),
+        "collection_contract_error": collection_contract_error,
+        "collection_comparability": dict(collection_comparability),
+        "conformer_results": [dict(row) for row in conformer_results],
+        "sampled_state_minima": [dict(row) for row in sampled_state_minima],
+    }
 
 
 def _numeric(value: Any, label: str, tag: str) -> float:
@@ -2157,7 +2921,9 @@ def main() -> int:
                 )
             )
             row.update(
-                _radical_analysis_fields(job_root, row.get("tag"), args.direction)
+                _safe_radical_analysis_fields(
+                    job_root, row.get("tag"), args.direction
+                )
             )
 
             if row["case_id"] and row["case_id"] in benchmark_rows:
@@ -2183,11 +2949,35 @@ def main() -> int:
 
             table.append(row)
 
+    all_successful = [
+        item
+        for n in sorted(successful_by_n)
+        for item in successful_by_n[n]
+    ]
+    collection_contract_error = None
+    try:
+        collection_contract = (
+            _validated_collection_contract(successful_by_n)
+            if all_successful
+            else None
+        )
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        collection_contract = None
+        collection_contract_error = f"{type(exc).__name__}: {exc}"
+    collection_comparability = _collection_comparability_diagnostic(
+        collection_contract,
+        collection_contract_error,
+        has_successful_results=bool(all_successful),
+    )
+    _annotate_collection_comparability(table, collection_comparability)
+
     header = [
         "n", "conformer", "tag", "case_id", "status", "stale_upstream_reason",
         "stage5_contract_error",
+        "collection_comparability_status", "cross_n_comparison_status",
         "computed_V_vs_Li_electronic", "computed_V_vs_Li_rrho", "computed_V_vs_Li_qrrho",
         "paper_V_vs_Li", "delta_V_electronic", "radical_analysis_status",
+        "radical_analysis_error",
         "radical_classification", "radical_dominant_fragment_id",
         "radical_dominant_fragment_label",
         "radical_dominant_lowdin_spin_fraction",
@@ -2277,16 +3067,6 @@ def main() -> int:
                 for line in row.get("run_log_tail", [])[-12:]:
                     print(f"    {line}")
 
-    all_successful = [item for n in sorted(successful_by_n) for item in successful_by_n[n]]
-    collection_contract_error = None
-    try:
-        collection_contract = (
-            _validated_common_contract(0, all_successful) if all_successful else None
-        )
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        collection_contract = None
-        collection_contract_error = f"{type(exc).__name__}: {exc}"
-
     sampled_state_minima = []
     for n in sorted(args.n_values):
         case_id = _benchmark_case_id(n, args.direction)
@@ -2314,9 +3094,15 @@ def main() -> int:
             )
         sampled_state_minima.append(minimum)
 
+    _annotate_collection_comparability(
+        sampled_state_minima, collection_comparability
+    )
+
     summary_header = [
         "n",
         "status",
+        "collection_comparability_status",
+        "cross_n_comparison_status",
         "successful_conformer_count",
         "expected_conformer_count",
         "computed_V_vs_Li_electronic",
@@ -2342,13 +3128,14 @@ def main() -> int:
         )
 
     if args.output_json:
-        payload = {
-            "collection_contract": collection_contract,
-            "collection_contract_error": collection_contract_error,
-            "conformer_results": table,
-            "sampled_state_minima": sampled_state_minima,
-        }
-        Path(args.output_json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        payload = _summary_payload(
+            collection_contract=collection_contract,
+            collection_contract_error=collection_contract_error,
+            collection_comparability=collection_comparability,
+            conformer_results=table,
+            sampled_state_minima=sampled_state_minima,
+        )
+        _atomic_write_json(Path(args.output_json), payload)
         print(f"\nWrote {args.output_json}", file=sys.stderr)
 
     return 0

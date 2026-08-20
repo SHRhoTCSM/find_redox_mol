@@ -283,6 +283,19 @@ bash result_liec_n_pcm.sh
 Collector는 manifest의 12개 expected row를 기준으로 missing, failed, stale, partial 및
 success를 모두 출력한다. 성공한 conformer 중 reference와 target minimum은 각 charge
 state에서 독립 선택한다. 따라서 전위 조립에 서로 다른 conformer가 사용될 수 있다.
+Missing/failed/stale 계산은 수집 명령의 예외가 아니라 명시적인 row 상태다. 따라서 이런
+row가 있어도 `summary.json`, 두 CSV와 가능한 경우 PNG 생성까지 계속한다.
+
+실행 시작 시 wrapper는 기존 결과 중 정확히 다음 네 경로만 확인한다.
+
+- `summary.json`
+- `summary_stage_status.csv`
+- `summary_sampled_minima.csv`
+- `summary_stage_status.png`
+
+존재하는 파일은 새 결과로 덮기 전에 project root의
+`.result_history/result_<UTC>_<unique>/`로 함께 이동한다. 네 경로 이외의 계산 artifact는
+archive하지 않는다.
 
 수집되는 주요 항목은 다음과 같다.
 
@@ -303,13 +316,53 @@ overall status, 실패 원인, 위 frequency-recovery audit fields와 electronic
 전위를 한 행에 둔다.
 `summary_sampled_minima.csv`는 n별 독립 reference/target minimum과 선택 tag를 둔다.
 `matplotlib`가 설치된 환경에서는 색상 상태표 `summary_stage_status.png`도 생성하며,
-plot dependency 문제는 JSON/CSV 수집을 실패시키지 않는다.
+`matplotlib` 패키지 자체가 없으면 PNG만 생략하고 JSON/CSV 결과는 정상 완료한다. 반면
+깨진 설치의 transitive dependency 누락이나 예상하지 못한 rendering 오류는 stale PNG를
+제거한 뒤 nonzero로 전달한다. 이미 원자적으로 기록된 JSON/CSV는 보존된다.
 두 CSV는 direction을 명시하고 reduction-only Table-4 benchmark를 oxidation 결과에
 잘못 결합하지 않는다.
+
+Conformer 에너지는 같은 `n` 안에서만 조합한다. Collector는 Stage 5의 raw high-level 및
+thermal method payload/signature를 검증하고 raw signature를 tag별·n별 provenance로
+보존한다. `level`, geometry/retry step cap, optimizer control처럼 해를 찾는 절차만 나타내는
+필드를 제외한 physical method signature가 같은 `n` 안에서 다르면
+`invalid_successful_result_contract`이며 그 n의 minimum을 만들지 않는다. XC, basis,
+PCM method/dielectric/grid 차이는 이 physical mismatch에 포함된다. 서로 다른 `n` 사이의
+physical method mismatch는 n별 minimum을 무효화하지 않고 comparability warning으로
+남긴다. Cluster size가 다른 에너지는 어느 경우에도 서로 조합하지 않는다.
+
+Unqualified `high_level_method_signature`와 `thermal_method_signature`는 기존 의미대로 raw
+Stage-5 signature가 균일할 때만 그 raw 값을 가지며, raw 값이 retry metadata 때문에
+여럿이면 `null`이다. Retry-normalized signature는 오직
+`physical_high_level_method_signature`/`physical_thermal_method_signature`와 그 per-n
+mapping에 둔다.
+
+Thermochemistry 조합은 전자구조 method만 같다고 충분하지 않다. Collector는 실제 Stage 5
+payload와 embedded reference profile을 교차 검증하여 `thermal_model`, temperature,
+pressure, frequency scale, qRRHO 설정, Hessian mode/policy ID, center-gradient/Hessian
+antisymmetry gate 및 numerical/backend-component Hessian 허용 정책을 canonical
+`thermal_protocol_signature`로 만든다. 같은 `n`의 protocol mismatch는 hard failure다.
+서로 다른 `n`의 qRRHO/profile 또는 Hessian protocol 차이는
+`thermal_protocol_signatures_by_n`과 `thermal_protocol_uniformity_across_n=false`로
+경고한다. 공통 calibration, temperature/pressure, phase 및 전극 방정식/값 차이는 계속
+collection contract error다.
+
+Top-level `collection_comparability`가 이 판정의 authoritative record이며 status/message와
+`cross_n_comparison_status`를 conformer/minimum row에도 반복한다. Renderer는 이를 두
+CSV의 열과 PNG title banner에 표시하고, 반복된 row 값이 top-level record와 다르면
+fail-closed한다.
+
+Collector가 새로 쓰는 `summary.json` envelope는 integer `schema_version: 2`다. Renderer는
+v2에서 `collection_comparability`와 row annotation 계약을 필수 검증한다. Schema key가
+없는 기존 파일만 unversioned legacy mode로 읽으며, `"2"`, `true`, 다른 정수 또는 알 수
+없는 schema는 CSV/PNG를 쓰기 전에 거부한다.
 
 Active frequency-recovery pointer가 선택한 Stage 4와 canonical Stage 4가 동시에 있어도
 radical JSON은 선택된 Stage 4 tree에 결합해서 읽는다. 따라서 stale canonical radical
 artifact가 있다고 해서 중복 artifact 오류를 내거나 잘못된 assignment를 섞지 않는다.
+선택된 radical JSON의 schema, stage, tag 또는 direction 계약이 잘못되면 전체 collector를
+중단하지 않고 해당 row를 `radical_analysis_status=invalid_artifact`로 표시하며
+`radical_analysis_error`를 CSV/PNG failure diagnostic에 보존한다.
 
 `benchmark_cases.csv`의 C-PCM 값과 현재 IEF-PCM direct-solution 결과는 모델과
 thermodynamic cycle이 완전히 같지 않다. 차이는 sensitivity 지표이며 strict numerical
@@ -337,6 +390,8 @@ runs/liec_n_pcm/
   summary_stage_status.csv           # conformer별 Stage 상태와 계산값
   summary_sampled_minima.csv         # n별 독립 state minimum
   summary_stage_status.png           # matplotlib가 있을 때 생성
+  .result_history/
+    result_<UTC>_<unique>/            # 직전 네 summary artifact 중 존재한 파일
 ```
 
 실제 active path는 authenticated pointer를 따른다. Fixed canonical path에 오래된 JSON이

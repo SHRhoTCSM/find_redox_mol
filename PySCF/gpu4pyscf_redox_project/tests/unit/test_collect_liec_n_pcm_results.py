@@ -10,6 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 import collect_liec_n_pcm_results as collect  # noqa: E402
+import redox_reference as reference  # noqa: E402
 
 
 def test_liec_table4_benchmark_is_reduction_only() -> None:
@@ -44,6 +45,57 @@ def test_load_benchmark_rows_reports_missing_row_id_header(tmp_path: Path) -> No
         assert "must contain a row_id column" in str(exc)
     else:
         raise AssertionError("Missing row_id header was not rejected")
+
+
+def test_atomic_write_json_creates_parent_and_publishes_complete_payload(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "nested" / "summary.json"
+
+    collect._atomic_write_json(target, {"status": "complete", "rows": [1, 2]})
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "status": "complete",
+        "rows": [1, 2],
+    }
+    assert not list(target.parent.glob(f".{target.name}.*.tmp"))
+
+
+def test_atomic_write_json_replace_failure_preserves_previous_summary(
+    tmp_path: Path, monkeypatch
+) -> None:
+    target = tmp_path / "summary.json"
+    target.write_text('{"status":"previous"}\n', encoding="utf-8")
+
+    def fail_replace(source, destination) -> None:
+        raise OSError(f"simulated replace failure: {source} -> {destination}")
+
+    monkeypatch.setattr(collect.os, "replace", fail_replace)
+    try:
+        collect._atomic_write_json(target, {"status": "new"})
+    except OSError as exc:
+        assert "simulated replace failure" in str(exc)
+    else:
+        raise AssertionError("replace failure did not propagate")
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "status": "previous"
+    }
+    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
+
+
+def test_summary_payload_declares_schema_v2() -> None:
+    payload = collect._summary_payload(
+        collection_contract=None,
+        collection_contract_error=None,
+        collection_comparability={"status": "not_applicable"},
+        conformer_results=[{"tag": "case"}],
+        sampled_state_minima=[{"n": 1}],
+    )
+
+    assert payload["schema_version"] == 2
+    assert type(payload["schema_version"]) is int
+    assert payload["conformer_results"] == [{"tag": "case"}]
 
 
 def _write_result(path: Path, tag: str) -> None:
@@ -624,37 +676,599 @@ def test_manifest_join_keeps_a_missing_conformer_visible(tmp_path: Path) -> None
     assert joined["LiEC3_conf03"] is not None
 
 
-def _successful_result(tag: str, reference: float, target: float) -> dict:
+def _successful_result(
+    tag: str,
+    reference_energy: float,
+    target_energy: float,
+    *,
+    direction: str = "reduction",
+    thermal_model: str = "both",
+) -> dict:
+    high_level_method = {
+        "method_schema_version": 5,
+        "level": "final",
+        "xc": "wb97x-d3bj",
+        "basis": "def2-tzvpd",
+        "conv_tol": 1.0e-8,
+        "max_cycle": 50,
+        "solvent_model": "pcm",
+        "phase": "implicit_solution",
+        "pcm_method": "IEF-PCM",
+        "pcm_eps": 18.5,
+        "pcm_lebedev_order": 29,
+    }
+    thermal_method = {
+        **high_level_method,
+        "level": "geometry",
+        "basis": "def2-svpd",
+        "max_geometry_steps": 200,
+    }
+    thermal_qrrho = {
+        "variant": "orca6_grimme_entropy_interpolation",
+        "reference_frequency_cm1": 100.0,
+        "alpha": 4.0,
+        "numerical_frequency_cutoff_cm1": 1.0,
+        "frequency_scale_factor": 1.0,
+        "rotor_inertia": "state_isotropic_trace_principal_moments_over_3",
+        "source_status": "project_qrrho",
+        "source_citation": "fixture",
+        "source_locator": "fixture",
+    }
+    reference_profile = reference.validate_reference_profile({
+        "schema_version": "redox-reference-electrode-profile-v1",
+        "profile_id": "fixture-profile",
+        "calibration_mode": "absolute_reference_electrode_potential",
+        "electron_count": 1,
+        "reference_electrode": {
+            "label": "Li+/Li",
+            "absolute_potential_V": 1.4,
+            "potential_zero": "electron_at_rest_in_vacuum",
+        },
+        "applicability": {
+            "temperature_K": 298.15,
+            "pressure_Pa": 101325.0,
+            "phase": "implicit_solution",
+            "solvent_models": ["pcm"],
+            "solvent_identity": "ethylene carbonate",
+            "electrolyte_context": "Li+(EC)n fixture",
+            "pcm_method": "IEF-PCM",
+            "pcm_eps": 18.5,
+            "pcm_lebedev_order": 29,
+            "cavity_definition": "PySCF PCM default cavity fixture",
+            "standard_state": "1_mol_L",
+        },
+        "thermal_qrrho": thermal_qrrho,
+        "provenance": {
+            "citation": "unit-test fixture",
+            "locator": "tests/unit/test_collect_liec_n_pcm_results.py",
+            "value_origin": "synthetic regression fixture",
+        },
+    })
+    state_gibbs_components = {
+        "rrho": {
+            "reference_gibbs_hartree": reference_energy + 0.01,
+            "target_gibbs_hartree": target_energy + 0.01,
+        },
+        "qrrho": {
+            "reference_gibbs_hartree": reference_energy + 0.02,
+            "target_gibbs_hartree": target_energy + 0.02,
+        },
+    }
+    requested_models = (
+        ("rrho", "qrrho") if thermal_model == "both" else (thermal_model,)
+    )
+    state_gibbs_components = {
+        model: state_gibbs_components[model] for model in requested_models
+    }
+    reaction_delta_g_eV_by_model = {
+        model: (
+            values["target_gibbs_hartree"]
+            - values["reference_gibbs_hartree"]
+        )
+        * collect.HARTREE_TO_EV
+        for model, values in state_gibbs_components.items()
+    }
+    calibration = reference.calibrate_reaction_delta_g(
+        reaction_delta_g_eV_by_model,
+        direction=direction,
+        profile=reference_profile,
+    )
+    electrode_potentials = dict(calibration["electrode_potential_V_by_model"])
     return {
         "tag": tag,
         "status": "success",
-        "direction": "reduction",
+        "direction": direction,
         "reaction_definition": "target_minus_reference",
         "temperature_K": 298.15,
+        "pressure_Pa": 101325.0,
         "thermal_phase": "pcm",
+        "thermal_model": thermal_model,
+        "frequency_scale_factor": 1.0,
+        "max_center_gradient_au": 3.0e-4,
+        "max_hessian_antisymmetry": 1.0e-5,
+        "thermal_qrrho": thermal_qrrho,
+        "hessian_mode": "mf_hessian_backend_component_fd_allowed",
+        "hessian_policy_id": "bench_mf_hessian_internal_component_fd_v3",
+        "project_numerical_hessian_allowed": False,
+        "backend_internal_component_finite_difference_allowed": True,
+        "fragmented_target_override_used": False,
         "phase": "implicit_solution",
-        "high_level_method_signature": "high",
-        "thermal_method_signature": "thermal",
-        "reference_profile_signature": "profile",
-        "high_level_reference_energy_hartree": reference,
-        "high_level_target_energy_hartree": target,
-        "state_gibbs_components": {
-            "rrho": {
-                "reference_gibbs_hartree": reference + 0.01,
-                "target_gibbs_hartree": target + 0.01,
-            },
-            "qrrho": {
-                "reference_gibbs_hartree": reference + 0.02,
-                "target_gibbs_hartree": target + 0.02,
-            },
-        },
-        "reference_electrode_calibration": {
-            "equation_id": "test",
-            "direction_multiplier": -1.0,
-            "electron_count": 1,
-            "absolute_reference_potential_V": 1.4,
-        },
+        "high_level_method": high_level_method,
+        "high_level_method_signature": collect._method_payload_signature(
+            high_level_method
+        ),
+        "thermal_method": thermal_method,
+        "thermal_method_signature": collect._method_payload_signature(
+            thermal_method
+        ),
+        "reference_profile": reference_profile,
+        "reference_profile_signature": collect._method_payload_signature(
+            reference_profile
+        ),
+        "high_level_reference_energy_hartree": reference_energy,
+        "high_level_target_energy_hartree": target_energy,
+        "reaction_delta_g_eV_by_model": reaction_delta_g_eV_by_model,
+        "state_gibbs_components": state_gibbs_components,
+        "reference_electrode_calibration": calibration,
+        "electrode_potential_V_by_model": electrode_potentials,
+        "electrode_potential_V": (
+            electrode_potentials[requested_models[0]]
+            if len(requested_models) == 1
+            else None
+        ),
+        "electrode_potential_scalar_model": (
+            requested_models[0] if len(requested_models) == 1 else None
+        ),
     }
+
+
+def _resign_reference_profile(data: dict) -> None:
+    data["reference_profile_signature"] = collect._method_payload_signature(
+        data["reference_profile"]
+    )
+
+
+def _refresh_reference_calibration(data: dict) -> None:
+    reaction_values = {
+        model: (
+            values["target_gibbs_hartree"]
+            - values["reference_gibbs_hartree"]
+        )
+        * collect.HARTREE_TO_EV
+        for model, values in data["state_gibbs_components"].items()
+    }
+    calibration = reference.calibrate_reaction_delta_g(
+        reaction_values,
+        direction=data["direction"],
+        profile=data["reference_profile"],
+    )
+    potentials = dict(calibration["electrode_potential_V_by_model"])
+    data["reaction_delta_g_eV_by_model"] = reaction_values
+    data["reference_electrode_calibration"] = calibration
+    data["electrode_potential_V_by_model"] = potentials
+    if data["thermal_model"] == "both":
+        data["electrode_potential_V"] = None
+        data["electrode_potential_scalar_model"] = None
+    else:
+        data["electrode_potential_V"] = potentials[data["thermal_model"]]
+        data["electrode_potential_scalar_model"] = data["thermal_model"]
+
+
+def test_successful_result_matches_stage5_reference_and_calibration_vocabulary() -> None:
+    reduction = _successful_result("LiEC1_conf01", -10.0, -10.1)
+    oxidation = _successful_result(
+        "LiEC1_conf02",
+        -10.0,
+        -9.9,
+        direction="oxidation",
+        thermal_model="rrho",
+    )
+
+    profile = reduction["reference_profile"]
+    assert profile["schema_version"] == "redox-reference-electrode-profile-v1"
+    assert profile["calibration_mode"] == (
+        "absolute_reference_electrode_potential"
+    )
+    assert profile["reference_electrode"]["potential_zero"] == (
+        "electron_at_rest_in_vacuum"
+    )
+    assert reduction["reference_profile_signature"] == (
+        reference.reference_profile_signature(profile)
+    )
+    assert reduction["reference_electrode_calibration"]["equation_id"] == (
+        "target_minus_reference_delta_g_to_vs_reference_v1"
+    )
+    assert reduction["reference_electrode_calibration"][
+        "direction_multiplier"
+    ] == -1.0
+    assert oxidation["reference_electrode_calibration"][
+        "direction_multiplier"
+    ] == 1.0
+    assert collect._calibration_contract(oxidation)["direction_multiplier"] == 1.0
+
+
+def test_calibration_contract_rejects_single_field_producer_redundancy_tamper() -> None:
+    mutations = (
+        ("equation_id", "tampered-equation"),
+        ("reaction_definition", "reference_minus_target"),
+        ("direction", "oxidation"),
+        ("direction_multiplier", 1.0),
+        ("electron_count", 2),
+        ("reference_profile_id", "tampered-profile"),
+        ("reference_electrode_label", "SHE"),
+        ("absolute_reference_potential_V", 1.5),
+        ("potential_zero", "tampered_zero"),
+    )
+
+    for field, replacement in mutations:
+        data = _successful_result(f"tampered-{field}", -10.0, -10.1)
+        data["reference_electrode_calibration"][field] = replacement
+        try:
+            collect._calibration_contract(data)
+        except ValueError as exc:
+            assert field in str(exc)
+        else:
+            raise AssertionError(
+                f"single-field calibration tamper was accepted: {field}"
+            )
+
+
+def test_calibration_contract_rejects_single_field_thermal_provenance_tamper() -> None:
+    mutations = (
+        (("reference_profile_signature",), "0" * 64, "reference_profile_signature"),
+        (("thermal_qrrho", "reference_frequency_cm1"), 50.0, "thermal_qrrho"),
+        (("temperature_K",), 310.0, "temperature_K"),
+        (("pressure_Pa",), 90000.0, "pressure_Pa"),
+        (("frequency_scale_factor",), 0.99, "frequency_scale_factor"),
+        (
+            ("project_numerical_hessian_allowed",),
+            True,
+            "project_numerical_hessian_allowed",
+        ),
+        (
+            ("backend_internal_component_finite_difference_allowed",),
+            False,
+            "backend_internal_component_finite_difference_allowed",
+        ),
+    )
+
+    for path, replacement, expected_field in mutations:
+        data = _successful_result(
+            f"tampered-{expected_field}", -10.0, -10.1
+        )
+        target = data
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = replacement
+        try:
+            collect._calibration_contract(data)
+        except ValueError as exc:
+            assert expected_field in str(exc)
+        else:
+            raise AssertionError(
+                f"single-field thermal provenance tamper was accepted: {path}"
+            )
+
+
+def test_collection_contract_reports_cross_n_method_signatures_without_combining() -> None:
+    n1 = _successful_result("LiEC1_conf01", -10.0, -10.1)
+    n2 = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    n2["high_level_method"]["basis"] = "def2-qzvpd"
+    n2["thermal_method"]["basis"] = "def2-tzvpd"
+    n2["high_level_method_signature"] = collect._method_payload_signature(
+        n2["high_level_method"]
+    )
+    n2["thermal_method_signature"] = collect._method_payload_signature(
+        n2["thermal_method"]
+    )
+
+    contract = collect._validated_collection_contract(
+        {1: [("LiEC1_conf01", n1)], 2: [("LiEC2_conf01", n2)]}
+    )
+
+    assert contract["aggregation_scope"] == (
+        "independent_state_minima_within_each_n_only"
+    )
+    assert contract["cross_n_energy_combination_performed"] is False
+    assert contract["high_level_method_signature"] is None
+    assert contract["thermal_method_signature"] is None
+    assert contract["high_level_method_signatures_by_n"]["1"] != contract[
+        "high_level_method_signatures_by_n"
+    ]["2"]
+    assert contract["thermal_method_signatures_by_n"]["1"] != contract[
+        "thermal_method_signatures_by_n"
+    ]["2"]
+    assert contract["raw_high_level_method_signatures_by_n"] == {
+        "1": [n1["high_level_method_signature"]],
+        "2": [n2["high_level_method_signature"]],
+    }
+    assert contract["raw_thermal_method_signatures_by_n"] == {
+        "1": [n1["thermal_method_signature"]],
+        "2": [n2["thermal_method_signature"]],
+    }
+    assert contract["cross_n_comparison_status"] == (
+        "physical_method_mismatch_reported_no_cross_n_energy_combination"
+    )
+    assert contract["warnings"]
+
+
+def test_collection_contract_ignores_cross_n_retry_only_signature_difference() -> None:
+    n1 = _successful_result("LiEC1_conf01", -10.0, -10.1)
+    n2 = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    n2["thermal_method"]["max_geometry_steps"] = 600
+    n2["thermal_method"]["protocol_initial_maxsteps"] = 200
+    n2["thermal_method_signature"] = collect._method_payload_signature(
+        n2["thermal_method"]
+    )
+
+    contract = collect._validated_collection_contract(
+        {1: [(n1["tag"], n1)], 2: [(n2["tag"], n2)]}
+    )
+
+    assert contract["cross_n_comparison_status"] == (
+        "same_physical_methods_and_thermal_protocol"
+    )
+    assert contract["warnings"] == []
+    assert contract["thermal_method_signature"] is None
+    assert contract["physical_thermal_method_signature"] is not None
+    assert contract["thermal_method_signatures_by_n"] == {
+        "1": n1["thermal_method_signature"],
+        "2": n2["thermal_method_signature"],
+    }
+    assert contract["raw_thermal_method_signatures_by_n"] == {
+        "1": [n1["thermal_method_signature"]],
+        "2": [n2["thermal_method_signature"]],
+    }
+
+
+def test_same_n_contract_rejects_thermal_protocol_mismatch() -> None:
+    first = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    second = _successful_result("LiEC2_conf02", -20.2, -20.3)
+    second["thermal_model"] = "rrho"
+
+    try:
+        collect._validated_common_contract(
+            2, [(first["tag"], first), (second["tag"], second)]
+        )
+    except ValueError as exc:
+        assert "thermal_protocol_signature" in str(exc)
+    else:
+        raise AssertionError("same-n thermal protocol mismatch was accepted")
+
+
+def test_cross_n_qrrho_profile_difference_is_comparability_warning() -> None:
+    n1 = _successful_result("LiEC1_conf01", -10.0, -10.1)
+    n2 = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    changed_qrrho = dict(n2["thermal_qrrho"])
+    changed_qrrho["reference_frequency_cm1"] = 50.0
+    changed_qrrho["source_status"] = "project_sensitivity"
+    n2["thermal_qrrho"] = changed_qrrho
+    n2["reference_profile"]["thermal_qrrho"] = changed_qrrho
+    n2["reference_profile"]["profile_id"] = "fixture-profile-qrrho-50"
+    _resign_reference_profile(n2)
+    _refresh_reference_calibration(n2)
+
+    contract = collect._validated_collection_contract(
+        {1: [(n1["tag"], n1)], 2: [(n2["tag"], n2)]}
+    )
+
+    assert contract["cross_n_comparison_status"] == (
+        "thermal_protocol_mismatch_reported_no_cross_n_energy_combination"
+    )
+    assert contract["thermal_protocol_uniformity_across_n"] is False
+    assert contract["thermal_protocol_signatures_by_n"]["1"] != contract[
+        "thermal_protocol_signatures_by_n"
+    ]["2"]
+    assert contract["reference_profile_signature"] is None
+    assert contract["reference_profile_signatures_by_n"] == {
+        "1": n1["reference_profile_signature"],
+        "2": n2["reference_profile_signature"],
+    }
+    assert contract["calibration_profile_signature"] is not None
+    assert len(contract["warnings"]) == 1
+    assert "thermal protocol signatures differ" in contract["warnings"][0]
+
+
+def test_thermal_protocol_signature_binds_stage5_policy_fields() -> None:
+    base = _successful_result("LiEC3_conf01", -30.0, -30.1)
+    base_signature = collect._calibration_contract(base)[
+        "thermal_protocol_signature"
+    ]
+    variants = []
+
+    thermal_model = json.loads(json.dumps(base))
+    thermal_model["thermal_model"] = "rrho"
+    variants.append(thermal_model)
+
+    hessian_policy = json.loads(json.dumps(base))
+    hessian_policy["hessian_policy_id"] = "different-hessian-policy"
+    variants.append(hessian_policy)
+
+    pressure = json.loads(json.dumps(base))
+    pressure["pressure_Pa"] = 90000.0
+    pressure["reference_profile"]["applicability"]["pressure_Pa"] = 90000.0
+    _resign_reference_profile(pressure)
+    variants.append(pressure)
+
+    frequency_scale = json.loads(json.dumps(base))
+    frequency_scale["frequency_scale_factor"] = 0.99
+    frequency_scale["thermal_qrrho"]["frequency_scale_factor"] = 0.99
+    frequency_scale["reference_profile"]["thermal_qrrho"][
+        "frequency_scale_factor"
+    ] = 0.99
+    _resign_reference_profile(frequency_scale)
+    variants.append(frequency_scale)
+
+    qrrho = json.loads(json.dumps(base))
+    qrrho["thermal_qrrho"]["reference_frequency_cm1"] = 150.0
+    qrrho["reference_profile"]["thermal_qrrho"][
+        "reference_frequency_cm1"
+    ] = 150.0
+    _resign_reference_profile(qrrho)
+    variants.append(qrrho)
+
+    hessian_gate = json.loads(json.dumps(base))
+    hessian_gate["max_hessian_antisymmetry"] = 2.0e-5
+    variants.append(hessian_gate)
+
+    for variant in variants:
+        assert collect._calibration_contract(variant)[
+            "thermal_protocol_signature"
+        ] != base_signature
+
+
+def test_collection_contract_still_rejects_cross_n_calibration_mismatch() -> None:
+    n1 = _successful_result("LiEC1_conf01", -10.0, -10.1)
+    n2 = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    n2["reference_profile"]["profile_id"] = "fixture-profile-1.5V"
+    n2["reference_profile"]["reference_electrode"][
+        "absolute_potential_V"
+    ] = 1.5
+    _resign_reference_profile(n2)
+    _refresh_reference_calibration(n2)
+
+    try:
+        collect._validated_collection_contract(
+            {1: [("LiEC1_conf01", n1)], 2: [("LiEC2_conf01", n2)]}
+        )
+    except ValueError as exc:
+        assert "different calibration/thermal contracts" in str(exc)
+        assert "absolute_reference_potential_V" in str(exc)
+    else:
+        raise AssertionError("cross-n calibration mismatch was accepted")
+
+
+def test_collection_contract_still_rejects_cross_n_temperature_and_pressure() -> None:
+    for key, replacement in (("temperature_K", 310.0), ("pressure_Pa", 90000.0)):
+        n1 = _successful_result("LiEC1_conf01", -10.0, -10.1)
+        n2 = _successful_result("LiEC2_conf01", -20.0, -20.1)
+        n2[key] = replacement
+        n2["reference_profile"]["applicability"][key] = replacement
+        _resign_reference_profile(n2)
+        try:
+            collect._validated_collection_contract(
+                {1: [(n1["tag"], n1)], 2: [(n2["tag"], n2)]}
+            )
+        except ValueError as exc:
+            assert key in str(exc)
+        else:
+            raise AssertionError(f"cross-n {key} mismatch was accepted")
+
+
+def test_per_n_minimum_contract_still_rejects_physical_method_mismatch() -> None:
+    first = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    second = _successful_result("LiEC2_conf02", -20.2, -20.3)
+    second["thermal_method"]["basis"] = "different-basis"
+    second["thermal_method_signature"] = collect._method_payload_signature(
+        second["thermal_method"]
+    )
+
+    try:
+        collect._validated_common_contract(
+            2, [("LiEC2_conf01", first), ("LiEC2_conf02", second)]
+        )
+    except ValueError as exc:
+        assert "Cannot combine n=2 conformers" in str(exc)
+        assert "physical_thermal_method_signature" in str(exc)
+    else:
+        raise AssertionError("within-n method mismatch was accepted")
+
+
+def test_per_n_contract_allows_retry_only_method_metadata_mismatch() -> None:
+    first = _successful_result("LiEC2_conf01", -20.0, -20.1)
+    second = _successful_result("LiEC2_conf02", -20.2, -20.3)
+    second["high_level_method"].update(
+        {"level": "recovered-final", "max_cycle": 250, "retry_generation_id": "r2"}
+    )
+    second["thermal_method"].update(
+        {
+            "max_geometry_steps": 600,
+            "protocol_initial_maxsteps": 200,
+            "optimizer_trust": 0.05,
+        }
+    )
+    second["high_level_method_signature"] = collect._method_payload_signature(
+        second["high_level_method"]
+    )
+    second["thermal_method_signature"] = collect._method_payload_signature(
+        second["thermal_method"]
+    )
+
+    contract = collect._validated_common_contract(
+        2, [(first["tag"], first), (second["tag"], second)]
+    )
+
+    assert contract["raw_method_signatures_uniform_within_n"] == {
+        "high_level": False,
+        "thermal": False,
+    }
+    assert contract["high_level_method_signature"] is None
+    assert contract["thermal_method_signature"] is None
+    assert contract["physical_high_level_method_signature"] == collect._method_payload_signature(
+        collect._physical_method_payload(first["high_level_method"])
+    )
+    assert contract["physical_thermal_method_signature"] == collect._method_payload_signature(
+        collect._physical_method_payload(first["thermal_method"])
+    )
+    assert set(contract["raw_method_signatures_by_tag"]) == {
+        "LiEC2_conf01",
+        "LiEC2_conf02",
+    }
+
+
+def test_per_n_contract_rejects_xc_basis_and_pcm_mismatches() -> None:
+    mutations = (
+        ("high_level_method", "xc", "pbe0"),
+        ("thermal_method", "basis", "def2-qzvpd"),
+        ("thermal_method", "pcm_eps", 37.0),
+    )
+    for method_key, setting, replacement in mutations:
+        first = _successful_result("LiEC3_conf01", -30.0, -30.1)
+        second = _successful_result("LiEC3_conf02", -30.2, -30.3)
+        second[method_key][setting] = replacement
+        signature_key = (
+            "high_level_method_signature"
+            if method_key == "high_level_method"
+            else "thermal_method_signature"
+        )
+        second[signature_key] = collect._method_payload_signature(second[method_key])
+        try:
+            collect._validated_common_contract(
+                3, [(first["tag"], first), (second["tag"], second)]
+            )
+        except ValueError as exc:
+            assert "physical_" in str(exc)
+        else:
+            raise AssertionError(
+                f"within-n physical mismatch {method_key}.{setting} was accepted"
+            )
+
+
+def test_collection_comparability_fields_are_flattened_for_renderers() -> None:
+    contract = {
+        "warnings": ["different physical methods across n"],
+        "cross_n_comparison_status": (
+            "physical_method_mismatch_reported_no_cross_n_energy_combination"
+        ),
+        "aggregation_scope": "within_n_only",
+        "cross_n_energy_combination_performed": False,
+    }
+    diagnostic = collect._collection_comparability_diagnostic(
+        contract, None, has_successful_results=True
+    )
+    rows = [{"status": "success"}]
+
+    collect._annotate_collection_comparability(rows, diagnostic)
+
+    assert diagnostic["status"] == "warning"
+    assert rows[0]["status"] == "success"
+    assert rows[0]["collection_comparability_status"] == "warning"
+    assert rows[0]["collection_comparability_message"] == (
+        "different physical methods across n"
+    )
+    assert rows[0]["cross_n_comparison_status"] == (
+        "physical_method_mismatch_reported_no_cross_n_energy_combination"
+    )
 
 
 def test_stage5_row_observables_rejects_corrupt_success_fail_soft() -> None:
@@ -731,8 +1345,9 @@ def test_sampled_state_minima_selects_charge_states_independently() -> None:
 
 
 def test_sampled_state_minima_accepts_single_thermal_model() -> None:
-    data = _successful_result("conf01", -10.0, -10.1)
-    del data["state_gibbs_components"]["qrrho"]
+    data = _successful_result(
+        "conf01", -10.0, -10.1, thermal_model="rrho"
+    )
     summary = collect._sampled_state_minima(1, [("conf01", data)], 1, None)
 
     assert "rrho" in summary["models"]
@@ -1301,6 +1916,41 @@ def test_rejects_wrong_radical_artifact_schema_and_stage(tmp_path: Path) -> None
         assert "Unexpected radical-analysis stage" in str(exc)
     else:
         raise AssertionError("Wrong radical artifact stage must be rejected")
+
+
+def test_safe_radical_analysis_isolates_contract_error_to_one_row(
+    tmp_path: Path,
+) -> None:
+    tag = "invalid_radical"
+    job_root = tmp_path / tag
+    radical_path = (
+        job_root
+        / "results_stage4"
+        / "reduction"
+        / "radical_analysis"
+        / "json"
+        / f"{tag}.radical_analysis.json"
+    )
+    radical_path.parent.mkdir(parents=True)
+    radical_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "stage": "radical_fragment_analysis",
+                "tag": tag,
+                "status": "success",
+                "direction": "reduction",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fields = collect._safe_radical_analysis_fields(job_root, tag, "reduction")
+
+    assert fields["radical_analysis_status"] == "invalid_artifact"
+    assert fields["radical_analysis_error"].startswith("ValueError:")
+    assert "schema_version" in fields["radical_analysis_error"]
+    assert fields["radical_analysis_json"] is None
 
 
 def test_stage5_upstream_validation_rejects_changed_or_failed_stage4(

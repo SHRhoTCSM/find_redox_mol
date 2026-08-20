@@ -281,10 +281,37 @@ bash result_liec_n_pcm.sh
 이 명령은 `summary.json`, conformer별 Stage 1/2/3/4/5 상태와 전위를 담은
 `summary_stage_status.csv`, n별 독립 reference/target minimum을 담은
 `summary_sampled_minima.csv`를 쓴다. `matplotlib`가 있으면 같은 상태표를
-`summary_stage_status.png`로도 만든다. PNG dependency가 없거나 rendering이 실패해도
-JSON/CSV 수집은 보존한다. Stage 3은 optional/nonblocking이므로 상태는 표시하지만 전체
-success 판정에는 넣지 않는다. 각 CSV에는 `direction`을 기록하며, LiEC Table-4 비교는
-원 논문의 reduction observable에만 적용하고 oxidation에서는 명시적으로 비워 둔다.
+`summary_stage_status.png`로도 만든다. 계산 실패는 collector 자체의 실패가 아니라 row
+상태이므로 missing/failed/stale conformer가 있어도 JSON, 두 CSV 및 가능한 경우 PNG를
+끝까지 생성한다. `matplotlib` 패키지 자체가 없을 때만 PNG를 건너뛰고 정상 종료한다.
+깨진 matplotlib 설치, transitive dependency 누락 또는 그 밖의 예상하지 못한 renderer
+오류는 stale PNG를 제거하고 nonzero로 종료한다. 이때 먼저 원자적으로 쓴 JSON/CSV는
+남는다. Stage 3은 optional/nonblocking이므로 상태는 표시하지만 전체 success 판정에는
+넣지 않는다. 각 CSV에는 `direction`을 기록하며, LiEC Table-4 비교는 원 논문의
+reduction observable에만 적용하고 oxidation에서는 명시적으로 비워 둔다.
+
+Wrapper는 새 수집을 시작하기 전에 기존 `summary.json`, `summary_stage_status.csv`,
+`summary_sampled_minima.csv`, `summary_stage_status.png` 중 존재하는 파일만 정확히
+`runs/liec_n_pcm/.result_history/result_<UTC>_<unique>/` 아래로 함께 이동한다. 다른 run
+artifact는 archive 대상이 아니다.
+
+성공 conformer의 에너지는 같은 `n` 안에서만 조합한다. Raw high-level/thermal method
+signature는 provenance로 보존하되, retry budget·optimizer control을 제외한 physical
+method signature가 같은 `n` 안에서 다르면 해당 minimum 계약은 invalid다. 서로 다른
+`n`의 physical method가 다르면 n-series comparability warning을 기록할 뿐이다. Stage 5의
+`thermal_model`, pressure/frequency scale, profile-bound qRRHO 설정과 Hessian policy/gate도
+별도 `thermal_protocol_signature`로 묶는다. 이 protocol은 같은 `n` 안에서 hard gate이고
+서로 다른 `n` 사이에서는 per-n signature와 uniformity warning으로 보고한다. 서로 다른
+cluster size의 에너지는 어느 경우에도 합치거나 빼지 않는다. 기존 unqualified
+`high_level_method_signature`/`thermal_method_signature`는 raw signature가 균일할 때만
+그 raw 값을 유지하며, retry-normalized identity는 `physical_*` key에만 기록한다. 이
+상태는 `collection_comparability`와 conformer/minimum CSV 열에, PNG에는 title banner로
+표시된다.
+
+새 `summary.json`은 top-level integer `schema_version: 2`를 쓴다. Renderer는 v2에서
+`collection_comparability`를 필수로 검증하고, schema field가 아예 없는 기존 summary만
+명시적 legacy fallback으로 읽는다. 잘못된 type이나 알 수 없는 version은 출력 파일을
+쓰기 전에 거부한다.
 Generic/LiEC collector는 authenticated active pointer와 immutable Hessian artifact SHA를
 먼저 검증한 뒤 row/CSV에 `frequency_recovery_minimum_validated`,
 `frequency_recovery_exact_hessian_status`,
@@ -293,7 +320,9 @@ Generic/LiEC collector는 authenticated active pointer와 immutable Hessian arti
 Frequency-recovery branch와 canonical artifact가 함께 남아 있을 때 collector는
 authenticated `active_paths.<direction>.json`이 선택한 정확한 Stage 4 결과와 그 하위
 radical artifact만 사용한다. Job 전체 glob에서 같은 tag의 radical JSON을 임의 선택하지
-않는다.
+않는다. 선택된 radical artifact의 schema/tag/direction 계약이 잘못된 경우에는 그
+conformer의 `radical_analysis_status=invalid_artifact`와 `radical_analysis_error`에만
+격리하고 나머지 결과표 생성은 계속한다.
 
 Exact-Hessian recovery pointer는 선택된 Stage 1/2/4/5 path/SHA뿐 아니라 실제 optimizer가
 사용한 immutable Hessian artifact의 path/SHA, calculation-attempt token, 시작/첫

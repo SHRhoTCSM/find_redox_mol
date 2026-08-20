@@ -338,7 +338,24 @@ Collector 회귀는 authenticated frequency-recovery Stage 4와 stale canonical 
 동시에 있을 때 selected radical JSON만 읽는지, Stage 3 실패가 nonblocking 상태로만
 표시되는지, immutable Hessian artifact SHA를 검증한 뒤 frequency-recovery minimum/exact
 status/used fields를 노출하는지, 그리고 conformer/minimum CSV에 stage status·전위·실패
-원인이 보존되는지를 검사한다. Retry coordinator 회귀는 FORCE=0 durable decision의 중첩 `FrozenDict`가
+원인이 보존되는지를 검사한다. 계산 실패 row가 있어도 JSON/두 CSV/optional PNG가
+생성되는지, 기존 네 summary artifact만 `.result_history`로 이동하는지도 wrapper gate다.
+같은 n의 retry-only raw method 차이는 허용하되 XC/basis/PCM physical mismatch는 minimum
+계약을 invalid로 만들고, 서로 다른 n의 physical mismatch는 energy를 섞지 않은 채
+comparability warning으로 CSV/PNG에 표시해야 한다. Raw method alias는 raw-uniform일
+때만 값을 가지며 normalized identity를 unqualified alias에 넣어서는 안 된다. Stage 5의
+thermal model, pressure/frequency scale, profile-bound qRRHO 및 Hessian policy/gate를 묶은
+canonical thermal protocol도 같은 n에서는 hard gate, 서로 다른 n에서는 per-n
+mapping/uniformity warning이어야 한다. Profile의 qRRHO-only 차이는 cross-n hard error로
+오인하면 안 되지만 calibration, temperature/pressure, phase, equation/value 차이는 계속
+거부해야 한다. Collector는 Stage 5 calibration에 반복 기록된 direction/reaction 정의,
+산화·환원 부호, 전자 수, 기준전극 절대전위/profile ID/label/potential zero가 인증된 embedded
+reference profile 및 top-level 값과 정확히 일치하는지도 aggregation 전에 fail-closed로
+검사해야 한다. Malformed radical artifact는 해당
+row의 `invalid_artifact`로 격리되어야 한다. `matplotlib` 자체의 부재만 nonfatal이며 깨진
+설치나 예상하지 못한 renderer 예외는 nonzero여야 한다. Summary producer는 integer
+`schema_version: 2`를 쓰고 renderer는 v2 필수 field를 출력 전에 검증해야 한다. Schema
+field 부재만 legacy fallback이며 잘못된 type/unknown version은 fail-closed다. Retry coordinator 회귀는 FORCE=0 durable decision의 중첩 `FrozenDict`가
 latest job/run summary 경계에서 재귀적으로 plain JSON으로 변환되고 임의 객체는 계속
 fail-closed인지 검사한다.
 
