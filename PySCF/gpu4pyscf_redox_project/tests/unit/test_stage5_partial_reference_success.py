@@ -10,6 +10,17 @@ import stage5_direct_solution_thermochemistry as stage5
 from redox_frequency import ImaginaryFrequencyError
 
 
+def _pcm_method() -> dict[str, object]:
+    return {
+        "xc": "b3lyp",
+        "basis": "test",
+        "solvent_model": "pcm",
+        "pcm_method": "IEF-PCM",
+        "pcm_eps": 33.6,
+        "pcm_lebedev_order": 29,
+    }
+
+
 def _write_json(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -22,7 +33,7 @@ def _reference_state_result(
     geometry_hash: str = "stage1-geometry",
     frequencies: tuple[float, ...] = (31.0, 82.0, 412.0),
 ) -> dict[str, object]:
-    method = {"xc": "b3lyp", "basis": "test", "solvent_model": "pcm"}
+    method = _pcm_method()
     thermal_protocol = {
         "thermal_phase": "pcm",
         "thermal_model": "qrrho",
@@ -58,7 +69,7 @@ def _reference_state_result(
 
 
 def _stage1_payload() -> dict[str, object]:
-    method = {"xc": "b3lyp", "basis": "test", "solvent_model": "pcm"}
+    method = _pcm_method()
     return {
         "schema_version": stage5.SCHEMA_VERSION_V2,
         "stage": "stage1_optimize_reference_q",
@@ -179,7 +190,7 @@ def test_target_imaginary_failure_publishes_reference_partial_success_binding(
 ) -> None:
     tag = "case_conf01"
     output_dir = tmp_path / "stage5"
-    method = {"xc": "b3lyp", "basis": "test", "solvent_model": "pcm"}
+    method = _pcm_method()
     method_signature = stage5.settings_signature(method)
     stage1 = {
         **_stage1_payload(),

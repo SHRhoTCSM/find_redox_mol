@@ -3195,7 +3195,10 @@ def test_shared_exact_reference_proof_replays_in_other_direction(
         )
 
     proof = {"prepared": True, "artifact": {"sha256": "proof-sha"}}
-    endpoint_record = {"endpoint_id": "reference-endpoint"}
+    endpoint_record = {
+        "endpoint_id": "reference-endpoint",
+        "affected_stage": 1,
+    }
     source_safety = {
         "exact_hessian_status": "success",
         "exact_hessian_endpoint_id": "reference-endpoint",
@@ -4403,6 +4406,12 @@ def test_exact_hessian_escalation_routes_state_and_requires_proof(
             return runner.StageOutcome("success", request, {})
 
     monkeypatch.setattr(runner, "StageExecutor", FakeExecutor)
+    # This routing/proof unit test writes deliberately minimal stand-in JSON for
+    # the unaffected stages.  Full common-reference publication now validates
+    # the complete 1 -> 2 -> 4 -> 5 source chain; chain-currentness itself is
+    # covered by the active-path/publication tests, so keep this fixture focused
+    # on exact-Hessian routing and proof propagation.
+    monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: True)
     ledger = runner.FrequencyCorrectionLedger(
         limit=3, used=3, state_path=session_path, session_id=session_id
     )
