@@ -29,6 +29,8 @@ HARTREE2EV = 27.211386245988
 GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION = 2
 GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION = 2
 EXACT_INITIAL_HESSIAN_POLICY_VERSION = "exact-initial-hessian-v1"
+LINKED_INITIAL_HESSIAN_MODE = "linked_stage5_exact_hessian"
+LINKED_INITIAL_HESSIAN_POLICY_VERSION = "linked-exact-initial-hessian-v1"
 
 # EC SMD descriptors: [n, n25, alpha, beta, gamma, epsilon, phi, psi]
 EC_SMD_DESCRIPTORS = [1.415, 1.415, 0.0, 0.735, 20.2, 18.5, 0.0, 0.0]
@@ -828,6 +830,274 @@ def _prepare_exact_initial_hessian(
     return hessian, preparation_provenance
 
 
+def _prepare_linked_initial_hessian(
+    mf: Any,
+    *,
+    artifact_path: os.PathLike[str] | str,
+    context: Mapping[str, Any],
+    source: Mapping[str, Any],
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Load and authenticate the exact Hessian from a Stage-5 diagnostic.
+
+    Unlike :func:`_prepare_exact_initial_hessian`, this path deliberately runs
+    neither SCF nor a Hessian kernel.  Stage 5 already evaluated the exact
+    same-method Hessian at the supplied center geometry.  The first optimizer
+    SCF is instead hard-gated against Stage 5's center energy below.
+    """
+
+    required_context = {
+        "stage",
+        "tag",
+        "state_label",
+        "state",
+        "method_signature",
+        "starting_geometry_sha256",
+        "calculation_attempt_identity",
+        "calculation_attempt_token",
+        "frequency_recovery",
+    }
+    missing_context = sorted(required_context - set(context))
+    if missing_context:
+        raise ValueError(
+            "Linked initial Hessian provenance is missing: "
+            + ", ".join(missing_context)
+        )
+    required_source = {
+        "source",
+        "diagnostic_json_path",
+        "diagnostic_json_sha256",
+        "diagnostic_npz_path",
+        "diagnostic_npz_sha256",
+        "seed_xyz_path",
+        "seed_xyz_sha256",
+        "center_geometry_sha256",
+        "center_electronic_energy_hartree",
+        "selected_sign",
+    }
+    missing_source = sorted(required_source - set(source))
+    if missing_source:
+        raise ValueError(
+            "Linked Stage-5 Hessian source is missing: "
+            + ", ".join(missing_source)
+        )
+    if (
+        source.get("source") != "stage5_linked_exact_hessian"
+        or source.get("selected_sign") != "center"
+    ):
+        raise RuntimeError("Linked initial Hessian requires an authenticated center seed.")
+
+    runtime_geometry_sha256, runtime_elements, runtime_coordinates = (
+        _runtime_geometry_identity(mf.mol)
+    )
+    if (
+        str(context["starting_geometry_sha256"]) != runtime_geometry_sha256
+        or str(source["center_geometry_sha256"]) != runtime_geometry_sha256
+    ):
+        raise RuntimeError("Linked initial Hessian starting-geometry hash mismatch.")
+
+    state = context.get("state")
+    if not isinstance(state, Mapping):
+        raise ValueError("Linked initial Hessian state provenance must be an object.")
+    runtime_charge = int(getattr(mf.mol, "charge"))
+    runtime_spin = int(getattr(mf.mol, "spin"))
+    if (
+        int(state.get("charge")) != runtime_charge
+        or int(state.get("spin")) != runtime_spin
+    ):
+        raise RuntimeError("Linked initial Hessian electronic-state mismatch.")
+    method_signature = str(context.get("method_signature") or "")
+    if (
+        len(method_signature) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in method_signature.lower()
+        )
+        or source.get("method_signature") != method_signature
+    ):
+        raise RuntimeError("Linked initial Hessian method signature mismatch.")
+
+    attempt_identity = str(context.get("calculation_attempt_identity") or "")
+    attempt_token = str(context.get("calculation_attempt_token") or "")
+    expected_attempt_token = hashlib.sha256(
+        attempt_identity.encode("utf-8")
+    ).hexdigest()[:16]
+    if not attempt_identity or attempt_token != expected_attempt_token:
+        raise ValueError("Linked initial Hessian calculation-attempt identity is invalid.")
+
+    diagnostic_path = Path(str(source["diagnostic_json_path"])).expanduser().resolve()
+    npz_path = Path(str(source["diagnostic_npz_path"])).expanduser().resolve()
+    center_xyz_path = Path(str(source["seed_xyz_path"])).expanduser().resolve()
+    artifact_bindings = (
+        (diagnostic_path, str(source["diagnostic_json_sha256"]), "diagnostic JSON"),
+        (npz_path, str(source["diagnostic_npz_sha256"]), "diagnostic NPZ"),
+        (center_xyz_path, str(source["seed_xyz_sha256"]), "center XYZ"),
+    )
+    for bound_path, expected_sha256, label in artifact_bindings:
+        if (
+            not bound_path.is_file()
+            or len(expected_sha256) != 64
+            or file_sha256(bound_path) != expected_sha256
+        ):
+            raise RuntimeError(f"Linked initial Hessian {label} hash mismatch.")
+
+    diagnostic = load_json(diagnostic_path)
+    diagnostic_state = diagnostic.get("state")
+    diagnostic_array = diagnostic.get("diagnostic_array_artifact")
+    diagnostic_center = diagnostic.get("center_geometry_xyz")
+    if (
+        diagnostic.get("stage") != "stage5_imaginary_frequency_diagnostic"
+        or diagnostic.get("status") != "failed_nonpositive_frequency_hard_gate"
+        or diagnostic.get("tag") != context.get("tag")
+        or diagnostic.get("state_label") != context.get("state_label")
+        or not isinstance(diagnostic_state, Mapping)
+        or int(diagnostic_state.get("charge")) != runtime_charge
+        or int(diagnostic_state.get("spin")) != runtime_spin
+        or diagnostic.get("geometry_sha256") != runtime_geometry_sha256
+        or diagnostic.get("method_signature") != method_signature
+        or not isinstance(diagnostic_array, Mapping)
+        or Path(str(diagnostic_array.get("path", ""))).expanduser().resolve()
+        != npz_path
+        or diagnostic_array.get("sha256") != source.get("diagnostic_npz_sha256")
+        or not isinstance(diagnostic_center, Mapping)
+        or Path(str(diagnostic_center.get("path", ""))).expanduser().resolve()
+        != center_xyz_path
+        or diagnostic_center.get("sha256") != source.get("seed_xyz_sha256")
+        or diagnostic_center.get("geometry_sha256") != runtime_geometry_sha256
+    ):
+        raise RuntimeError("Linked initial Hessian diagnostic provenance mismatch.")
+
+    source_hessian_record = diagnostic.get("hessian")
+    source_symmetry = (
+        source_hessian_record.get("symmetry")
+        if isinstance(source_hessian_record, Mapping)
+        else None
+    )
+    try:
+        source_relative_antisymmetry = float(
+            source_symmetry["relative_antisymmetry_before_symmetrization"]
+        )
+        source_max_antisymmetry = float(source_symmetry["max_relative_antisymmetry"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Linked initial Hessian has no valid symmetry provenance.") from exc
+    if (
+        not isinstance(source_hessian_record, Mapping)
+        or source_hessian_record.get("mode")
+        != "mf_hessian_backend_component_fd_allowed"
+        or source_hessian_record.get("hessian_api") != "mf.Hessian().kernel"
+        or source_hessian_record.get("allowlist_match") is not True
+        or source_hessian_record.get("project_numerical_hessian") is not False
+        or source_hessian_record.get("full_numerical_hessian") is not False
+        or source_hessian_record.get("finite_difference_fallback_allowed") is not False
+        or not np.isfinite(source_relative_antisymmetry)
+        or not np.isfinite(source_max_antisymmetry)
+        or source_max_antisymmetry <= 0.0
+        or source_relative_antisymmetry < 0.0
+        or source_relative_antisymmetry > source_max_antisymmetry
+    ):
+        raise RuntimeError("Linked initial Hessian backend/symmetry provenance is invalid.")
+
+    try:
+        with np.load(npz_path, allow_pickle=False) as archive:
+            required_arrays = {
+                "hessian_hartree_per_bohr2",
+                "center_coordinates_angstrom",
+                "center_elements",
+            }
+            if not required_arrays.issubset(set(archive.files)):
+                raise RuntimeError("Linked diagnostic NPZ lacks required Hessian-center arrays.")
+            raw_hessian = np.asarray(
+                archive["hessian_hartree_per_bohr2"], dtype=float
+            ).copy()
+            source_coordinates = np.asarray(
+                archive["center_coordinates_angstrom"], dtype=float
+            ).copy()
+            source_elements = [
+                str(value) for value in np.asarray(archive["center_elements"]).tolist()
+            ]
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("Linked diagnostic NPZ cannot be read safely.") from exc
+
+    natm = int(mf.mol.natm)
+    if raw_hessian.shape != (natm, natm, 3, 3) or not np.all(
+        np.isfinite(raw_hessian)
+    ):
+        raise RuntimeError("Linked diagnostic Hessian shape/data are invalid.")
+    if (
+        source_elements != runtime_elements
+        or source_coordinates.shape != runtime_coordinates.shape
+        or not np.all(np.isfinite(source_coordinates))
+        or float(np.max(np.abs(source_coordinates - runtime_coordinates))) > 1.0e-8
+        or geometry_sha256(source_elements, source_coordinates)
+        != runtime_geometry_sha256
+    ):
+        raise RuntimeError("Linked diagnostic Hessian center geometry is invalid.")
+
+    from redox_frequency import symmetrize_and_validate_hessian
+
+    hessian, loaded_symmetry = symmetrize_and_validate_hessian(
+        raw_hessian,
+        natm,
+        max_relative_antisymmetry=min(source_max_antisymmetry, 1.0e-5),
+    )
+    try:
+        center_energy = float(source["center_electronic_energy_hartree"])
+        diagnostic_center_energy = float(
+            diagnostic["center_electronic_energy_hartree"]
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Linked initial Hessian center energy is invalid.") from exc
+    if (
+        not np.isfinite(center_energy)
+        or not np.isfinite(diagnostic_center_energy)
+        or abs(center_energy - diagnostic_center_energy) > 1.0e-12
+    ):
+        raise RuntimeError("Linked initial Hessian center-energy provenance mismatch.")
+    center_scf = diagnostic.get("center_scf")
+    if not isinstance(center_scf, Mapping) or center_scf.get("converged") is not True:
+        raise RuntimeError("Linked initial Hessian source SCF was not converged.")
+
+    persisted_artifact = _write_immutable_initial_hessian(artifact_path, hessian)
+    source_artifact = {
+        "diagnostic_json_path": str(diagnostic_path),
+        "diagnostic_json_sha256": str(source["diagnostic_json_sha256"]),
+        "diagnostic_npz_path": str(npz_path),
+        "diagnostic_npz_sha256": str(source["diagnostic_npz_sha256"]),
+        "array_name": "hessian_hartree_per_bohr2",
+        "source_geometry_sha256": runtime_geometry_sha256,
+        "source_method_signature": method_signature,
+        "source_state": {"charge": runtime_charge, "spin": runtime_spin},
+    }
+    return hessian, {
+        "requested": True,
+        "prepared": True,
+        "used": False,
+        "policy_version": LINKED_INITIAL_HESSIAN_POLICY_VERSION,
+        "mode": LINKED_INITIAL_HESSIAN_MODE,
+        "optimizer_transport": "pyscf_geometric_hessian_true_prevalidated_proxy",
+        "starting_geometry_sha256": runtime_geometry_sha256,
+        "charge": runtime_charge,
+        "spin": runtime_spin,
+        "method_signature": method_signature,
+        "context": dict(context),
+        "source_artifact": source_artifact,
+        "scf_convergence_gate": {
+            "converged": True,
+            "phase": "linked_stage5_exact_hessian_source",
+            "attempts": [dict(value) for value in center_scf.get("attempts", [])],
+            "hessian_evaluated_only_after_convergence": True,
+            "reference_energy_hartree": center_energy,
+            "source_center_scf": dict(center_scf),
+        },
+        "hessian": {
+            "backend": dict(source_hessian_record),
+            "validation": dict(loaded_symmetry),
+        },
+        "artifact": persisted_artifact,
+    }
+
+
 
 def run_geometry_optimization(
     mf,
@@ -840,6 +1110,7 @@ def run_geometry_optimization(
     exact_initial_hessian: bool = False,
     initial_hessian_artifact_path: Optional[os.PathLike[str] | str] = None,
     initial_hessian_context: Optional[Mapping[str, Any]] = None,
+    linked_initial_hessian_source: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Run a geomeTRIC geometry optimization and require explicit convergence.
 
@@ -858,6 +1129,14 @@ def run_geometry_optimization(
         )
     if exact_initial_hessian and initial_hessian_context is None:
         raise ValueError("exact_initial_hessian requires initial_hessian_context")
+    if linked_initial_hessian_source is not None and not exact_initial_hessian:
+        raise ValueError(
+            "linked_initial_hessian_source requires exact_initial_hessian=True"
+        )
+    if linked_initial_hessian_source is not None and not isinstance(
+        linked_initial_hessian_source, Mapping
+    ):
+        raise ValueError("linked_initial_hessian_source must be an object")
     if exact_initial_hessian and not callable(
         getattr(geometric_solver, "_make_hessian", None)
     ):
@@ -868,12 +1147,16 @@ def run_geometry_optimization(
     if not exact_initial_hessian and (
         initial_hessian_artifact_path is not None
         or initial_hessian_context is not None
+        or linked_initial_hessian_source is not None
     ):
         raise ValueError(
             "Initial-Hessian path/context may only be supplied when exact_initial_hessian=True"
         )
 
     precomputed_hessian: Optional[np.ndarray] = None
+    fresh_exact_initial_hessian = bool(
+        exact_initial_hessian and linked_initial_hessian_source is None
+    )
     exact_hessian_reference_coordinates: Optional[np.ndarray] = None
     hessian_transport_usage = {"factory_calls": 0, "kernel_calls": 0}
     initial_hessian_info: Dict[str, Any] = {
@@ -885,31 +1168,45 @@ def run_geometry_optimization(
     if exact_initial_hessian:
         assert initial_hessian_artifact_path is not None
         assert initial_hessian_context is not None
-        # Freeze the seed coordinates before any backend SCF/Hessian call.  A
-        # backend that accidentally mutates mf.mol must not redefine the
-        # geometry against which the first optimizer evaluation is checked.
+        # Freeze the seed coordinates before either loading the Stage-5 tensor
+        # or making a fresh backend call.  The first optimizer evaluation must
+        # reproduce this exact center in both cases.
         exact_hessian_reference_coordinates = np.asarray(
             mf.mol.atom_coords(unit="Angstrom"), dtype=float
         ).copy()
-        precomputed_hessian, initial_hessian_info = _prepare_exact_initial_hessian(
-            mf,
-            artifact_path=initial_hessian_artifact_path,
-            context=initial_hessian_context,
-            initial_density=initial_density,
-            initial_density_provenance=initial_density_provenance,
-            initial_scf_solver=initial_scf_solver,
-        )
+        if linked_initial_hessian_source is not None:
+            precomputed_hessian, initial_hessian_info = (
+                _prepare_linked_initial_hessian(
+                    mf,
+                    artifact_path=initial_hessian_artifact_path,
+                    context=initial_hessian_context,
+                    source=linked_initial_hessian_source,
+                )
+            )
+        else:
+            precomputed_hessian, initial_hessian_info = (
+                _prepare_exact_initial_hessian(
+                    mf,
+                    artifact_path=initial_hessian_artifact_path,
+                    context=initial_hessian_context,
+                    initial_density=initial_density,
+                    initial_density_provenance=initial_density_provenance,
+                    initial_scf_solver=initial_scf_solver,
+                )
+            )
 
     scf_gate = _SCFConvergenceGatedGradientScanner(
         mf,
         # The exact-Hessian SCF gate already consumed any one-shot projected
         # density/Newton seed.  Geometry starts from that converged production
         # density and must not apply the recovery seed a second time.
-        initial_density=None if exact_initial_hessian else initial_density,
+        initial_density=None if fresh_exact_initial_hessian else initial_density,
         initial_density_provenance=(
-            None if exact_initial_hessian else initial_density_provenance
+            None if fresh_exact_initial_hessian else initial_density_provenance
         ),
-        initial_scf_solver="diis" if exact_initial_hessian else initial_scf_solver,
+        initial_scf_solver=(
+            "diis" if fresh_exact_initial_hessian else initial_scf_solver
+        ),
         exact_hessian_reference_energy_hartree=(
             float(initial_hessian_info["scf_convergence_gate"]["reference_energy_hartree"])
             if exact_initial_hessian
@@ -1022,6 +1319,29 @@ def run_geometry_optimization(
                 dict(initial_hessian_info),
             )
             raise error
+        if linked_initial_hessian_source is not None:
+            first_evaluation = (
+                scf_gate.evaluations[0] if scf_gate.evaluations else None
+            )
+            root_consistency = (
+                first_evaluation.get("exact_initial_hessian_root_consistency")
+                if isinstance(first_evaluation, Mapping)
+                else None
+            )
+            if not isinstance(root_consistency, Mapping):
+                error = RuntimeError(
+                    "Linked Stage-5 Hessian optimization returned without the "
+                    "required first-point SCF energy/geometry consistency gate."
+                )
+                setattr(
+                    error,
+                    "exact_initial_hessian_provenance",
+                    dict(initial_hessian_info),
+                )
+                raise error
+            initial_hessian_info["root_consistency_gate"] = dict(
+                root_consistency
+            )
     info = {
         "converged": bool(converged),
         "maxsteps": int(maxsteps),
@@ -1034,7 +1354,7 @@ def run_geometry_optimization(
             "density_provenance": dict(initial_density_provenance or {}),
             "one_shot_first_geometry_only": True,
             "consumed_by_exact_initial_hessian_scf_gate": bool(
-                exact_initial_hessian and (
+                fresh_exact_initial_hessian and (
                     initial_density is not None or initial_scf_solver != "diis"
                 )
             ),

@@ -212,6 +212,17 @@ def _write_imaginary_frequency_diagnostics(
     diagnostic_json_path = diagnostic_root / (
         f"{tag}.{state_label}.imaginary_frequency_diagnostic.json"
     )
+    center_xyz_path = diagnostic_root / f"{tag}.{state_label}.center_geometry.xyz"
+    write_xyz(
+        center_xyz_path,
+        elems,
+        xyz_angstrom,
+        comment=(
+            f"authenticated Stage-5 Hessian center; {state_label}; "
+            f"geometry_sha256={geometry_hash}; linked exact-Hessian recovery only"
+        ),
+    )
+    center_xyz_sha256 = file_sha256(center_xyz_path)
     seed_records = []
     seed_displacements = []
     seed_plus_coordinates = []
@@ -254,6 +265,8 @@ def _write_imaginary_frequency_diagnostics(
 
     arrays = {
         "hessian_hartree_per_bohr2": np.asarray(hessian, dtype=float),
+        "center_coordinates_angstrom": np.asarray(xyz_angstrom, dtype=float),
+        "center_elements": np.asarray([str(element) for element in elems]),
         "frequencies_cm1": frequencies,
         "normalized_modes": normalized_modes,
         "center_gradient_hartree_per_bohr": np.asarray(
@@ -316,15 +329,24 @@ def _write_imaginary_frequency_diagnostics(
                 for name, value in arrays.items()
             },
         },
+        "center_geometry_xyz": {
+            "path": str(center_xyz_path.resolve()),
+            "sha256": center_xyz_sha256,
+            "geometry_sha256": geometry_hash,
+            "purpose": "stage5_linked_exact_hessian_initial_geometry",
+        },
         "displaced_seed_xyz": seed_records,
         "recovery_policy": {
             "stage5_reoptimization_performed": False,
+            "linked_exact_hessian_available": True,
             "seed_max_atom_displacement_angstrom": float(
                 max_atom_displacement_angstrom
             ),
             "required_action": (
-                "Reoptimize both signs in the affected state-specific upstream "
-                "stage, select a true minimum, and recompute all dependent stages."
+                "Restart the affected state-specific upstream optimization at the "
+                "authenticated center geometry with this Stage-5 exact Hessian as "
+                "its initial Hessian, then recompute Stage 5. Displaced seeds are "
+                "retained only for legacy recovery compatibility."
             ),
         },
         "software_versions": software_versions(),

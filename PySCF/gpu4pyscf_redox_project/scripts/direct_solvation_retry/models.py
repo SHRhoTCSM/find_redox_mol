@@ -499,7 +499,7 @@ DEFAULT_HANDLER_BUDGETS = FrozenDict(
         "GeometryStagnationHandler": 4,
         "CoordinateSystemHandler": 2,
         "HessianCapabilityHandler": 2,
-        "FrequencyFlatteningHandler": 4,
+        "FrequencyFlatteningHandler": 10,
         "PCMBackendHandler": 3,
         "OOMHandler": 3,
         "WalltimePreemptionHandler": 3,

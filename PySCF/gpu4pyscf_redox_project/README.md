@@ -53,11 +53,10 @@ flowchart TD
     S4 --> S5
     S5 --> F{"all projected frequencies > 0?"}
     F -->|yes| C["generic collector"]
-    F -->|no, tree budget remains| D["most-negative mode: authenticated +/-0.10 A seeds"]
-    D --> U["state-specific upstream reoptimization"]
+    F -->|no, linked cycle < 10| H["reuse this center FREQ exact Hessian"]
+    H --> U["same-center state-specific upstream OPT"]
     U --> S5
-    F -->|no, tree exhausted; default 3/3| H["one same-method exact initial Hessian optimization"]
-    H --> S5
+    F -->|no after cycle 10| X["terminal nonminimum failure"]
 ```
 
 | stage | script | 역할 |
@@ -159,6 +158,9 @@ python scripts/direct_solvation_metadata.py inputs/direct_solution_manifest.json
   checkpoint를 재사용하지 않고 새 pristine generation을 만든다. 인증된 canonical
   current success가 과거 failed retry lineage와 공존하면 QC subprocess 없이 immutable
   success completion에 재바인딩한 뒤 skip한다.
+  과거 v2 displacement session은 linked-cycle ledger로 해석하지 않는다. Current success
+  pointer는 보존하지만, matching non-success session은 v3에 의해 supersede하고 인증된
+  현재 Stage 5 failure에서 새 v3 session을 연다.
 - `FORCE=1`: invocation마다 prepared initial geometry에서 새 pristine generation을
   만든다. 같은 invocation 안의 correction만 그 generation의 checkpoint를 사용할 수
   있다.
@@ -168,54 +170,51 @@ python scripts/direct_solvation_metadata.py inputs/direct_solution_manifest.json
   Stage 4 SCF remedy 도중 자원 실패가 나면 atom/Hueckel/projection/Newton 인자와
   standard cleanup profile을 새 resource/checkpoint plan에 그대로 합성해, 이미 charge된
   수치 처방이 기본 계산으로 소실되지 않게 한다.
-- Frequency flattening은 imaginary mode를 삭제하거나 절댓값 처리하지 않는다. Exact
-  Hessian evidence에 기반해 mode의 양·음 방향 seed를 만들고 해당 state의 upstream
-  optimization부터 다시 수행한다. 기본 displacement shared budget 3회가 모두
-  소진되고 hash로 인증된 terminal endpoint가 있을 때만, 별도 budget 1회의
-  CalcFC형 escalation을 연다. 이 경로는 endpoint의 가장 음의 mode에서 만든
-  `+0.10 Å` nonzero seed(정규모드 부호 자체는 임의)를 사용해 Stage 1 또는 Stage 4의
-  production SCF를 먼저 수렴시키고, 같은 optimization method의 새 Hessian을 계산·검증한
-  뒤 geomeTRIC initial Hessian으로 실제 소비시킨다. 이후 Stage 5 Hessian을 다시 계산해
-  모든 projected frequency가 양수인지 재검증한다.
+- Frequency flattening은 imaginary mode를 삭제하거나 절댓값 처리하지 않는다. Stage 5
+  `FREQ`가 non-positive projected mode를 찾으면, **그 center geometry에서 이미 계산한
+  exact Cartesian Hessian**을 다음 affected-state `OPT`의 initial Hessian으로 직접
+  전달한다. Reference failure는 Stage 1→2→4→5, target failure는 Stage 4→5를 다시
+  실행한다. 새 `FREQ`가 다시 실패하면 그 새 center Hessian을 다음 `OPT`에 연결하며,
+  최대 10개의 linked `OPT→FREQ` recovery cycle만 허용한다. 기본 경로는 더 이상
+  `±0.10 Å` displacement branch를 실행하지 않는다. 이 흐름은 LIBE의 frequency-
+  flattening optimization 알고리즘을 따른다
+  ([Blau et al., Scientific Data 2021, DOI 10.1038/s41597-021-00986-9](https://doi.org/10.1038/s41597-021-00986-9)).
+  구현 policy identity는
+  `frequency-recovery-v3-libe-linked-exact-hessian-cycles`다.
+  LIBE의 작은 imaginary-frequency 허용치는 채택하지 않으며, 각 cycle의 독립 Stage 5에서
+  모든 projected frequency가 `>0 cm^-1`일 때만 성공한다.
 
 Hessian 계산은 current capability policy
 `bench_mf_hessian_internal_component_fd_v3`를 따른다. 인증된 production SCF 객체에
 `conv_tol_cpscf=1e-8`을, 그 객체가 소유한 Hessian 객체에 `max_cycle=100`,
 `level_shift=0`을 고정하고, 런타임에 값이 유지됐는지 확인해 provenance에 기록한다.
-Exact-initial-Hessian artifact 이름에는 geometry/method뿐 아니라 calculation-attempt
-identity의 SHA-256 16자리 token도 포함하므로 서로 다른 attempt가 같은 파일을
-공유하지 않으며, 기존 파일의 내용이 다르면 덮어쓰지 않고 실패한다. Optimizer의 첫
-평가도 Hessian 전에 freeze한 seed와 geometry SHA가 같고 Cartesian 최대 절대차가
-`<=1e-8 Å`이며 SCF energy 차가 `<=1e-7 Eh`여야 한다. Hash와 수치 좌표를 함께
-요구하므로 backend가 Hessian 도중 geometry를 바꾸거나 optimizer가 다른 시작점을 쓰는
-경우를 fail closed한다. 이 root-consistency gate를 통과하기 전에는 첫 gradient를
-계산하지 않는다.
+각 linked cycle은 Stage 5 diagnostic JSON, exact-Hessian NPZ path/SHA, center geometry,
+method signature, charge/spin, affected Stage 1/4 parent와 session의 ordered cycle record에
+묶인다. 완료 record는 stage-result SHA와 다음 endpoint ID를 보존한다.
+NPZ tensor의 shape·finite 값·geometry/method/state binding을 다시 검증한 뒤 immutable
+cycle artifact로 materialize하고 geomeTRIC이 그 행렬을 실제 initial Hessian으로
+소비했다는 transport proof를 남긴다. Stage 1/4에서 Hessian을 다시 계산해 바꾸지 않으며,
+서로 다른 center의 Hessian을 섞지 않는다.
 
-Frequency recovery v2의 displacement와 exact-Hessian budget은 서로 분리된다. Exact
-budget은 `--frequency-exact-hessian-max`(LiEC wrapper의
-`FREQUENCY_EXACT_HESSIAN_MAX`, 기본 1), 남은 `FrequencyFlatteningHandler` budget,
-exact-action budget 및 global budget의 최솟값이므로 0이면 실행하지 않는다. Exact
-attempt가 한 번 charge된 뒤 실패하면 `FORCE=0`으로 재충전하지 않는다. 반대로
-실행 중 coordinator가 끊기면 저장된 endpoint·command·input SHA가 모두 같은 durable
-plan만 이어서 실행한다.
-
-Endpoint가 여러 개면 validated common reference를 보존하는 target/Stage 4를 먼저
-선택하고, 동일 state 안에서만 `|worst nonpositive frequency|`→center energy→endpoint
-ID 순으로 정렬한다. 서로 다른 charge state의 절대 energy는 비교하지 않으며 selection과
-rank를 session/plan에 기록한다.
+Recovery 상한은 `--frequency-exact-hessian-max`(LiEC wrapper의
+`FREQUENCY_EXACT_HESSIAN_MAX`, 기본 10)로 고정한다. Cycle을 시작하기 전에 index와
+authenticated endpoint, immutable branch root, parent snapshot path/SHA, optimizer flag와
+center-seed policy를 durable session에 먼저 기록하고 charge한다. 따라서 `FORCE=0`은
+중단된 동일 cycle만 재개하며 완료 cycle을 다시 charge하거나 새 branch를 추측하지
+않는다. `FORCE=1`은 이전 live session을
+supersede한다. Cycle 10의 독립 Stage 5 `FREQ`에서도 non-positive mode가 남으면
+terminal failure다.
 
 Reference 복구 branch에서 `reference_q`는 양의 frequency minimum이지만 뒤이어 계산한
 target이 nonminimum이면, Stage 5 전체를 success로 쓰지 않는다. 대신 Stage 1→2→4→5
 chain, reference state JSON/NPZ, target diagnostic, 계산 당시 reference-profile
 path/SHA/signature를 묶은 content-addressed `success_reference_state_only` proof를 남긴다.
-같은 root round의 `+0.10 Å`와 `-0.10 Å`를 끝까지 비교하고, full Stage 5 candidate와
-reference-only candidate를 **같은 reference Gibbs**로 함께 정렬한다. Reference-only가
-더 낮으면 모든 direction에 `new_common_reference_pending_direction_recompute` pointer를
-먼저 durable하게 게시한다. 이 상태는 전체 계산 성공이 아니며, 다음 `FORCE=0`은 선택된
-Stage 1/2를 유지한 채 direction별 Stage 4/5 target recovery를 새 displacement 3회 +
-exact-Hessian 1회 예산으로 시작한다. 중단된 pointer publication/in-flight sign은 같은
-session과 immutable branch를 재개하고, 새 `FORCE=1`은 이 pending lineage를 supersede해
-나중의 `FORCE=0`이 되살리지 못하게 한다.
+reference-only candidate가 인증되면 모든 direction에
+`new_common_reference_pending_direction_recompute` pointer를 먼저 durable하게 게시한다.
+이 상태는 전체 계산 성공이 아니며, 다음 `FORCE=0`은 선택된 Stage 1/2를 유지한 채
+direction별 Stage 4/5 target recovery에 독립적인 최대 10-cycle linked-Hessian session을
+연다. 중단된 cycle/pointer publication은 같은 session과 immutable branch를 재개하고,
+새 `FORCE=1`은 pending lineage를 supersede해 나중의 `FORCE=0`이 되살리지 못하게 한다.
 
 Reference recovery가 Stage 5 전체 success까지 도달한 경우도 source 방향 pointer를 먼저
 단독 게시하지 않는다. Source의 완전한 Stage 1/2/4/5 payload와 다른 모든 방향의
@@ -223,17 +222,16 @@ Reference recovery가 Stage 5 전체 success까지 도달한 경우도 source �
 기록한 뒤 게시한다. 중간에 중단되면 job 시작 reconciliation이 같은 payload 묶음을
 완성하므로 서로 다른 common reference가 방향별로 섞이지 않는다.
 
-Exact branch는 diagnostic/seed/parent로 인증된 원래 nonzero frequency seed와 geometry
-checkpoint를 혼합하지 않는다. 선택적 SCF/OOM/preemption retry는 checkpoint 대신 그
-seed의 pristine input을 replay한다. Geometry correction이 checkpoint를 필수로 요구하면
-기존 Hessian을 다른 좌표에 적용하지 않고 fail closed하며, 새로 인증한 seed/Hessian
-branch가 필요하다.
+Linked branch는 diagnostic center/NPZ/parent와 geometry checkpoint를 혼합하지 않는다.
+선택적 SCF/OOM/preemption retry는 그 cycle의 인증된 center와 Hessian을 그대로 replay한다.
+Geometry correction이 다른 checkpoint를 필수로 요구하면 기존 Hessian을 새 좌표에
+적용하지 않고 fail closed하며, 새 Stage 5 diagnostic에서 다음 cycle을 시작해야 한다.
 
-이 special bridge는 `HessianCapabilityHandler`의 alternate/transient Stage 5 backend
+이 linked bridge는 `HessianCapabilityHandler`의 alternate/transient Stage 5 backend
 recipe와 다르다. 후자는 현재 adapter에서 실행되지 않으며, optimizer bridge도 현재
-method의 Hessian backend가 유효하다는 전제에서만 동작한다. 여기서 “CalcFC형”은
-Gaussian과 optimizer가 동일하다는 뜻이 아니라, 시작점의 fresh Cartesian Hessian을
-geomeTRIC에 초기 curvature로 전달한다는 뜻이다.
+method의 Stage 5 Hessian backend가 유효하다는 전제에서만 동작한다. 여기서 전달하는
+행렬은 새로 계산한 대체 Hessian이 아니라 직전 center `FREQ`의 exact Cartesian
+Hessian이다.
 
 `MAX_PARALLEL`은 동시 GPU job 상한이다. `GPU_UTILIZATION_THRESHOLD`를 지정하면
 coordinator가 `nvidia-smi` utilization이 threshold 아래일 때만 새 job을 admission한다.
@@ -312,8 +310,8 @@ cluster size의 에너지는 어느 경우에도 합치거나 빼지 않는다. 
 `collection_comparability`를 필수로 검증하고, schema field가 아예 없는 기존 summary만
 명시적 legacy fallback으로 읽는다. 잘못된 type이나 알 수 없는 version은 출력 파일을
 쓰기 전에 거부한다.
-Generic/LiEC collector는 authenticated active pointer와 immutable Hessian artifact SHA를
-먼저 검증한 뒤 row/CSV에 `frequency_recovery_minimum_validated`,
+Generic/LiEC collector는 authenticated active pointer와 immutable linked-cycle
+diagnostic JSON/NPZ SHA 및 ordered ledger를 먼저 검증한 뒤 row/CSV에 `frequency_recovery_minimum_validated`,
 `frequency_recovery_exact_hessian_status`,
 `frequency_recovery_exact_hessian_corrections_used`를 노출한다.
 
@@ -324,22 +322,20 @@ radical artifact만 사용한다. Job 전체 glob에서 같은 tag의 radical JS
 conformer의 `radical_analysis_status=invalid_artifact`와 `radical_analysis_error`에만
 격리하고 나머지 결과표 생성은 계속한다.
 
-Exact-Hessian recovery pointer는 선택된 Stage 1/2/4/5 path/SHA뿐 아니라 실제 optimizer가
-사용한 immutable Hessian artifact의 path/SHA, calculation-attempt token, 시작/첫
-optimizer geometry hash, 최대 좌표차와 energy continuity도 증명해야 한다.
-공통 reference와 direction별 target이 각각 exact-Hessian으로 복구될 수 있으므로 pointer는
-`exact_hessian_recoveries`를 Stage 1/4별로 보존한다. 다른 direction으로 전파된 reference
-proof도 원래 source direction에서 재인증하며, 선택된 모든 exact-recovered stage의 artifact
-하나라도 누락·변조되면 pointer 전체를 거부한다.
-`FORCE=0`은 기존 displacement-only session이 3/3을 이미 소진했더라도 전체 Stage
-1→2→4→5·diagnostic·seed chain이 다시 인증될 때만 v2 policy로 한 번 migration한다.
-중단된 exact plan은 budget을 다시 charge하지 않고 재개하고, pointer 기록 직후 session
-갱신 전에 중단된 경우에는 인증된 pointer에서 success를 reconcile한다. 동일 v2 exact
-failure는 terminal이며 다시 실행하지 않는다.
+Linked-Hessian recovery pointer는 선택된 Stage 1/2/4/5 path/SHA와 함께 각 cycle의
+Stage 5 diagnostic JSON/NPZ SHA, center geometry/method/state identity, ordered cycle ledger,
+optimizer transport proof를 인증해야 한다. 공통 reference와 direction별 target은 각각
+독립 cycle chain을 보존한다. 다른 direction으로 전파된 reference proof도 원래 source
+direction에서 재인증하며, 어느 cycle artifact라도 누락·변조되거나 chain이 끊기면
+pointer 전체를 거부한다.
 
-`<=1e-7 Eh` 첫-energy continuity는 Hessian을 만든 SCF solution에서 optimizer가 즉시
-다른 해로 바뀌는 것을 막는 수치 gate다. 별도의 stability analysis, lowest-root 판정
-또는 fragment SOMO localization을 대신하지 않는다.
+`FORCE=0`은 durable session의 현재 cycle index와 immutable plan을 읽어, 이미 charge된
+running cycle만 재개한다. Session, active pointer와 job-wide pending-publication intent를
+각각 재인증하고 지원되는 interrupted publication을 reconcile한다. 10-cycle terminal
+failure는 다시 실행하지 않는다.
+이 provenance는 Hessian 전달과 같은 center/root 연속성을 감사하기 위한 것이며 별도의
+SCF stability analysis, lowest-root 판정 또는 fragment SOMO localization을 대신하지
+않는다.
 
 Stage 4의 open-shell target에는 standard Löwdin을 primary assignment로, meta-Löwdin을
 cross-check로 저장한다. Fragment별 spin/SOMO population, SOMO cube, spin-density cube,

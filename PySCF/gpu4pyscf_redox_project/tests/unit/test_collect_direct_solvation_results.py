@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from collect_direct_solvation_results import (
+    _active_frequency_pointer_summary,
     _pending_common_reference_recompute,
     _retry_history,
     collect,
@@ -556,6 +557,102 @@ def test_collector_follows_frequency_recovery_pointer_and_reports_retry_history(
     assert minimum["reaction_delta_eV"] == pytest.approx(-0.5 * 27.211386245988)
     assert result["case_minima"][0]["sampled_minimum_not_guaranteed"] is True
     assert result["case_minima"][0]["incomplete_frequency_recovery_tags"] == [tag]
+
+
+def test_linked_hessian_pointer_authenticates_sources_and_reports_cycle_counts(
+    tmp_path: Path,
+) -> None:
+    tag = "caseA_conf01"
+    manifest = _manifest(tmp_path, [tag])
+    project = tmp_path / "run"
+    root = project / "jobs" / tag
+    branch = root / "frequency_recovery" / "reduction" / "linked_cycle_001"
+    _success_artifacts(branch, tag, -100.0, -100.5)
+    active_paths = {
+        "1": str(branch / "results_stage1" / "json" / f"{tag}.opt_q.json"),
+        "2": str(branch / "results_stage2" / "json" / f"{tag}.frontier_q.json"),
+        "4": str(
+            branch
+            / "results_stage4"
+            / "reduction"
+            / "json"
+            / f"{tag}.adiabatic_reduction.json"
+        ),
+        "5": str(
+            branch
+            / "results_stage5"
+            / "reduction"
+            / "json"
+            / f"{tag}.direct_solution_reduction.json"
+        ),
+    }
+    artifact = branch / "results_stage4" / "reduction" / "hessian" / "exact.txt"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("1.0\n", encoding="utf-8")
+    diagnostic_npz = (
+        branch
+        / "results_stage5"
+        / "reduction"
+        / "frequency_diagnostics"
+        / "imaginary.npz"
+    )
+    diagnostic_npz.parent.mkdir(parents=True, exist_ok=True)
+    diagnostic_npz.write_bytes(b"authenticated-stage5-hessian")
+    diagnostic_json = diagnostic_npz.with_suffix(".json")
+    _write(
+        diagnostic_json,
+        {
+            "diagnostic_array_artifact": {
+                "path": str(diagnostic_npz.resolve()),
+                "sha256": file_sha256(diagnostic_npz),
+            }
+        },
+    )
+    _write(
+        root / "pipeline" / "active_paths.reduction.json",
+        {
+            "status": "selected_frequency_recovery",
+            "tag": tag,
+            "direction": "reduction",
+            "minimum_validated": True,
+            "exact_hessian_status": "success",
+            "exact_hessian_proof": {
+                "mode": "linked_stage5_exact_hessian",
+                "source_artifact": {
+                    "diagnostic_json_path": str(diagnostic_json.resolve()),
+                    "diagnostic_json_sha256": file_sha256(diagnostic_json),
+                    "diagnostic_npz_path": str(diagnostic_npz.resolve()),
+                    "diagnostic_npz_sha256": file_sha256(diagnostic_npz),
+                    "array_name": "hessian_hartree_per_bohr2",
+                },
+                "artifact": {
+                    "path": str(artifact.resolve()),
+                    "sha256": file_sha256(artifact),
+                },
+            },
+            "linked_hessian_cycle_limit": 10,
+            "linked_hessian_cycles_used": 3,
+            "stage_result_paths": active_paths,
+            "stage_result_sha256": {
+                stage: file_sha256(Path(path))
+                for stage, path in active_paths.items()
+            },
+        },
+    )
+
+    result = collect(manifest, project)
+    row = result["rows"][0]
+    assert row["frequency_recovery_linked_hessian_cycle_limit"] == 10
+    assert row["frequency_recovery_linked_hessian_cycles_used"] == 3
+    assert result["case_minima"][0][
+        "frequency_recovery_linked_hessian_cycle_limit_by_tag"
+    ] == {tag: 10}
+    assert result["case_minima"][0][
+        "frequency_recovery_linked_hessian_cycles_used_by_tag"
+    ] == {tag: 3}
+
+    diagnostic_npz.write_bytes(b"tampered-stage5-hessian")
+    assert _active_frequency_pointer_summary(root, tag, "reduction") == {}
 
 
 def test_retry_history_counts_shared_reference_attempt_for_each_direction(

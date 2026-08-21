@@ -64,28 +64,85 @@ def _job_root(project_root: Path, job: WorkflowJob) -> Path:
     return generic
 
 
+def _authenticated_proof_file(
+    raw_path: Any, raw_sha256: Any, trusted_root: Path
+) -> Optional[Path]:
+    if not isinstance(raw_path, str) or not isinstance(raw_sha256, str):
+        return None
+    try:
+        candidate = Path(raw_path).expanduser().resolve()
+        candidate.relative_to(trusted_root)
+        if not candidate.is_file() or file_sha256(candidate) != raw_sha256:
+            return None
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _linked_source_artifact_is_valid(
+    proof: Mapping[str, Any], trusted_root: Path
+) -> bool:
+    """Authenticate both Stage-5 artifacts behind a linked Hessian proof."""
+
+    if proof.get("mode") != "linked_stage5_exact_hessian":
+        return True
+    source = proof.get("source_artifact")
+    if (
+        not isinstance(source, Mapping)
+        or source.get("array_name") != "hessian_hartree_per_bohr2"
+    ):
+        return False
+    diagnostic_json = _authenticated_proof_file(
+        source.get("diagnostic_json_path"),
+        source.get("diagnostic_json_sha256"),
+        trusted_root,
+    )
+    diagnostic_npz = _authenticated_proof_file(
+        source.get("diagnostic_npz_path"),
+        source.get("diagnostic_npz_sha256"),
+        trusted_root,
+    )
+    if diagnostic_json is None or diagnostic_npz is None:
+        return False
+    try:
+        diagnostic, error = _safe_json(diagnostic_json)
+    except UnicodeError:
+        return False
+    if error is not None or not isinstance(diagnostic, Mapping):
+        return False
+    array_artifact = diagnostic.get("diagnostic_array_artifact")
+    recorded_npz = (
+        array_artifact.get("path") if isinstance(array_artifact, Mapping) else None
+    )
+    try:
+        return bool(
+            isinstance(recorded_npz, str)
+            and Path(recorded_npz).expanduser().resolve() == diagnostic_npz
+            and array_artifact.get("sha256")
+            == source.get("diagnostic_npz_sha256")
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def _exact_pointer_artifacts_valid(
     payload: Mapping[str, Any], trusted_root: Path
 ) -> bool:
     trusted = trusted_root.expanduser().resolve()
 
     def proof_is_valid(proof: Any) -> bool:
-        artifact = proof.get("artifact") if isinstance(proof, Mapping) else None
-        if (
-            not isinstance(artifact, Mapping)
-            or not isinstance(artifact.get("path"), str)
-            or not isinstance(artifact.get("sha256"), str)
-        ):
+        if not isinstance(proof, Mapping):
             return False
-        artifact_path = Path(str(artifact["path"])).expanduser().resolve()
-        try:
-            artifact_path.relative_to(trusted)
-            return (
-                artifact_path.is_file()
-                and file_sha256(artifact_path) == artifact["sha256"]
+        artifact = proof.get("artifact")
+        if not isinstance(artifact, Mapping):
+            return False
+        return bool(
+            _authenticated_proof_file(
+                artifact.get("path"), artifact.get("sha256"), trusted
             )
-        except (OSError, ValueError):
-            return False
+            is not None
+            and _linked_source_artifact_is_valid(proof, trusted)
+        )
 
     if payload.get("exact_hessian_status") == "success" and (
         payload.get("minimum_validated") is not True
@@ -339,6 +396,8 @@ def _active_frequency_pointer_summary(
         "exact_hessian_corrections_used": payload.get(
             "exact_hessian_corrections_used"
         ),
+        "linked_hessian_cycle_limit": payload.get("linked_hessian_cycle_limit"),
+        "linked_hessian_cycles_used": payload.get("linked_hessian_cycles_used"),
         "exact_hessian_endpoint_id": payload.get("exact_hessian_endpoint_id"),
         "sign_outcomes": payload.get("sign_outcomes"),
         "pointer_path": str(pointer_path.resolve()),
@@ -1488,6 +1547,12 @@ def collect_job(
         "frequency_recovery_exact_hessian_corrections_used": frequency_pointer.get(
             "exact_hessian_corrections_used"
         ),
+        "frequency_recovery_linked_hessian_cycle_limit": frequency_pointer.get(
+            "linked_hessian_cycle_limit"
+        ),
+        "frequency_recovery_linked_hessian_cycles_used": frequency_pointer.get(
+            "linked_hessian_cycles_used"
+        ),
         "status": (
             "success"
             if all(diagnostics[stage]["status"] == "success" for stage in required_stages)
@@ -1733,6 +1798,26 @@ def aggregate_case(
         for row, _ in records
         if row.get("frequency_recovery_minimum_not_guaranteed") is True
     )
+    linked_hessian_cycle_limit_by_tag = {
+        str(row["tag"]): row["frequency_recovery_linked_hessian_cycle_limit"]
+        for row, _ in records
+        if isinstance(
+            row.get("frequency_recovery_linked_hessian_cycle_limit"), int
+        )
+        and not isinstance(
+            row.get("frequency_recovery_linked_hessian_cycle_limit"), bool
+        )
+    }
+    linked_hessian_cycles_used_by_tag = {
+        str(row["tag"]): row["frequency_recovery_linked_hessian_cycles_used"]
+        for row, _ in records
+        if isinstance(
+            row.get("frequency_recovery_linked_hessian_cycles_used"), int
+        )
+        and not isinstance(
+            row.get("frequency_recovery_linked_hessian_cycles_used"), bool
+        )
+    }
     return {
         "case_id": case_id,
         "direction": direction,
@@ -1759,6 +1844,12 @@ def aggregate_case(
             incomplete_frequency_tags
         ),
         "incomplete_frequency_recovery_tags": incomplete_frequency_tags,
+        "frequency_recovery_linked_hessian_cycle_limit_by_tag": (
+            linked_hessian_cycle_limit_by_tag
+        ),
+        "frequency_recovery_linked_hessian_cycles_used_by_tag": (
+            linked_hessian_cycles_used_by_tag
+        ),
         "contract": dict(contract) if contract is not None else None,
         "aggregation_errors": aggregation_errors,
         "models": models,
@@ -1787,6 +1878,8 @@ def _write_csv(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
         "frequency_recovery_minimum_validated",
         "frequency_recovery_exact_hessian_status",
         "frequency_recovery_exact_hessian_corrections_used",
+        "frequency_recovery_linked_hessian_cycle_limit",
+        "frequency_recovery_linked_hessian_cycles_used",
         "failure_stage",
         "failure_kind",
         "failure_type",

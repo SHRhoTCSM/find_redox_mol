@@ -5,6 +5,59 @@
 [direct_solvation_retry_policy.md](direct_solvation_retry_policy.md), 현재 scientific
 경계는 [protocol.md](protocol.md)를 우선한다.
 
+## 2026-08-21 — LIBE-style linked exact-Hessian frequency recovery 채택
+
+**결정:** Imaginary-frequency recovery를 LIBE의 frequency-flattening 알고리즘처럼
+`OPT→FREQ` linked cycle로 바꾼다. 실패한 Stage 5 `FREQ`가 계산한 current-center exact
+Cartesian Hessian을 같은 center에서 시작하는 affected-state `OPT`의 initial Hessian으로
+직접 전달하고, 최적화 뒤 독립 Stage 5 `FREQ`를 다시 수행한다. Reference failure는
+Stage 1→2→4→5, target failure는 Stage 4→5로 route한다. 새 Stage 5도 실패하면 그 새
+center의 exact Hessian을 다음 `OPT`에 연결하며 기본·최대 10 cycle 뒤 fail closed한다.
+근거 알고리즘은 LIBE dataset workflow의 frequency flattening이다
+([Scientific Data 8, 209 (2021), DOI 10.1038/s41597-021-00986-9](https://doi.org/10.1038/s41597-021-00986-9)).
+구현 policy identity는
+`frequency-recovery-v3-libe-linked-exact-hessian-cycles`다.
+
+**성공 gate:** LIBE가 workflow에서 허용한 작은 imaginary-frequency tolerance는
+채택하지 않는다. 이 프로젝트는 마지막 독립 Stage 5의 모든 projected frequency가
+엄격히 `>0 cm^-1`일 때만 `minimum_validated=true`로 승인한다. Frequency를 절댓값화,
+삭제 또는 clipping하지 않는다. 기존 `±0.10 Å` mode-displacement 파일은 진단
+evidence로 남을 수 있지만 기본 recovery branch 입력이나 accepted minimum이 아니다.
+
+**Hessian provenance:** 각 cycle은 source Stage 5 diagnostic JSON/NPZ의 immutable
+path/SHA, center geometry, method/state, parent/upstream artifact 및 ordered cycle
+ledger를 인증한다. NPZ의 `hessian_hartree_per_bohr2`가 기대 차원이고 finite인지 검증하며,
+fresh Hessian을 대신 계산하거나 tensor를 치환하지 않고 optimizer에 전달한다. Source
+center와 첫 optimizer geometry의 SHA/좌표 연속성, production-SCF energy 연속성 및
+geomeTRIC factory/kernel consumption proof가 없으면 fail closed한다. 일반 geometry
+checkpoint와 linked Hessian source는 혼합하지 않는다.
+
+**예산·중단·FORCE:** `--frequency-exact-hessian-max`와
+`FREQUENCY_EXACT_HESSIAN_MAX`의 기본값은 10이고 0은 비활성화이며 hard cap은 10이다.
+Cycle index, authenticated endpoint, branch root, parent snapshot path/SHA, optimizer
+flag와 center-seed policy를 child launch 전에 durable plan에 charge한다. `FORCE=0`은
+charged `running` cycle을 재과금 없이 같은 plan으로 resume하고 session, active pointer,
+pending-publication intent를 재인증한다. 10번째
+실패는 terminal이며 다음 invocation에서 자동 replay하지 않는다. `FORCE=1`은 이전
+session을 supersede한다. Non-success v2 displacement session도 linked ledger로 해석하지
+않고 v3로 supersede하며, 인증된 current success pointer는 보존한다.
+
+**Sequential reference/target:** Reference만 minimum이고 target이 nonminimum이면 전체
+success로 승격하지 않고 immutable `success_reference_state_only` proof와 pending
+pointer를 남긴다. 다음 `FORCE=0`은 selected Stage 1/2를 보존한 채 target Stage 4/5에
+독립적인 최대 10-cycle linked session을 시작한다. Direction별 pointer는 각 cycle의
+JSON/NPZ/ordered endpoint ledger를 인증해야 한다.
+
+**해석 경계와 후속 변경:** 이 결정은 아래 2026-08-20
+`displacement-tree 뒤 one-shot exact initial Hessian` 결정의 displacement-first,
+shared 3회 및 exact 1회 기본값을 폐기하고, 같은 날 `reference/target sequential minimum
+recovery` 결정의 signed-root/`3+1` 부분을 후속 변경한다. 또한 Hessian capability v3
+항목의 “frequency-recovery-v2가 계속 current”라는 문장을 supersede한다. 과거 항목은
+역사 기록으로 보존한다. 이 bridge는 일반 geometry-stagnation Hessian rebuild나
+alternate-backend `HessianCapabilityHandler`가 아니며, 성공은 선택한 state/geometry의
+harmonic local minimum만 뜻한다. SCF internal stability, lowest electronic root, global
+conformer minimum 또는 충분한 sampling을 증명하지 않는다.
+
 ## 2026-08-20 — Hessian capability v3와 exact-Hessian root continuity 채택
 
 **결정:** Current Hessian capability policy를

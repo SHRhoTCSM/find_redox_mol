@@ -934,49 +934,31 @@ class FrequencyFlatteningHandler(ErrorHandler):
 
     def corrections(self, event, evidence, attempt, history):
         details = event.details
-        # Phase 1 is always the bounded two-sign displacement tree.  The
-        # coordinator owns its shared cumulative ledger and only exposes the
-        # exact-Hessian phase after that ledger is explicitly exhausted.
-        actions = [
+        if not details.get("diagnostic_npz_path"):
+            return ()
+        # LIBE-style frequency flattening is a single sequential lineage:
+        # Stage 5's exact Hessian at the stationary center is linked into the
+        # next upstream optimization, followed by a fresh frequency gate.  A
+        # newly failed gate supplies the next cycle; mode displacements are
+        # deliberately not part of this policy.
+        return (
             self._action(
                 event,
-                "frequency_flatten_from_mode_displacements",
-                "Reoptimize both signs of each selected non-positive mode and retain only state-valid minima before repeating the Hessian.",
+                "frequency_flatten_with_exact_hessian",
+                "Link the authenticated Stage-5 center Hessian into the next optimization and repeat OPT/FREQ until the positive-frequency gate passes.",
                 parameters={
+                    "terminal_diagnostic_artifact": details.get("diagnostic_npz_path"),
                     "affected_state": details.get("state_label"),
-                    "seed_records": thaw_json(details.get("displaced_seed_xyz", ())),
-                    "sign_policy": "optimize_plus_and_minus",
-                    "selection": "lowest_energy_converged_state_valid_minimum",
+                    "linked_stage5_center_hessian_required": True,
+                    "optimization_then_frequency": True,
                     "positive_frequency_gate_required": True,
-                    "absolute_value_or_mode_drop_forbidden": True,
+                    "maximum_linked_cycles": 10,
                 },
                 invalidates=("affected_state_geometry_and_downstream",),
-                prerequisites=("mode_displacement_seeds",),
-                max_applications=3,
-            )
-        ]
-        if (
-            evidence.metadata.get("frequency_displacement_budget_exhausted") is True
-            and evidence.capabilities.get("optimizer_initial_hessian_capability") is True
-            and details.get("diagnostic_npz_path")
-        ):
-            actions.append(
-                self._action(
-                    event,
-                    "frequency_flatten_with_exact_hessian",
-                    "After displacement exhaustion, compute a fresh same-method exact Hessian at an authenticated nonzero seed, optimize, then recompute frequencies.",
-                    parameters={
-                        "terminal_diagnostic_artifact": details.get("diagnostic_npz_path"),
-                        "affected_state": details.get("state_label"),
-                        "fresh_same_method_hessian_required": True,
-                        "optimization_then_frequency": True,
-                        "positive_frequency_gate_required": True,
-                    },
-                    invalidates=("affected_state_geometry_and_downstream",),
-                    prerequisites=("optimizer_initial_hessian_capability", "verified_frequency_diagnostic"),
-                )
-            )
-        return tuple(actions)
+                prerequisites=("verified_frequency_diagnostic",),
+                max_applications=10,
+            ),
+        )
 
 
 DEFAULT_HANDLERS = (

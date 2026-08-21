@@ -548,6 +548,52 @@ def _frequency_failure_chain(
     return paths, failed, diagnostic, endpoint
 
 
+def _linked_frequency_failure_chain(root: Path, job: WorkflowJob):
+    paths, failed, diagnostic_path, _ = _frequency_failure_chain(root, job)
+    center_xyz = diagnostic_path.parent / "center.xyz"
+    center_xyz.write_text("1\ncenter\nH 0 0 0\n", encoding="utf-8")
+    center_geometry_sha256, _ = runner._xyz_geometry_identity(center_xyz)
+    diagnostic_npz = diagnostic_path.parent / "imaginary_frequency.npz"
+    diagnostic_npz.write_bytes(b"linked-Hessian fixture")
+
+    stage4 = json.loads(paths[4].read_text(encoding="utf-8"))
+    stage4["relaxed_geometry_sha256"] = center_geometry_sha256
+    _write_result(paths[4], stage4)
+
+    diagnostic = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+    diagnostic["geometry_sha256"] = center_geometry_sha256
+    diagnostic["state"] = {"charge": -1, "spin": 1}
+    diagnostic["nonpositive_mode_indices"] = [0]
+    diagnostic["displaced_seed_xyz"] = []
+    diagnostic["center_geometry_xyz"] = {
+        "path": str(center_xyz.resolve()),
+        "sha256": runner.file_sha256(center_xyz),
+        "geometry_sha256": center_geometry_sha256,
+        "purpose": "linked_exact_hessian_center",
+    }
+    diagnostic["diagnostic_array_artifact"] = {
+        "path": str(diagnostic_npz.resolve()),
+        "sha256": runner.file_sha256(diagnostic_npz),
+    }
+    _write_result(diagnostic_path, diagnostic)
+
+    failed["input_adiabatic_json_sha256"] = runner.file_sha256(paths[4])
+    failed["error"]["imaginary_frequency"]["diagnostic_npz_path"] = str(
+        diagnostic_npz.resolve()
+    )
+    _write_result(paths[5], failed)
+    endpoint = runner._frequency_endpoint_from_failure(
+        job=job,
+        trusted_job_root=root,
+        direction="reduction",
+        branch_paths=paths,
+        failed_result=failed,
+        linked_center=True,
+    )
+    assert endpoint is not None
+    return paths, failed, diagnostic_path, endpoint
+
+
 def _write_exact_success(
     request,
     job: WorkflowJob,
@@ -1273,28 +1319,31 @@ def test_nonzero_exit_preserves_structured_imaginary_frequency_failure(
     request = _request(tmp_path, number=5)
     diagnostic_dir = tmp_path / "frequency_diagnostic"
     diagnostic = diagnostic_dir / "imaginary_frequency.json"
-    plus = diagnostic_dir / "mode_0000_plus.xyz"
-    minus = diagnostic_dir / "mode_0000_minus.xyz"
+    center = diagnostic_dir / "center.xyz"
+    diagnostic_npz = diagnostic_dir / "imaginary_frequency.npz"
     diagnostic_dir.mkdir(parents=True, exist_ok=True)
-    plus.write_text("1\nplus\nH 0 0 0\n", encoding="utf-8")
-    minus.write_text("1\nminus\nH 0 0 0\n", encoding="utf-8")
+    center.write_text("1\ncenter\nH 0 0 0\n", encoding="utf-8")
+    diagnostic_npz.write_bytes(b"linked diagnostic fixture")
+    center_geometry_sha256, _ = runner._xyz_geometry_identity(center)
     _write_result(
         diagnostic,
         {
             "stage": "stage5_imaginary_frequency_diagnostic",
             "status": "failed_nonpositive_frequency_hard_gate",
             "state_label": "reduction_q_minus_1",
+            "state": {"charge": -1, "spin": 1},
             "diagnostic_json_path": str(diagnostic.resolve()),
-            "displaced_seed_xyz": [
-                {
-                    "mode_index_zero_based": 0,
-                    "frequency_cm1": -21.0,
-                    "plus_xyz_path": str(plus.resolve()),
-                    "plus_xyz_sha256": runner.file_sha256(plus),
-                    "minus_xyz_path": str(minus.resolve()),
-                    "minus_xyz_sha256": runner.file_sha256(minus),
-                }
-            ],
+            "geometry_sha256": center_geometry_sha256,
+            "center_geometry_xyz": {
+                "path": str(center.resolve()),
+                "sha256": runner.file_sha256(center),
+                "geometry_sha256": center_geometry_sha256,
+            },
+            "diagnostic_array_artifact": {
+                "path": str(diagnostic_npz.resolve()),
+                "sha256": runner.file_sha256(diagnostic_npz),
+            },
+            "displaced_seed_xyz": [],
         },
     )
 
@@ -1310,6 +1359,7 @@ def test_nonzero_exit_preserves_structured_imaginary_frequency_failure(
                     "imaginary_frequency": {
                         "state_label": "reduction_q_minus_1",
                         "diagnostic_json_path": str(diagnostic.resolve()),
+                        "diagnostic_npz_path": str(diagnostic_npz.resolve()),
                     },
                 },
             },
@@ -1362,7 +1412,7 @@ def test_nonzero_exit_preserves_structured_imaginary_frequency_failure(
     assert isinstance(replayed_decision["events"][0]["details"], dict)
 
 
-def test_shared_frequency_ledger_gates_before_leaf_correction_is_appended(
+def _legacy_shared_frequency_ledger_gates_before_leaf_correction_is_appended(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job = _job(tmp_path / "inputs")
@@ -3042,8 +3092,14 @@ def test_execute_job_preserves_detailed_frequency_selection_pointer(
     monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         runner,
-        "_frequency_seeds",
-        lambda result: ("reduction_q_minus_1", [{}], tmp_path / "diagnostic.json"),
+        "_linked_frequency_diagnostic",
+        lambda result: (
+            "reduction_q_minus_1",
+            tmp_path / "diagnostic.json",
+            {},
+            tmp_path / "center.xyz",
+            tmp_path / "diagnostic.npz",
+        ),
     )
     monkeypatch.setattr(runner, "_frequency_recovery", fake_recovery)
     result = runner.execute_job(
@@ -3143,8 +3199,14 @@ def test_shared_reference_frequency_warning_propagates_to_later_direction(
     monkeypatch.setattr(runner, "_is_current", lambda *args, **kwargs: True)
     monkeypatch.setattr(
         runner,
-        "_frequency_seeds",
-        lambda result: ("reference_q", [{}], tmp_path / "diagnostic.json"),
+        "_linked_frequency_diagnostic",
+        lambda result: (
+            "reference_q",
+            tmp_path / "diagnostic.json",
+            {},
+            tmp_path / "center.xyz",
+            tmp_path / "diagnostic.npz",
+        ),
     )
     monkeypatch.setattr(runner, "_frequency_recovery", fake_reference_recovery)
     result = runner.execute_job(
@@ -3598,7 +3660,7 @@ def test_frequency_score_uses_requested_model_and_affected_state() -> None:
     ) == (-101.3, "qrrho")
 
 
-def test_frequency_recovery_accepts_one_positive_sign_and_binds_provenance(
+def _legacy_frequency_recovery_accepts_one_positive_sign_and_binds_provenance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job = _job(tmp_path)
@@ -3751,7 +3813,7 @@ def test_frequency_recovery_accepts_one_positive_sign_and_binds_provenance(
     assert runner.file_sha256(first_stage5) == first_stage5_sha
 
 
-def test_nested_one_sign_recovery_warning_survives_two_outer_candidates(
+def _legacy_nested_one_sign_recovery_warning_survives_two_outer_candidates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job = _job(tmp_path)
@@ -3892,7 +3954,7 @@ def test_nested_one_sign_recovery_warning_survives_two_outer_candidates(
     assert pointer["minimum_not_guaranteed"] is True
 
 
-def test_failed_frequency_tree_is_durable_and_not_relaunched_by_force_zero(
+def _legacy_failed_frequency_tree_is_durable_and_not_relaunched_by_force_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job = _job(tmp_path)
@@ -4258,6 +4320,137 @@ def test_exact_hessian_budget_respects_all_retry_limits(tmp_path: Path) -> None:
         correction_snapshot=snapshot,
         displacement_used=3,
     )["effective_limit"] == 0
+
+
+def test_libe_linked_hessian_cycle_budget_and_ledger_are_durable(
+    tmp_path: Path,
+) -> None:
+    budget = runner._linked_hessian_budget_basis(
+        protocol=_protocol(tmp_path),
+        retry_policy=RetryPolicy(),
+        correction_snapshot={
+            "handler_used_before_action": 0,
+            "total_used_before_action": 0,
+        },
+    )
+    assert budget["protocol_limit"] == 10
+    assert budget["handler_remaining"] == 10
+    assert budget["effective_limit"] == 10
+
+    session_id = "linked-session"
+    session_path = tmp_path / "pipeline" / "session.json"
+    _write_result(
+        session_path,
+        {
+            "schema_version": 2,
+            "status": "running",
+            "frequency_recovery_session_id": session_id,
+            "linked_hessian_cycles_used": 1,
+            "linked_hessian_cycle_records": [
+                {"cycle_index": 0, "status": "running"}
+            ],
+        },
+    )
+    proof = {
+        "mode": runner.LINKED_INITIAL_HESSIAN_MODE,
+        "policy_version": runner.LINKED_INITIAL_HESSIAN_POLICY_VERSION,
+    }
+    updated = runner._update_linked_cycle_record(
+        session_path,
+        session_id=session_id,
+        cycle_index=0,
+        record_updates={
+            "status": "nonpositive_frequency",
+            "proof": proof,
+            "next_endpoint_id": "endpoint-2",
+        },
+        session_updates={
+            "next_linked_hessian_endpoint": {"endpoint_id": "endpoint-2"}
+        },
+    )
+    assert updated["linked_hessian_cycles_used"] == 1
+    assert updated["linked_hessian_cycle_records"] == [
+        {
+            "cycle_index": 0,
+            "status": "nonpositive_frequency",
+            "proof": proof,
+            "next_endpoint_id": "endpoint-2",
+        }
+    ]
+    assert json.loads(session_path.read_text(encoding="utf-8")) == updated
+
+    reference_updated = runner._update_linked_cycle_record(
+        session_path,
+        session_id=session_id,
+        cycle_index=0,
+        record_updates={
+            "status": "success_reference_state_only",
+            "proof": proof,
+            "stage_outcomes": {
+                "stage5": {"status": "frequency_recovery_required"}
+            },
+        },
+    )
+    reference_cycle = reference_updated["linked_hessian_cycle_records"][0]
+    assert reference_cycle["status"] == "success_reference_state_only"
+    assert reference_cycle["proof"] == proof
+    assert json.loads(session_path.read_text(encoding="utf-8")) == reference_updated
+
+
+def test_libe_endpoint_binds_stage5_center_geometry_and_hessian_npz(
+    tmp_path: Path,
+) -> None:
+    job = _job(tmp_path / "inputs")
+    _, _, diagnostic_path, endpoint = _linked_frequency_failure_chain(
+        tmp_path / "job", job
+    )
+    diagnostic = json.loads(diagnostic_path.read_text(encoding="utf-8"))
+    center = diagnostic["center_geometry_xyz"]
+    source_npz = diagnostic["diagnostic_array_artifact"]
+
+    assert diagnostic["displaced_seed_xyz"] == []
+    assert endpoint.seed_sign == "center"
+    assert endpoint.seed_path == Path(center["path"])
+    assert endpoint.seed_sha256 == center["sha256"]
+    assert endpoint.seed_geometry_sha256 == center["geometry_sha256"]
+    assert runner.file_sha256(Path(source_npz["path"])) == source_npz["sha256"]
+    assert endpoint.stage5_provenance_mode.endswith(
+        ";linked_stage5_center_hessian"
+    )
+
+
+def test_frequency_recovery_root_dispatches_only_to_libe_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _job(tmp_path / "inputs")
+    selected = {number: tmp_path / f"stage{number}.json" for number in (1, 2, 4, 5)}
+    captured = {}
+
+    def fake_libe(**kwargs):
+        captured.update(kwargs)
+        return selected
+
+    monkeypatch.setattr(runner, "_libe_frequency_recovery", fake_libe)
+    result = runner._frequency_recovery(
+        job=job,
+        job_root=tmp_path / "job",
+        direction="reduction",
+        base_paths={},
+        failed=runner.StageOutcome(
+            "frequency_recovery_required",
+            _request(tmp_path / "failed", number=5),
+            {},
+        ),
+        protocol=_protocol(tmp_path / "protocol"),
+        force=0,
+        run_id="linked-root-dispatch",
+        retry_policy=RetryPolicy(),
+        dry_run=False,
+    )
+
+    assert result == selected
+    assert captured["direction"] == "reduction"
+    assert captured["selection_metadata"] is None
 
 
 def test_exact_hessian_request_never_combines_with_geometry_checkpoint(
@@ -4734,7 +4927,7 @@ def test_frequency_endpoint_rejects_tampered_dependency_chain(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize("legacy_status", ["running", "failed"])
-def test_v1_exhausted_frequency_session_migrates_once_without_resetting_tree(
+def _legacy_v1_exhausted_frequency_session_migrates_once_without_resetting_tree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     legacy_status: str,
@@ -4866,7 +5059,7 @@ def test_v1_exhausted_frequency_session_migrates_once_without_resetting_tree(
     assert calls == 1
 
 
-def test_v1_migration_with_no_remaining_handler_budget_stays_terminal(
+def _legacy_v1_migration_with_no_remaining_handler_budget_stays_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_root = tmp_path / "job"
@@ -4966,7 +5159,7 @@ def test_v1_migration_with_no_remaining_handler_budget_stays_terminal(
     assert terminal["exact_hessian_status"] == "disabled_by_retry_budget"
 
 
-def test_live_displacement_tree_exhausts_three_before_one_exact_escalation(
+def _legacy_live_displacement_tree_exhausts_three_before_one_exact_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_root = tmp_path / "job"

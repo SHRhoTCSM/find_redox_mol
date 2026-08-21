@@ -243,28 +243,82 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _authenticated_proof_file(
+    raw_path: Any, raw_sha256: Any, trusted_root: Path
+) -> Optional[Path]:
+    if not isinstance(raw_path, str) or not isinstance(raw_sha256, str):
+        return None
+    try:
+        candidate = Path(raw_path).expanduser().resolve()
+        candidate.relative_to(trusted_root)
+        if not candidate.is_file() or _file_sha256(candidate) != raw_sha256:
+            return None
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _linked_source_artifact_is_valid(
+    proof: Mapping[str, Any], trusted_root: Path
+) -> bool:
+    """Authenticate both Stage-5 artifacts behind a linked Hessian proof."""
+
+    if proof.get("mode") != "linked_stage5_exact_hessian":
+        return True
+    source = proof.get("source_artifact")
+    if (
+        not isinstance(source, Mapping)
+        or source.get("array_name") != "hessian_hartree_per_bohr2"
+    ):
+        return False
+    diagnostic_json = _authenticated_proof_file(
+        source.get("diagnostic_json_path"),
+        source.get("diagnostic_json_sha256"),
+        trusted_root,
+    )
+    diagnostic_npz = _authenticated_proof_file(
+        source.get("diagnostic_npz_path"),
+        source.get("diagnostic_npz_sha256"),
+        trusted_root,
+    )
+    if diagnostic_json is None or diagnostic_npz is None:
+        return False
+    try:
+        diagnostic = _load_json(diagnostic_json)
+        if not isinstance(diagnostic, Mapping):
+            return False
+        array_artifact = diagnostic.get("diagnostic_array_artifact")
+        if not isinstance(array_artifact, Mapping):
+            return False
+        recorded_npz = array_artifact.get("path")
+        return bool(
+            isinstance(recorded_npz, str)
+            and Path(recorded_npz).expanduser().resolve() == diagnostic_npz
+            and array_artifact.get("sha256")
+            == source.get("diagnostic_npz_sha256")
+        )
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return False
+
+
 def _exact_pointer_artifact_is_valid(
     pointer: Mapping[str, Any], trusted_root: Path
 ) -> bool:
     trusted = trusted_root.expanduser().resolve()
 
     def proof_is_valid(proof: Any) -> bool:
-        artifact = proof.get("artifact") if isinstance(proof, Mapping) else None
-        if (
-            not isinstance(artifact, Mapping)
-            or not isinstance(artifact.get("path"), str)
-            or not isinstance(artifact.get("sha256"), str)
-        ):
+        if not isinstance(proof, Mapping):
             return False
-        artifact_path = Path(str(artifact["path"])).expanduser().resolve()
-        try:
-            artifact_path.relative_to(trusted)
-            return (
-                artifact_path.is_file()
-                and _file_sha256(artifact_path) == artifact["sha256"]
+        artifact = proof.get("artifact")
+        if not isinstance(artifact, Mapping):
+            return False
+        return bool(
+            _authenticated_proof_file(
+                artifact.get("path"), artifact.get("sha256"), trusted
             )
-        except (OSError, ValueError):
-            return False
+            is not None
+            and _linked_source_artifact_is_valid(proof, trusted)
+        )
 
     if pointer.get("exact_hessian_status") == "success" and (
         pointer.get("minimum_validated") is not True
@@ -486,6 +540,8 @@ def _authenticated_active_pointer_safety(
         "exact_hessian_corrections_used": pointer.get(
             "exact_hessian_corrections_used"
         ),
+        "linked_hessian_cycle_limit": pointer.get("linked_hessian_cycle_limit"),
+        "linked_hessian_cycles_used": pointer.get("linked_hessian_cycles_used"),
         "exact_hessian_endpoint_id": pointer.get("exact_hessian_endpoint_id"),
         "sign_outcomes": dict(sign_outcomes)
         if isinstance(sign_outcomes, Mapping)
@@ -2668,6 +2724,40 @@ def _sampled_state_minima(
             data["_collector_frequency_recovery"].get("sign_outcomes"), Mapping
         )
     }
+    linked_hessian_cycle_limit_by_tag = {
+        tag: data["_collector_frequency_recovery"]["linked_hessian_cycle_limit"]
+        for tag, data in tagged_results
+        if isinstance(data.get("_collector_frequency_recovery"), Mapping)
+        and isinstance(
+            data["_collector_frequency_recovery"].get(
+                "linked_hessian_cycle_limit"
+            ),
+            int,
+        )
+        and not isinstance(
+            data["_collector_frequency_recovery"].get(
+                "linked_hessian_cycle_limit"
+            ),
+            bool,
+        )
+    }
+    linked_hessian_cycles_used_by_tag = {
+        tag: data["_collector_frequency_recovery"]["linked_hessian_cycles_used"]
+        for tag, data in tagged_results
+        if isinstance(data.get("_collector_frequency_recovery"), Mapping)
+        and isinstance(
+            data["_collector_frequency_recovery"].get(
+                "linked_hessian_cycles_used"
+            ),
+            int,
+        )
+        and not isinstance(
+            data["_collector_frequency_recovery"].get(
+                "linked_hessian_cycles_used"
+            ),
+            bool,
+        )
+    }
     models: Dict[str, Dict[str, Any]] = {}
     models["electronic"] = _state_minimum_model(
         tagged_results,
@@ -2720,6 +2810,12 @@ def _sampled_state_minima(
         "incomplete_frequency_recovery_tags": incomplete_frequency_tags,
         "partial_sign_frequency_recovery_tags": partial_sign_tags,
         "frequency_recovery_sign_outcomes_by_tag": sign_outcomes_by_tag,
+        "frequency_recovery_linked_hessian_cycle_limit_by_tag": (
+            linked_hessian_cycle_limit_by_tag
+        ),
+        "frequency_recovery_linked_hessian_cycles_used_by_tag": (
+            linked_hessian_cycles_used_by_tag
+        ),
         "contract": contract,
         "models": models,
         "computed_V_vs_Li_electronic": models["electronic"]["electrode_potential_V"],
@@ -2839,6 +2935,12 @@ def main() -> int:
             )
             row["frequency_recovery_exact_hessian_corrections_used"] = (
                 pointer_safety.get("exact_hessian_corrections_used")
+            )
+            row["frequency_recovery_linked_hessian_cycle_limit"] = (
+                pointer_safety.get("linked_hessian_cycle_limit")
+            )
+            row["frequency_recovery_linked_hessian_cycles_used"] = (
+                pointer_safety.get("linked_hessian_cycles_used")
             )
             row["frequency_recovery_sign_outcomes"] = pointer_safety.get(
                 "sign_outcomes"

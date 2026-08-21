@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tempfile
 from types import SimpleNamespace
 
@@ -152,6 +153,151 @@ def test_exact_initial_hessian_is_scf_gated_persisted_and_given_to_geometric(
         "exact_initial_hessian_root_consistency"
     ]
     assert root_gate["absolute_energy_delta_hartree"] == pytest.approx(0.0)
+
+
+@pytest.mark.unit
+def test_linked_stage5_hessian_is_loaded_without_backend_recomputation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import pyscf.geomopt.geometric_solver as geometric_solver
+
+    mf = _MF()
+    geometry_hash, elements, coordinates = redox_common._runtime_geometry_identity(
+        mf.mol
+    )
+    hessian = np.asarray(
+        [[[[2.5, 0.0, 0.0], [0.0, 3.5, 0.0], [0.0, 0.0, 4.5]]]]
+    )
+    center_xyz = tmp_path / "center.xyz"
+    center_xyz.write_text("1\ncenter\nHe 0 0 0\n", encoding="utf-8")
+    diagnostic_npz = tmp_path / "diagnostic.npz"
+    np.savez_compressed(
+        diagnostic_npz,
+        hessian_hartree_per_bohr2=hessian,
+        center_coordinates_angstrom=coordinates,
+        center_elements=np.asarray(elements),
+    )
+    diagnostic_json = tmp_path / "diagnostic.json"
+    diagnostic = {
+        "stage": "stage5_imaginary_frequency_diagnostic",
+        "status": "failed_nonpositive_frequency_hard_gate",
+        "tag": "fixture",
+        "state_label": "reference_q",
+        "state": {"charge": 0, "spin": 0},
+        "geometry_sha256": geometry_hash,
+        "method_signature": "a" * 64,
+        "center_electronic_energy_hartree": -2.0,
+        "center_scf": {
+            "converged": True,
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "converged": True,
+                    "level_shift": 0.0,
+                    "damp": 0.0,
+                }
+            ],
+        },
+        "center_geometry_xyz": {
+            "path": str(center_xyz.resolve()),
+            "sha256": redox_common.file_sha256(center_xyz),
+            "geometry_sha256": geometry_hash,
+            "purpose": "stage5_linked_exact_hessian_initial_geometry",
+        },
+        "diagnostic_array_artifact": {
+            "path": str(diagnostic_npz.resolve()),
+            "sha256": redox_common.file_sha256(diagnostic_npz),
+        },
+        "hessian": {
+            "mode": "mf_hessian_backend_component_fd_allowed",
+            "hessian_api": "mf.Hessian().kernel",
+            "allowlist_match": True,
+            "project_numerical_hessian": False,
+            "full_numerical_hessian": False,
+            "finite_difference_fallback_allowed": False,
+            "symmetry": {
+                "relative_antisymmetry_before_symmetrization": 0.0,
+                "max_relative_antisymmetry": 1.0e-5,
+            },
+        },
+    }
+    diagnostic_json.write_text(json.dumps(diagnostic), encoding="utf-8")
+    source = {
+        "source": "stage5_linked_exact_hessian",
+        "diagnostic_json_path": str(diagnostic_json.resolve()),
+        "diagnostic_json_sha256": redox_common.file_sha256(diagnostic_json),
+        "diagnostic_npz_path": str(diagnostic_npz.resolve()),
+        "diagnostic_npz_sha256": redox_common.file_sha256(diagnostic_npz),
+        "seed_xyz_path": str(center_xyz.resolve()),
+        "seed_xyz_sha256": redox_common.file_sha256(center_xyz),
+        "center_geometry_sha256": geometry_hash,
+        "center_electronic_energy_hartree": -2.0,
+        "method_signature": "a" * 64,
+        "selected_sign": "center",
+    }
+    context = _context(mf)
+    context["frequency_recovery"] = dict(source)
+    events: list[str] = []
+
+    def forbidden_backend_hessian(owner):
+        raise AssertionError("linked Stage-5 Hessian must not be recomputed")
+
+    def fake_run_scf(owner, **kwargs):
+        events.append("scf")
+        owner.converged = True
+        return -2.0, {
+            "converged": True,
+            "solver": kwargs["solver"],
+            "attempts": [{"attempt": 1, "converged": True}],
+        }
+
+    optimized = SimpleNamespace(label="optimized")
+
+    def fake_kernel(method, **kwargs):
+        events.append("optimizer")
+        assert kwargs["hessian"] is True
+        scanner = method.nuc_grad_method().as_scanner()
+        assert np.array_equal(scanner.base.Hessian().kernel(), hessian)
+        energy, gradient = scanner(mf.mol)
+        assert energy == pytest.approx(-2.0)
+        assert np.array_equal(gradient, np.zeros((1, 3)))
+        return True, optimized
+
+    monkeypatch.setattr(
+        redox_common, "_compute_backend_exact_hessian", forbidden_backend_hessian
+    )
+    monkeypatch.setattr(redox_common, "run_scf_with_retry", fake_run_scf)
+    monkeypatch.setattr(geometric_solver, "kernel", fake_kernel)
+
+    artifact = tmp_path / "linked.exact_initial_hessian.txt"
+    mol, info = redox_common.run_geometry_optimization(
+        mf,
+        maxsteps=8,
+        exact_initial_hessian=True,
+        initial_hessian_artifact_path=artifact,
+        initial_hessian_context=context,
+        linked_initial_hessian_source=source,
+    )
+
+    assert mol is optimized
+    assert events == ["optimizer", "scf"]
+    evidence = info["initial_hessian"]
+    assert evidence["mode"] == redox_common.LINKED_INITIAL_HESSIAN_MODE
+    assert (
+        evidence["policy_version"]
+        == redox_common.LINKED_INITIAL_HESSIAN_POLICY_VERSION
+    )
+    assert evidence["used"] is True
+    assert evidence["source_artifact"]["diagnostic_npz_sha256"] == (
+        redox_common.file_sha256(diagnostic_npz)
+    )
+    assert evidence["source_artifact"]["array_name"] == (
+        "hessian_hartree_per_bohr2"
+    )
+    assert evidence["root_consistency_gate"][
+        "absolute_energy_delta_hartree"
+    ] == pytest.approx(0.0)
 
 
 @pytest.mark.unit

@@ -577,6 +577,88 @@ def test_exact_hessian_pointer_safety_requires_immutable_proof_artifact(
     ) == {}
 
 
+def test_linked_hessian_pointer_authenticates_stage5_source_artifacts(
+    tmp_path: Path,
+) -> None:
+    tag = "LiEC2_conf01"
+    job_root = tmp_path / "jobs" / tag
+    branch = job_root / "frequency_recovery" / "reduction" / "linked_cycle_001"
+    selected_paths = _write_authenticated_chain(branch, tag)
+    artifact = branch / "results_stage4" / "reduction" / "hessian" / "exact.txt"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_text("1.0\n", encoding="utf-8")
+    diagnostic_npz = (
+        branch
+        / "results_stage5"
+        / "reduction"
+        / "frequency_diagnostics"
+        / "imaginary.npz"
+    )
+    diagnostic_npz.parent.mkdir(parents=True, exist_ok=True)
+    diagnostic_npz.write_bytes(b"authenticated-stage5-hessian")
+    diagnostic_json = diagnostic_npz.with_suffix(".json")
+    diagnostic_json.write_text(
+        json.dumps(
+            {
+                "diagnostic_array_artifact": {
+                    "path": str(diagnostic_npz.resolve()),
+                    "sha256": collect._file_sha256(diagnostic_npz),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    proof = {
+        "mode": "linked_stage5_exact_hessian",
+        "source_artifact": {
+            "diagnostic_json_path": str(diagnostic_json.resolve()),
+            "diagnostic_json_sha256": collect._file_sha256(diagnostic_json),
+            "diagnostic_npz_path": str(diagnostic_npz.resolve()),
+            "diagnostic_npz_sha256": collect._file_sha256(diagnostic_npz),
+            "array_name": "hessian_hartree_per_bohr2",
+        },
+        "artifact": {
+            "path": str(artifact.resolve()),
+            "sha256": collect._file_sha256(artifact),
+        },
+    }
+    pointer = job_root / "pipeline" / "active_paths.reduction.json"
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text(
+        json.dumps(
+            {
+                "status": "selected_frequency_recovery",
+                "tag": tag,
+                "direction": "reduction",
+                "minimum_validated": True,
+                "exact_hessian_status": "success",
+                "exact_hessian_proof": proof,
+                "linked_hessian_cycle_limit": 10,
+                "linked_hessian_cycles_used": 3,
+                "stage_result_paths": {
+                    str(stage): str(path) for stage, path in selected_paths.items()
+                },
+                "stage_result_sha256": {
+                    str(stage): collect._file_sha256(path)
+                    for stage, path in selected_paths.items()
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    safety = collect._authenticated_active_pointer_safety(
+        job_root, tag, "reduction"
+    )
+    assert safety["linked_hessian_cycle_limit"] == 10
+    assert safety["linked_hessian_cycles_used"] == 3
+
+    diagnostic_npz.write_bytes(b"tampered-stage5-hessian")
+    assert collect._authenticated_active_pointer_safety(
+        job_root, tag, "reduction"
+    ) == {}
+
+
 def test_current_manifest_exposes_expected_tags_by_n(tmp_path: Path) -> None:
     manifest = {
         "jobs": [
@@ -1360,6 +1442,8 @@ def test_one_sign_frequency_recovery_marks_sampled_minimum_not_guaranteed() -> N
     data["_collector_frequency_recovery"] = {
         "partial_sign_success": True,
         "minimum_not_guaranteed": True,
+        "linked_hessian_cycle_limit": 10,
+        "linked_hessian_cycles_used": 2,
         "sign_outcomes": {
             "plus": {"status": "success"},
             "minus": {"status": "failed"},
@@ -1376,6 +1460,12 @@ def test_one_sign_frequency_recovery_marks_sampled_minimum_not_guaranteed() -> N
     assert summary["frequency_recovery_sign_outcomes_by_tag"]["conf01"][
         "minus"
     ]["status"] == "failed"
+    assert summary["frequency_recovery_linked_hessian_cycle_limit_by_tag"] == {
+        "conf01": 10
+    }
+    assert summary["frequency_recovery_linked_hessian_cycles_used_by_tag"] == {
+        "conf01": 2
+    }
     assert summary["warning"] == "sampled_minimum_not_guaranteed"
 
 

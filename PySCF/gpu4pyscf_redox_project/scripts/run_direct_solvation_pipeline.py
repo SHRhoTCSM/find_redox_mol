@@ -66,7 +66,7 @@ STAGE_NAME = {
     5: "stage5_direct_solution_thermochemistry",
 }
 FREQUENCY_RECOVERY_POLICY_VERSION = (
-    "frequency-recovery-v2-displacement-tree-then-exact-initial-hessian"
+    "frequency-recovery-v3-libe-linked-exact-hessian-cycles"
 )
 PENDING_COMMON_REFERENCE_POLICY_VERSION = (
     "pending-common-reference-v1-authenticated-sequential-state-recovery"
@@ -74,6 +74,8 @@ PENDING_COMMON_REFERENCE_POLICY_VERSION = (
 SUPPORTED_REDOX_DIRECTIONS = ("reduction", "oxidation")
 EXACT_INITIAL_HESSIAN_MODE = "fresh_same_method_exact_hessian"
 EXACT_INITIAL_HESSIAN_POLICY_VERSION = "exact-initial-hessian-v1"
+LINKED_INITIAL_HESSIAN_MODE = "linked_stage5_exact_hessian"
+LINKED_INITIAL_HESSIAN_POLICY_VERSION = "linked-exact-initial-hessian-v1"
 FREQUENCY_POINTER_SAFETY_KEYS = (
     "frequency_recovery_session_id",
     "frequency_recovery_source_attempt_id",
@@ -99,8 +101,12 @@ FREQUENCY_POINTER_SAFETY_KEYS = (
     "exact_hessian_endpoint",
     "exact_hessian_proof",
     "exact_hessian_recoveries",
+    "linked_hessian_cycle_limit",
+    "linked_hessian_cycles_used",
+    "linked_hessian_cycle_records",
     "minimum_validated",
     "both_signs_succeeded",
+    "sign_sampling_policy",
     "partial_sign_success",
     "minimum_not_guaranteed",
     "selected_candidate_nested_frequency_recovery_safety",
@@ -504,7 +510,7 @@ class Protocol:
     scf_recovery_seed_basis: Optional[str] = "def2-svp"
     scf_recovery_final_seed_basis: Optional[str] = "def2-tzvp"
     scf_recovery_newton: bool = True
-    frequency_exact_hessian_max: int = 1
+    frequency_exact_hessian_max: int = 10
 
     def identity(self) -> Dict[str, Any]:
         return {
@@ -741,12 +747,10 @@ class FrequencyCorrectionLedger:
 
 @dataclass(frozen=True)
 class FrequencyEscalationEndpoint:
-    """Hash-bound nonminimum reached after a real displaced reoptimization.
+    """Hash-bound nonminimum and its authenticated next-OPT seed.
 
-    The exact-Hessian phase is intentionally outside ``RetryEngine``'s normal
-    handler selection: it becomes eligible only after the shared displacement
-    tree ledger is exhausted.  Persisting this record makes that phase both
-    crash-resumable and immune to selecting a mutable/stale branch by path.
+    V3 endpoints use the Stage-5 Hessian center (``seed_sign='center'``).
+    ``plus`` remains readable solely for successful v2 pointer compatibility.
     """
 
     endpoint_id: str
@@ -2387,13 +2391,12 @@ def _geometry_checkpoint_plan(
     job_lock_fd: Optional[int] = None,
 ) -> Tuple[List[str], Tuple[ArtifactRecord, ...]]:
     if "--optimizer-exact-initial-hessian" in request.command:
-        # The CalcFC-like branch is cryptographically bound to its original
-        # nonzero frequency seed.  Combining that seed triple with a later
-        # geometry checkpoint is both rejected by Stage 1/4 and scientifically
-        # invalid unless a new exact Hessian is computed at the checkpoint.
-        # Optional SCF/resource retries therefore replay the authenticated seed
-        # from pristine inputs; geometry actions that require a checkpoint fail
-        # closed instead of silently dropping either provenance contract.
+        # A v3 branch is cryptographically bound to the Stage-5 center geometry
+        # and its already-computed exact Hessian.  Combining that artifact set
+        # with a later geometry checkpoint is both rejected by Stage 1/4 and
+        # scientifically invalid.  Optional SCF/resource retries therefore
+        # replay the authenticated center/Hessian inputs; geometry actions that
+        # require a checkpoint fail closed instead of dropping provenance.
         if required:
             raise ActionExecutionError(
                 "exact-initial-Hessian recovery cannot use a geometry checkpoint; "
@@ -3476,18 +3479,28 @@ class StageExecutor:
             trusted_inputs = _artifacts_intact(attempt.input_artifacts)
             trusted_pristine_inputs = _artifacts_intact(pristine_inputs)
             trusted_sources_available = _artifact_sources_available(pristine_inputs)
+            verified_frequency_diagnostic = False
             verified_frequency_seeds = False
             verified_frequency_state_label: Optional[str] = None
             if request.number == 5:
                 try:
-                    verified_frequency_state_label, _, _ = _frequency_seeds(
-                        evidence_result
-                    )
+                    (
+                        verified_frequency_state_label,
+                        _,
+                        _,
+                        _,
+                        _,
+                    ) = _linked_frequency_diagnostic(evidence_result)
+                    verified_frequency_diagnostic = True
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    verified_frequency_diagnostic = False
+                try:
+                    _frequency_seeds(evidence_result)
                     verified_frequency_seeds = True
                 except (OSError, RuntimeError, TypeError, ValueError):
                     verified_frequency_seeds = False
             if (
-                verified_frequency_seeds
+                verified_frequency_diagnostic
                 and self.frequency_correction_ledger is not None
                 and self.frequency_correction_ledger.state_label == "reference_q"
                 and verified_frequency_state_label != "reference_q"
@@ -3525,7 +3538,7 @@ class StageExecutor:
                 "configured_electronic_guess_registry": bool(
                     request.electronic_state_policy.get("electronic_guesses")
                 ),
-                "verified_frequency_diagnostic": verified_frequency_seeds,
+                "verified_frequency_diagnostic": verified_frequency_diagnostic,
                 # The canonical target SCF already runs the complete bounded
                 # damping/shift/de-shift/zero-cleanup ladder.  Repeating the
                 # old 600/900-cycle profile is deliberately disabled.
@@ -3822,6 +3835,8 @@ class StageExecutor:
 
 
 def _frequency_seeds(result: Mapping[str, Any]) -> Tuple[str, List[Mapping[str, Any]], Path]:
+    """Authenticate legacy v2 plus/minus displacement artifacts."""
+
     error = result.get("error")
     diagnostic = error.get("imaginary_frequency") if isinstance(error, Mapping) else None
     if not isinstance(diagnostic, Mapping):
@@ -3879,6 +3894,100 @@ def _frequency_seeds(result: Mapping[str, Any]) -> Tuple[str, List[Mapping[str, 
     if not ordered:
         raise RuntimeError("Frequency diagnostic has no verified seed records")
     return state_label, ordered, diagnostic_path
+
+
+def _linked_frequency_diagnostic(
+    result: Mapping[str, Any],
+) -> Tuple[str, Path, Mapping[str, Any], Path, Path]:
+    """Authenticate the Stage-5 center/NPZ contract without displacement seeds."""
+
+    error = result.get("error")
+    reference = (
+        error.get("imaginary_frequency") if isinstance(error, Mapping) else None
+    )
+    if not isinstance(reference, Mapping):
+        reference = result.get("imaginary_frequency")
+    if not isinstance(reference, Mapping):
+        raise RuntimeError(
+            "linked frequency recovery requires structured Stage-5 diagnostics"
+        )
+    state_label = reference.get("state_label")
+    raw_diagnostic_path = reference.get("diagnostic_json_path")
+    if not isinstance(state_label, str) or not state_label or not isinstance(
+        raw_diagnostic_path, str
+    ) or not raw_diagnostic_path.strip():
+        raise RuntimeError("linked frequency diagnostic lacks state/path identity")
+    diagnostic_path = Path(raw_diagnostic_path).expanduser().resolve()
+    diagnostic, parse_errors = _load_result(diagnostic_path)
+    if parse_errors:
+        raise RuntimeError(parse_errors[0])
+    recorded_self = diagnostic.get("diagnostic_json_path")
+    state = diagnostic.get("state")
+    if (
+        diagnostic.get("stage") != "stage5_imaginary_frequency_diagnostic"
+        or diagnostic.get("status")
+        != "failed_nonpositive_frequency_hard_gate"
+        or diagnostic.get("state_label") != state_label
+        or not isinstance(recorded_self, str)
+        or Path(recorded_self).expanduser().resolve() != diagnostic_path
+        or not isinstance(state, Mapping)
+        or isinstance(state.get("charge"), bool)
+        or not isinstance(state.get("charge"), int)
+        or isinstance(state.get("spin"), bool)
+        or not isinstance(state.get("spin"), int)
+    ):
+        raise RuntimeError("linked frequency diagnostic base contract mismatch")
+
+    center = diagnostic.get("center_geometry_xyz")
+    array_artifact = diagnostic.get("diagnostic_array_artifact")
+    if not isinstance(center, Mapping) or not isinstance(array_artifact, Mapping):
+        raise RuntimeError("linked frequency diagnostic lacks center/NPZ artifacts")
+    raw_center_path = center.get("path")
+    center_sha256 = center.get("sha256")
+    raw_npz_path = array_artifact.get("path")
+    npz_sha256 = array_artifact.get("sha256")
+    if not all(
+        isinstance(value, str) and bool(value)
+        for value in (
+            raw_center_path,
+            center_sha256,
+            raw_npz_path,
+            npz_sha256,
+        )
+    ):
+        raise RuntimeError("linked frequency diagnostic artifact binding is invalid")
+    center_path = Path(str(raw_center_path)).expanduser().resolve()
+    npz_path = Path(str(raw_npz_path)).expanduser().resolve()
+    try:
+        center_path.relative_to(diagnostic_path.parent)
+        npz_path.relative_to(diagnostic_path.parent)
+    except ValueError as exc:
+        raise RuntimeError(
+            "linked frequency artifacts are outside their diagnostic directory"
+        ) from exc
+    if (
+        not center_path.is_file()
+        or file_sha256(center_path) != center_sha256
+        or not npz_path.is_file()
+        or file_sha256(npz_path) != npz_sha256
+    ):
+        raise RuntimeError("linked frequency diagnostic artifact hash mismatch")
+    center_geometry_sha256, _ = _xyz_geometry_identity(center_path)
+    if (
+        center.get("geometry_sha256") != center_geometry_sha256
+        or diagnostic.get("geometry_sha256") != center_geometry_sha256
+    ):
+        raise RuntimeError("linked frequency center geometry identity mismatch")
+    referenced_npz = reference.get("diagnostic_npz_path")
+    if (
+        referenced_npz is not None
+        and (
+            not isinstance(referenced_npz, str)
+            or Path(referenced_npz).expanduser().resolve() != npz_path
+        )
+    ):
+        raise RuntimeError("linked frequency diagnostic NPZ reference mismatch")
+    return state_label, diagnostic_path, diagnostic, center_path, npz_path
 
 
 def _json_identity_sha256(value: Mapping[str, Any]) -> str:
@@ -3945,10 +4054,19 @@ def _authenticated_reference_partial_success(
         if source_direction == "reduction"
         else "oxidation_q_plus_1"
     )
+    linked_center = False
     try:
-        failure_state, _, diagnostic_path = _frequency_seeds(failed_result)
+        failure_state, diagnostic_path, _, _, _ = _linked_frequency_diagnostic(
+            failed_result
+        )
+        linked_center = True
     except (OSError, RuntimeError, TypeError, ValueError):
-        return None
+        # Already-published v2 pointers remain readable, but new LIBE partial
+        # publications authenticate the Stage-5 center/NPZ contract above.
+        try:
+            failure_state, _, diagnostic_path = _frequency_seeds(failed_result)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
     if failure_state != expected_target:
         return None
     try:
@@ -3979,6 +4097,7 @@ def _authenticated_reference_partial_success(
             5: failed_path,
         },
         failed_result=failed_result,
+        linked_center=linked_center,
     )
     if (
         authenticated_endpoint is None
@@ -5151,6 +5270,7 @@ def _supersede_pending_common_reference_sessions(
             not in {
                 "running",
                 "pending_pointer_publication",
+                "pending_linked_pointer_publication",
                 "pending_target_frequency_recovery",
             }
         ):
@@ -5315,11 +5435,30 @@ def _frequency_endpoint_from_failure(
     branch_paths: Mapping[int, Path],
     failed_result: Mapping[str, Any],
     allow_legacy_stage5_provenance: bool = False,
+    linked_center: bool = False,
 ) -> Optional[FrequencyEscalationEndpoint]:
-    """Authenticate a terminal nonminimum and select one nonzero CalcFC seed."""
+    """Authenticate a terminal nonminimum and its next optimization seed.
 
+    The v3/LIBE policy binds the exact Stage-5 Hessian center.  The historical
+    positive normal-mode orientation remains available only for v2 records.
+    """
+
+    seed_records: List[Mapping[str, Any]] = []
+    linked_seed_path: Optional[Path] = None
     try:
-        state_label, seed_records, diagnostic_path = _frequency_seeds(failed_result)
+        if linked_center:
+            (
+                state_label,
+                diagnostic_path,
+                diagnostic,
+                linked_seed_path,
+                _,
+            ) = _linked_frequency_diagnostic(failed_result)
+        else:
+            state_label, seed_records, diagnostic_path = _frequency_seeds(
+                failed_result
+            )
+            diagnostic = _safe_load(diagnostic_path)
         affected_stage = _affected_frequency_stage(state_label, direction)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return None
@@ -5331,7 +5470,6 @@ def _frequency_endpoint_from_failure(
     except ValueError:
         return None
     parent = _safe_load(parent_path)
-    diagnostic = _safe_load(diagnostic_path)
     stage5_path = Path(branch_paths[5]).expanduser().resolve()
     stage5_result = _safe_load(stage5_path)
     stage5_error = stage5_result.get("error")
@@ -5374,12 +5512,38 @@ def _frequency_endpoint_from_failure(
         or not math.isfinite(center_energy)
     ):
         return None
-    # Mode eigenvector signs are arbitrary.  Once the best terminal basin has
-    # been selected, use the authenticated positive orientation of its worst
-    # mode as the one bounded nonzero seed; the final Hessian gate, not this
-    # orientation label, decides whether the result is a minimum.
-    seed_record = seed_records[0]
-    seed_path = Path(str(seed_record["plus_xyz_path"])).expanduser().resolve()
+    if linked_center:
+        if linked_seed_path is None:
+            return None
+        seed_path = linked_seed_path
+        raw_mode_indices = diagnostic.get("nonpositive_mode_indices")
+        if not isinstance(raw_mode_indices, list) or len(raw_mode_indices) != len(
+            frequencies
+        ):
+            return None
+        try:
+            mode_indices = tuple(int(value) for value in raw_mode_indices)
+        except (TypeError, ValueError):
+            return None
+        if (
+            any(
+                isinstance(value, bool) or not isinstance(value, int)
+                for value in raw_mode_indices
+            )
+            or any(value < 0 for value in mode_indices)
+            or len(set(mode_indices)) != len(mode_indices)
+        ):
+            return None
+        worst_position = min(range(len(frequencies)), key=frequencies.__getitem__)
+        mode_index_zero_based = mode_indices[worst_position]
+        seed_sign = "center"
+    else:
+        # Mode eigenvector signs are arbitrary.  Legacy v2 selected the
+        # authenticated positive orientation as one nonzero seed.
+        seed_record = seed_records[0]
+        seed_path = Path(str(seed_record["plus_xyz_path"])).expanduser().resolve()
+        mode_index_zero_based = int(seed_record["mode_index_zero_based"])
+        seed_sign = "plus"
     try:
         seed_path.relative_to(diagnostic_path.parent)
     except ValueError:
@@ -5499,11 +5663,15 @@ def _frequency_endpoint_from_failure(
         seed_path=seed_path,
         seed_sha256=file_sha256(seed_path),
         seed_geometry_sha256=seed_geometry_sha256,
-        seed_sign="plus",
-        mode_index_zero_based=int(seed_record["mode_index_zero_based"]),
+        seed_sign=seed_sign,
+        mode_index_zero_based=mode_index_zero_based,
         least_frequency_cm1=min(frequencies),
         center_energy_hartree=center_energy,
-        stage5_provenance_mode=stage5_provenance_mode,
+        stage5_provenance_mode=(
+            f"{stage5_provenance_mode};linked_stage5_center_hessian"
+            if linked_center
+            else stage5_provenance_mode
+        ),
         stage_paths=stage_paths,
         stage_sha256=stage_hashes,
     )
@@ -5572,7 +5740,10 @@ def _frequency_endpoint_from_record(
             return None
     except (OSError, ValueError):
         return None
-    if endpoint.affected_stage not in {1, 4} or endpoint.seed_sign != "plus":
+    if endpoint.affected_stage not in {1, 4} or endpoint.seed_sign not in {
+        "plus",
+        "center",
+    }:
         return None
     if endpoint.parent_path != endpoint.stage_paths.get(endpoint.affected_stage):
         return None
@@ -5591,6 +5762,7 @@ def _frequency_endpoint_from_record(
         allow_legacy_stage5_provenance=(
             endpoint.stage5_provenance_mode.startswith("legacy_")
         ),
+        linked_center=endpoint.seed_sign == "center",
     )
     if recomputed is None or recomputed.to_dict() != endpoint.to_dict():
         return None
@@ -5837,6 +6009,25 @@ def _exact_hessian_proof(
     method = result.get(method_key)
     expected_method_signature = parent.get(signature_key)
     result_method_signature = result.get(signature_key)
+    linked_stage5 = endpoint.seed_sign == "center"
+    expected_initial_mode = (
+        LINKED_INITIAL_HESSIAN_MODE
+        if linked_stage5
+        else EXACT_INITIAL_HESSIAN_MODE
+    )
+    expected_initial_policy = (
+        LINKED_INITIAL_HESSIAN_POLICY_VERSION
+        if linked_stage5
+        else EXACT_INITIAL_HESSIAN_POLICY_VERSION
+    )
+    expected_scf_phase = (
+        "linked_stage5_exact_hessian_source"
+        if linked_stage5
+        else "exact_initial_hessian"
+    )
+    source_artifact = (
+        initial.get("source_artifact") if isinstance(initial, Mapping) else None
+    )
 
     def integer(value: Any) -> Optional[int]:
         return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -5868,8 +6059,8 @@ def _exact_hessian_proof(
         or initial.get("requested") is not True
         or initial.get("prepared") is not True
         or initial.get("used") is not True
-        or initial.get("mode") != EXACT_INITIAL_HESSIAN_MODE
-        or initial.get("policy_version") != EXACT_INITIAL_HESSIAN_POLICY_VERSION
+        or initial.get("mode") != expected_initial_mode
+        or initial.get("policy_version") != expected_initial_policy
         or initial.get("starting_geometry_sha256")
         != endpoint.seed_geometry_sha256
         or integer(initial.get("charge")) != expected_charge
@@ -5898,8 +6089,11 @@ def _exact_hessian_proof(
         or recovery.get("seed_xyz_sha256") != endpoint.seed_sha256
         or recovery.get("parent_result_json_sha256") != endpoint.parent_sha256
         or recovery.get("selected_sign") != endpoint.seed_sign
-        or recovery.get("mode_index_zero_based")
-        != endpoint.mode_index_zero_based
+        or (
+            not linked_stage5
+            and recovery.get("mode_index_zero_based")
+            != endpoint.mode_index_zero_based
+        )
         or not isinstance(recovery_start, Mapping)
         or recovery_start.get("diagnostic_json_sha256")
         != endpoint.diagnostic_sha256
@@ -5907,11 +6101,14 @@ def _exact_hessian_proof(
         or recovery_start.get("parent_result_json_sha256")
         != endpoint.parent_sha256
         or recovery_start.get("selected_sign") != endpoint.seed_sign
-        or recovery_start.get("mode_index_zero_based")
-        != endpoint.mode_index_zero_based
+        or (
+            not linked_stage5
+            and recovery_start.get("mode_index_zero_based")
+            != endpoint.mode_index_zero_based
+        )
         or not isinstance(scf_gate, Mapping)
         or scf_gate.get("converged") is not True
-        or scf_gate.get("phase") != "exact_initial_hessian"
+        or scf_gate.get("phase") != expected_scf_phase
         or scf_gate.get("hessian_evaluated_only_after_convergence") is not True
         or not isinstance(scf_gate.get("attempts"), list)
         or not scf_gate.get("attempts")
@@ -5946,6 +6143,57 @@ def _exact_hessian_proof(
         or artifact.get("units") != "hartree_per_bohr2"
     ):
         return None
+    linked_source_proof: Optional[Dict[str, Any]] = None
+    if linked_stage5:
+        diagnostic = _safe_load(endpoint.diagnostic_path)
+        diagnostic_array = diagnostic.get("diagnostic_array_artifact")
+        if not isinstance(diagnostic_array, Mapping):
+            return None
+        raw_npz_path = diagnostic_array.get("path")
+        raw_npz_sha = diagnostic_array.get("sha256")
+        if not isinstance(raw_npz_path, str) or not isinstance(raw_npz_sha, str):
+            return None
+        diagnostic_npz = Path(raw_npz_path).expanduser().resolve()
+        try:
+            diagnostic_npz.relative_to(endpoint.diagnostic_path.parent)
+        except ValueError:
+            return None
+        expected_source_state = {
+            "charge": expected_charge,
+            "spin": expected_spin,
+        }
+        if (
+            not isinstance(source_artifact, Mapping)
+            or source_artifact.get("diagnostic_json_path")
+            != str(endpoint.diagnostic_path)
+            or source_artifact.get("diagnostic_json_sha256")
+            != endpoint.diagnostic_sha256
+            or source_artifact.get("diagnostic_npz_path")
+            != str(diagnostic_npz)
+            or source_artifact.get("diagnostic_npz_sha256") != raw_npz_sha
+            or source_artifact.get("array_name")
+            != "hessian_hartree_per_bohr2"
+            or source_artifact.get("source_geometry_sha256")
+            != endpoint.seed_geometry_sha256
+            or source_artifact.get("source_method_signature")
+            != expected_method_signature
+            or source_artifact.get("source_state") != expected_source_state
+            or not diagnostic_npz.is_file()
+            or file_sha256(diagnostic_npz) != raw_npz_sha
+            or recovery.get("diagnostic_npz_path") != str(diagnostic_npz)
+            or recovery.get("diagnostic_npz_sha256") != raw_npz_sha
+            or recovery_start.get("diagnostic_npz_path")
+            != str(diagnostic_npz)
+            or recovery_start.get("diagnostic_npz_sha256") != raw_npz_sha
+            or recovery.get("hessian_recomputed") is not False
+            or recovery_start.get("hessian_recomputed") is not False
+        ):
+            return None
+        linked_source_proof = {
+            **dict(source_artifact),
+            "diagnostic_npz_path": str(diagnostic_npz),
+            "diagnostic_npz_sha256": file_sha256(diagnostic_npz),
+        }
     evaluations = (
         optimizer_scf_gate.get("evaluations")
         if isinstance(optimizer_scf_gate, Mapping)
@@ -6103,8 +6351,8 @@ def _exact_hessian_proof(
     except (OSError, UnicodeError, TypeError, ValueError):
         return None
     return {
-        "policy_version": EXACT_INITIAL_HESSIAN_POLICY_VERSION,
-        "mode": EXACT_INITIAL_HESSIAN_MODE,
+        "policy_version": expected_initial_policy,
+        "mode": expected_initial_mode,
         "prepared": True,
         "starting_geometry_sha256": initial["starting_geometry_sha256"],
         "seed_xyz_sha256": endpoint.seed_sha256,
@@ -6141,6 +6389,11 @@ def _exact_hessian_proof(
                 else None
             ),
         },
+        **(
+            {"source_artifact": linked_source_proof}
+            if linked_source_proof is not None
+            else {}
+        ),
         "artifact": {
             **dict(artifact),
             "path": str(artifact_path),
@@ -6164,7 +6417,7 @@ def _run_exact_hessian_escalation(
     session_id: str,
     tree_budget: FrequencyCorrectionLedger,
 ) -> Optional[Dict[int, Path]]:
-    """Run or resume the one charged CalcFC-equivalent recovery branch."""
+    """Decode/resume the legacy v2 one-shot exact-Hessian branch."""
 
     session = _safe_load(session_path)
     exact_limit = int(session.get("exact_hessian_correction_budget", 0))
@@ -6566,6 +6819,1011 @@ def _run_exact_hessian_escalation(
     return dict(branch_paths)
 
 
+def _linked_hessian_budget_basis(
+    *,
+    protocol: Protocol,
+    retry_policy: RetryPolicy,
+    correction_snapshot: Mapping[str, Any],
+) -> Dict[str, int]:
+    """Bound one LIBE cycle lineage by every configured retry ceiling."""
+
+    def count(key: str) -> int:
+        value = correction_snapshot.get(key, 0)
+        return (
+            int(value)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            else 0
+        )
+
+    protocol_limit = max(0, min(10, int(protocol.frequency_exact_hessian_max)))
+    handler_before = count("handler_used_before_action")
+    total_before = count("total_used_before_action")
+    handler_limit = int(
+        retry_policy.handler_budgets.get("FrequencyFlatteningHandler", 0)
+    )
+    action_limit = int(
+        retry_policy.action_budgets.get(
+            "FrequencyFlatteningHandler:frequency_flatten_with_exact_hessian",
+            protocol_limit,
+        )
+    )
+    handler_remaining = max(0, handler_limit - handler_before)
+    total_remaining = max(
+        0, int(retry_policy.max_total_corrections) - total_before
+    )
+    effective = min(
+        protocol_limit,
+        max(0, action_limit),
+        handler_remaining,
+        total_remaining,
+    )
+    return {
+        "protocol_limit": protocol_limit,
+        "exact_action_limit": max(0, action_limit),
+        "handler_used_before_lineage": handler_before,
+        "handler_remaining": handler_remaining,
+        "total_used_before_lineage": total_before,
+        "total_remaining": total_remaining,
+        "effective_limit": max(0, effective),
+    }
+
+
+def _update_linked_cycle_record(
+    session_path: Path,
+    *,
+    session_id: str,
+    cycle_index: int,
+    record_updates: Mapping[str, Any],
+    session_updates: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically update exactly one already-charged linked-Hessian cycle."""
+
+    session = _safe_load(session_path)
+    if (
+        session.get("schema_version") != 2
+        or session.get("frequency_recovery_session_id") != session_id
+    ):
+        raise RuntimeError("linked-Hessian session identity changed")
+    raw_records = session.get("linked_hessian_cycle_records")
+    if not isinstance(raw_records, list) or not 0 <= cycle_index < len(raw_records):
+        raise RuntimeError("linked-Hessian cycle ledger is malformed")
+    record = raw_records[cycle_index]
+    if (
+        not isinstance(record, Mapping)
+        or record.get("cycle_index") != cycle_index
+    ):
+        raise RuntimeError("linked-Hessian cycle identity changed")
+    records = [dict(item) for item in raw_records]
+    records[cycle_index] = {**dict(record), **dict(record_updates)}
+    updated = {
+        **dict(session),
+        **dict(session_updates or {}),
+        "linked_hessian_cycle_records": records,
+        "updated_at": time.time(),
+    }
+    _atomic_json(session_path, updated)
+    return updated
+
+
+def _libe_frequency_recovery(
+    *,
+    job: WorkflowJob,
+    job_root: Path,
+    direction: str,
+    base_paths: Mapping[int, Path],
+    failed: StageOutcome,
+    protocol: Protocol,
+    force: int,
+    run_id: str,
+    retry_policy: RetryPolicy,
+    dry_run: bool,
+    admission: Optional[GpuAdmissionController],
+    job_lock_fd: Optional[int],
+    selection_metadata: Optional[Dict[str, Any]],
+) -> Optional[Dict[int, Path]]:
+    """Run/resume sequential Stage5-Hessian -> OPT -> FREQ cycles.
+
+    Each failed frequency gate supplies the exact center Hessian and center XYZ
+    for the next cycle.  A cycle is charged before launching any subprocess;
+    FORCE=0 may resume only that immutable running plan and never gains a free
+    calculation after a crash.
+    """
+
+    if dry_run:
+        return None
+    initial_endpoint = _frequency_endpoint_from_failure(
+        job=job,
+        trusted_job_root=job_root,
+        direction=direction,
+        branch_paths=base_paths,
+        failed_result=failed.result,
+        linked_center=True,
+    )
+    if initial_endpoint is None:
+        raise RuntimeError(
+            "LIBE recovery requires an authenticated Stage-5 center Hessian"
+        )
+    decision = failed.decision if isinstance(failed.decision, Mapping) else {}
+    raw_snapshot = decision.get("correction_budget_snapshot")
+    correction_snapshot = (
+        raw_snapshot if isinstance(raw_snapshot, Mapping) else {}
+    )
+    budget = _linked_hessian_budget_basis(
+        protocol=protocol,
+        retry_policy=retry_policy,
+        correction_snapshot=correction_snapshot,
+    )
+    cycle_limit = int(budget["effective_limit"])
+    if cycle_limit < 1:
+        return None
+
+    source_attempt_id = str(decision.get("source_attempt_id") or "unbound-source")
+    raw_action = decision.get("action")
+    action_id = (
+        failed.action.action_id
+        if failed.action is not None
+        else str(raw_action.get("action_id") or "unbound-action")
+        if isinstance(raw_action, Mapping)
+        else "unbound-action"
+    )
+    session_id = uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        "|".join(
+            (
+                FREQUENCY_RECOVERY_POLICY_VERSION,
+                job.tag,
+                direction,
+                initial_endpoint.state_label,
+                source_attempt_id,
+                action_id,
+                initial_endpoint.diagnostic_sha256,
+                initial_endpoint.parent_sha256,
+                run_id if force == 1 else "force-zero-lineage",
+            )
+        ),
+    ).hex
+    session_root = job_root / "pipeline" / "frequency_recovery_sessions"
+    session_path = session_root / f"session_{session_id}.json"
+
+    # V2 displacement sessions cannot be interpreted as linked-Hessian cycle
+    # ledgers.  Preserve successful active pointers, but retire every matching
+    # non-success session rather than guessing at a resume point.
+    active_pointer = _safe_load(
+        job_root / "pipeline" / f"active_paths.{direction}.json"
+    )
+    active_pointer_session_id = (
+        active_pointer.get("frequency_recovery_session_id")
+        if (
+            active_pointer.get("status") == "selected_frequency_recovery"
+            and active_pointer.get("tag") == job.tag
+            and active_pointer.get("direction") == direction
+            and isinstance(
+                active_pointer.get("frequency_recovery_session_id"), str
+            )
+            and active_pointer.get("frequency_recovery_session_id")
+        )
+        else None
+    )
+    resumable_statuses = {
+        "running",
+        "pending_linked_pointer_publication",
+        "pending_pointer_publication",
+        "pending_target_frequency_recovery",
+    }
+    deterministic_current: List[Tuple[Path, Mapping[str, Any]]] = []
+    active_success: List[Tuple[Path, Mapping[str, Any]]] = []
+    resumable_current: List[Tuple[Path, Mapping[str, Any]]] = []
+    if force == 0 and session_root.is_dir():
+        for candidate_path in sorted(session_root.glob("session_*.json")):
+            candidate = _safe_load(candidate_path)
+            if not (
+                candidate.get("tag") == job.tag
+                and candidate.get("direction") == direction
+                and candidate.get("state_label") == initial_endpoint.state_label
+                and candidate.get("diagnostic_sha256")
+                == initial_endpoint.diagnostic_sha256
+                and candidate.get("parent_sha256") == initial_endpoint.parent_sha256
+            ):
+                continue
+            if (
+                candidate.get("schema_version") == 2
+                and candidate.get("frequency_recovery_policy_version")
+                == FREQUENCY_RECOVERY_POLICY_VERSION
+            ):
+                candidate_id = candidate.get("frequency_recovery_session_id")
+                if candidate_id == session_id:
+                    deterministic_current.append((candidate_path, candidate))
+                if (
+                    candidate.get("status") == "success"
+                    and active_pointer_session_id is not None
+                    and candidate_id == active_pointer_session_id
+                ):
+                    active_success.append((candidate_path, candidate))
+                elif candidate.get("status") in resumable_statuses:
+                    resumable_current.append((candidate_path, candidate))
+                continue
+            if candidate.get("status") != "success":
+                _atomic_json(
+                    candidate_path,
+                    {
+                        **dict(candidate),
+                        "status": "superseded_by_frequency_policy_v3",
+                        "superseded_by_policy_version": (
+                            FREQUENCY_RECOVERY_POLICY_VERSION
+                        ),
+                        "superseded_at": time.time(),
+                    },
+                )
+    # The active selection wins over an unrelated interrupted
+    # attempt.  Without one, exactly one resumable session may be continued.
+    # The deterministic terminal session is retained only as a fail-closed
+    # record; unrelated historical terminal sessions are deliberately ignored.
+    if (
+        len(active_success) > 1
+        or len(resumable_current) > 1
+        or len(deterministic_current) > 1
+    ):
+        raise RuntimeError(
+            "multiple live LIBE sessions match one immutable frequency failure"
+        )
+    matching_current = (
+        active_success
+        if active_success
+        else resumable_current
+        if resumable_current
+        else deterministic_current
+    )
+    if len(matching_current) > 1:
+        raise RuntimeError(
+            "multiple live LIBE sessions match one immutable frequency failure"
+        )
+    if matching_current:
+        session_path, session = matching_current[0]
+        raw_id = session.get("frequency_recovery_session_id")
+        if not isinstance(raw_id, str) or not raw_id:
+            raise RuntimeError("matched LIBE session has no identity")
+        if session_path != session_root / f"session_{raw_id}.json":
+            raise RuntimeError("matched LIBE session path is noncanonical")
+        session_id = raw_id
+    else:
+        session = _safe_load(session_path)
+
+    if session:
+        if (
+            session.get("schema_version") != 2
+            or session.get("frequency_recovery_session_id") != session_id
+            or session.get("frequency_recovery_policy_version")
+            != FREQUENCY_RECOVERY_POLICY_VERSION
+            or session.get("tag") != job.tag
+            or session.get("direction") != direction
+            or session.get("diagnostic_sha256")
+            != initial_endpoint.diagnostic_sha256
+            or session.get("parent_sha256") != initial_endpoint.parent_sha256
+        ):
+            raise RuntimeError("LIBE frequency session identity is corrupt")
+        if session.get("status") == "pending_linked_pointer_publication":
+            pending = session.get("pending_active_pointer_payload")
+            if not isinstance(pending, Mapping):
+                raise RuntimeError("pending LIBE pointer payload is missing")
+            raw_paths = pending.get("stage_result_paths")
+            raw_hashes = pending.get("stage_result_sha256")
+            if not isinstance(raw_paths, Mapping) or not isinstance(
+                raw_hashes, Mapping
+            ):
+                raise RuntimeError("pending LIBE pointer artifact map is missing")
+            pending_paths: Dict[int, Path] = {}
+            for number in (1, 2, 4, 5):
+                bound = _trusted_hashed_path(
+                    raw_paths.get(str(number)),
+                    raw_hashes.get(str(number)),
+                    trusted_root=job_root,
+                )
+                if bound is None:
+                    raise RuntimeError("pending LIBE pointer artifact changed")
+                pending_paths[number] = bound
+            if pending.get("state_label") == "reference_q":
+                _publish_full_common_reference(
+                    job=job,
+                    job_root=job_root,
+                    source_direction=direction,
+                    selected=pending_paths,
+                    source_payload=pending,
+                    session_path=session_path,
+                    session_id=session_id,
+                    protocol=protocol,
+                    session_updates={
+                        "exact_hessian_status": "success",
+                        "minimum_validated": True,
+                    },
+                )
+            else:
+                if not (
+                    _top_level_exact_hessian_proof_valid(
+                        pending,
+                        selected=pending_paths,
+                        job_root=job_root,
+                        job=job,
+                        direction=direction,
+                        protocol=protocol,
+                    )
+                    and _exact_hessian_recoveries_valid(
+                        pending,
+                        selected=pending_paths,
+                        job_root=job_root,
+                        job=job,
+                        direction=direction,
+                        protocol=protocol,
+                    )
+                ):
+                    raise RuntimeError("pending LIBE pointer proof is invalid")
+                _atomic_json(
+                    job_root / "pipeline" / f"active_paths.{direction}.json",
+                    pending,
+                )
+                current_pending = _safe_load(session_path)
+                _atomic_json(
+                    session_path,
+                    {
+                        **dict(current_pending),
+                        "status": "success",
+                        "pending_linked_pointer_publication_complete": True,
+                        "completed_at": time.time(),
+                    },
+                )
+            session = _safe_load(session_path)
+        pointer = _safe_load(
+            job_root / "pipeline" / f"active_paths.{direction}.json"
+        )
+        if (
+            session.get("status") == "success"
+            and pointer.get("status") == "selected_frequency_recovery"
+            and pointer.get("frequency_recovery_session_id") == session_id
+        ):
+            selected_existing = _active_paths(
+                job_root,
+                job.tag,
+                direction,
+                force=0,
+                job=job,
+                protocol=protocol,
+            )
+            canonical = _canonical_paths(job_root, job.tag, direction)
+            if any(
+                selected_existing[number] != canonical[number]
+                for number in (1, 2, 4, 5)
+            ):
+                if selection_metadata is not None:
+                    selection_metadata.update(_frequency_pointer_safety(pointer))
+                return selected_existing
+        if session.get("status") not in {"running"}:
+            return None
+        recorded_limit = session.get("linked_hessian_cycle_limit")
+        if (
+            isinstance(recorded_limit, bool)
+            or not isinstance(recorded_limit, int)
+            or not 1 <= recorded_limit <= 10
+        ):
+            raise RuntimeError("LIBE cycle limit is corrupt")
+        cycle_limit = recorded_limit
+    else:
+        session = {
+            "schema_version": 2,
+            "status": "running",
+            "frequency_recovery_session_id": session_id,
+            "frequency_recovery_policy_version": FREQUENCY_RECOVERY_POLICY_VERSION,
+            "tag": job.tag,
+            "direction": direction,
+            "state_label": initial_endpoint.state_label,
+            "source_attempt_id": source_attempt_id,
+            "action_id": action_id,
+            "diagnostic_path": str(initial_endpoint.diagnostic_path),
+            "diagnostic_sha256": initial_endpoint.diagnostic_sha256,
+            "parent_path": str(initial_endpoint.parent_path),
+            "parent_sha256": initial_endpoint.parent_sha256,
+            "linked_hessian_budget_basis": budget,
+            "linked_hessian_cycle_limit": cycle_limit,
+            "linked_hessian_cycles_used": 0,
+            "linked_hessian_cycle_records": [],
+            # Backward-compatible aliases used by collectors/pointer safety.
+            "frequency_tree_correction_budget": 0,
+            "frequency_tree_corrections_used": 0,
+            "exact_hessian_correction_budget": cycle_limit,
+            "exact_hessian_corrections_used": 0,
+            "exact_hessian_status": "not_started",
+            "next_linked_hessian_endpoint": initial_endpoint.to_dict(),
+            "originating_run_id": run_id,
+            "force_mode": force,
+            "started_at": time.time(),
+        }
+        _atomic_json(session_path, session)
+
+    while True:
+        session = _safe_load(session_path)
+        used = session.get("linked_hessian_cycles_used")
+        records = session.get("linked_hessian_cycle_records")
+        if (
+            isinstance(used, bool)
+            or not isinstance(used, int)
+            or not isinstance(records, list)
+            or used != len(records)
+            or not 0 <= used <= cycle_limit
+        ):
+            raise RuntimeError("LIBE cycle ledger count is corrupt")
+
+        # success_reference_state_only is the intentional crash window between
+        # committing the proved cycle and publishing the common-reference
+        # pointer transaction.  Re-enter the immutable cycle plan to finish it.
+        resumed = bool(
+            records
+            and records[-1].get("status")
+            in {"running", "success_reference_state_only"}
+        )
+        if resumed:
+            cycle_index = used - 1
+            cycle_record = records[-1]
+            raw_endpoint = cycle_record.get("endpoint")
+        else:
+            if used >= cycle_limit:
+                _atomic_json(
+                    session_path,
+                    {
+                        **dict(session),
+                        "status": "exhausted",
+                        "exact_hessian_status": "exhausted",
+                        "completed_at": time.time(),
+                    },
+                )
+                return None
+            cycle_index = used
+            raw_endpoint = session.get("next_linked_hessian_endpoint")
+        endpoint = (
+            _frequency_endpoint_from_record(
+                raw_endpoint,
+                trusted_job_root=job_root,
+                job=job,
+                direction=direction,
+            )
+            if isinstance(raw_endpoint, Mapping)
+            else None
+        )
+        if endpoint is None or endpoint.seed_sign != "center":
+            raise RuntimeError("LIBE cycle endpoint no longer authenticates")
+
+        cycle_root = (
+            job_root
+            / "frequency_recovery"
+            / direction
+            / f"recovery_{session_id[:20]}_libe"
+            / f"cycle_{cycle_index + 1:02d}"
+        )
+        branch_paths = _canonical_paths(cycle_root, job.tag, direction)
+        if endpoint.affected_stage == 4:
+            branch_paths[1] = endpoint.stage_paths[1]
+            branch_paths[2] = endpoint.stage_paths[2]
+        parent_snapshot = _snapshot_parent(
+            endpoint.parent_path,
+            cycle_root / "provenance",
+            f"stage{endpoint.affected_stage}",
+        )
+        plan = {
+            "cycle_index": cycle_index,
+            "endpoint": endpoint.to_dict(),
+            "branch_root": str(cycle_root.resolve()),
+            "parent_snapshot_path": str(parent_snapshot.resolve()),
+            "parent_snapshot_sha256": file_sha256(parent_snapshot),
+            "optimizer_flag": "--optimizer-exact-initial-hessian",
+            "seed_selection_policy": "authenticated_stage5_hessian_center",
+            "selected_seed_orientation": "center",
+        }
+        if resumed:
+            persisted_plan = {
+                key: cycle_record.get(key) for key in plan
+            }
+            if persisted_plan != plan:
+                raise RuntimeError("durable LIBE cycle plan changed")
+        else:
+            cycle_record = {
+                **plan,
+                "status": "running",
+                "started_at": time.time(),
+            }
+            _atomic_json(
+                session_path,
+                {
+                    **dict(session),
+                    "status": "running",
+                    "linked_hessian_cycles_used": used + 1,
+                    "linked_hessian_cycle_records": [*records, cycle_record],
+                    "exact_hessian_corrections_used": used + 1,
+                    "exact_hessian_status": "running",
+                    "next_linked_hessian_endpoint": None,
+                    "updated_at": time.time(),
+                },
+            )
+
+        recovery_args = [
+            "--frequency-recovery-diagnostic-json",
+            str(endpoint.diagnostic_path),
+            "--frequency-recovery-seed-xyz",
+            str(endpoint.seed_path),
+            "--frequency-recovery-parent-json",
+            str(parent_snapshot),
+            "--optimizer-exact-initial-hessian",
+        ]
+        endpoint_diagnostic = _safe_load(endpoint.diagnostic_path)
+        endpoint_array = endpoint_diagnostic.get("diagnostic_array_artifact")
+        diagnostic_npz_path = (
+            _trusted_hashed_path(
+                endpoint_array.get("path"),
+                endpoint_array.get("sha256"),
+                trusted_root=job_root,
+            )
+            if isinstance(endpoint_array, Mapping)
+            else None
+        )
+        if diagnostic_npz_path is None:
+            raise RuntimeError("linked-Hessian diagnostic NPZ changed before launch")
+        executor = StageExecutor(
+            job=job,
+            job_root=cycle_root,
+            protocol=protocol,
+            force=0 if resumed else 1,
+            run_id=(
+                f"{run_id}:{job.tag}:{direction}:libe-cycle-{cycle_index + 1}"
+            ),
+            retry_policy=retry_policy,
+            dry_run=False,
+            admission=admission,
+            job_lock_fd=job_lock_fd,
+        )
+        sequence = (
+            [1, 2, 4, 5] if endpoint.affected_stage == 1 else [4, 5]
+        )
+        stage_outcomes: Dict[str, Any] = {}
+        proof: Optional[Dict[str, Any]] = None
+        terminal_outcome: Optional[StageOutcome] = None
+        for number in sequence:
+            extra = recovery_args if number == endpoint.affected_stage else ()
+            request = _stage_request(
+                job=job,
+                job_root=cycle_root,
+                paths=branch_paths,
+                stage=number,
+                direction=direction,
+                protocol=protocol,
+                extra_args=extra,
+                extra_input_artifacts=(
+                    (
+                        _artifact(
+                            endpoint.diagnostic_path,
+                            "linked_hessian_frequency_diagnostic",
+                        ),
+                        _artifact(
+                            endpoint.seed_path,
+                            "linked_hessian_center_seed",
+                        ),
+                        _artifact(
+                            diagnostic_npz_path,
+                            "linked_hessian_diagnostic_npz",
+                        ),
+                        _artifact(parent_snapshot, "linked_hessian_parent"),
+                    )
+                    if number == endpoint.affected_stage
+                    else ()
+                ),
+            )
+            outcome = executor.run(request, branch_paths)
+            stage_outcomes[f"stage{number}"] = {
+                "status": outcome.status,
+                "result_json": str(request.result_json.resolve()),
+                "result_sha256": (
+                    file_sha256(request.result_json)
+                    if request.result_json.is_file()
+                    else None
+                ),
+                "decision": outcome.decision,
+            }
+            if outcome.status not in {
+                "success",
+                "skipped_current",
+            }:
+                terminal_outcome = outcome
+                break
+            if number == endpoint.affected_stage:
+                proof = _exact_hessian_proof(
+                    request.result_json,
+                    output_dir=request.output_dir,
+                    endpoint=endpoint,
+                    protocol=protocol,
+                )
+                if proof is None:
+                    terminal_outcome = StageOutcome(
+                        "blocked",
+                        request,
+                        outcome.result,
+                        decision={
+                            "reason": "linked_exact_hessian_proof_missing_or_corrupt"
+                        },
+                    )
+                    break
+
+        if terminal_outcome is None:
+            stage5 = _safe_load(branch_paths[5])
+            try:
+                score, score_model = _frequency_candidate_score(
+                    stage5,
+                    state_label=endpoint.state_label,
+                    thermal_model=protocol.thermal_model,
+                )
+            except (RuntimeError, TypeError, ValueError) as exc:
+                _update_linked_cycle_record(
+                    session_path,
+                    session_id=session_id,
+                    cycle_index=cycle_index,
+                    record_updates={
+                        "status": "failed",
+                        "stage_outcomes": stage_outcomes,
+                        "failure_reason": (
+                            f"stage5_positive_result_invalid:{type(exc).__name__}:{exc}"
+                        ),
+                        "completed_at": time.time(),
+                    },
+                    session_updates={
+                        "status": "failed",
+                        "exact_hessian_status": "failed",
+                        "completed_at": time.time(),
+                    },
+                )
+                return None
+
+            exact_record = {
+                "status": "success",
+                "minimum_validated": True,
+                "affected_stage": endpoint.affected_stage,
+                "source_direction": direction,
+                "endpoint_id": endpoint.endpoint_id,
+                "seed_sha256": endpoint.seed_sha256,
+                "seed_geometry_sha256": endpoint.seed_geometry_sha256,
+                "seed_orientation": endpoint.seed_sign,
+                "endpoint_rank": list(endpoint.rank()),
+                "endpoint": endpoint.to_dict(),
+                "proof": proof,
+                "linked_hessian_cycle_count": cycle_index + 1,
+            }
+            raw_completed_records = _safe_load(session_path).get(
+                "linked_hessian_cycle_records", []
+            )
+            if (
+                not isinstance(raw_completed_records, list)
+                or len(raw_completed_records) != cycle_index + 1
+            ):
+                raise RuntimeError("linked-Hessian completion ledger changed")
+            completed_cycle_records = [
+                dict(item) for item in raw_completed_records
+            ]
+            completed_cycle_records[cycle_index] = {
+                **completed_cycle_records[cycle_index],
+                "status": "success",
+                "stage_outcomes": stage_outcomes,
+                "proof": proof,
+                "completed_at": time.time(),
+            }
+            pointer_payload = {
+                "schema_version": 1,
+                "status": "selected_frequency_recovery",
+                "tag": job.tag,
+                "direction": direction,
+                "frequency_recovery_policy_version": (
+                    FREQUENCY_RECOVERY_POLICY_VERSION
+                ),
+                "frequency_recovery_session_id": session_id,
+                "frequency_recovery_source_attempt_id": session.get(
+                    "source_attempt_id"
+                ),
+                "frequency_recovery_action_id": session.get("action_id"),
+                "frequency_recovery_diagnostic_sha256": (
+                    endpoint.diagnostic_sha256
+                ),
+                "selection_policy": (
+                    "libe_sequential_stage5_exact_hessian_center_opt_freq_"
+                    "until_positive_gate"
+                ),
+                "state_label": endpoint.state_label,
+                "selected_mode_index_zero_based": (
+                    endpoint.mode_index_zero_based
+                ),
+                "selected_sign": "center",
+                "selection_thermal_model": score_model,
+                "selected_state_gibbs_hartree": score,
+                "frequency_recovery_round": cycle_index,
+                "max_frequency_recovery_rounds": cycle_limit,
+                "frequency_tree_correction_budget": 0,
+                "frequency_tree_corrections_used": 0,
+                "linked_hessian_cycle_limit": cycle_limit,
+                "linked_hessian_cycles_used": cycle_index + 1,
+                "linked_hessian_cycle_records": completed_cycle_records,
+                "exact_hessian_correction_budget": cycle_limit,
+                "exact_hessian_corrections_used": cycle_index + 1,
+                "exact_hessian_status": "success",
+                "exact_hessian_endpoint_id": endpoint.endpoint_id,
+                "exact_hessian_seed_sha256": endpoint.seed_sha256,
+                "exact_hessian_seed_geometry_sha256": (
+                    endpoint.seed_geometry_sha256
+                ),
+                "exact_hessian_endpoint": endpoint.to_dict(),
+                "exact_hessian_endpoint_rank": list(endpoint.rank()),
+                "exact_hessian_endpoint_selection": {
+                    "policy": "sequential_cycle_order",
+                    "selected_endpoint_id": endpoint.endpoint_id,
+                    "selected_cycle_index": cycle_index,
+                },
+                "exact_hessian_seed_orientation": "center",
+                "exact_hessian_source_direction": direction,
+                "exact_hessian_recoveries": {
+                    str(endpoint.affected_stage): exact_record
+                },
+                "exact_hessian_proof": proof,
+                "minimum_validated": True,
+                "minimum_validation_scope": (
+                    "harmonic_local_minimum_for_the_selected_state_and_geometry; "
+                    "not_a_global_conformer_minimum_claim"
+                ),
+                "both_signs_succeeded": False,
+                "sign_sampling_policy": "not_applicable_libe_center_link",
+                "partial_sign_success": False,
+                "minimum_not_guaranteed": False,
+                "sign_outcomes": {
+                    "center": {
+                        "status": "success",
+                        "cycles_used": cycle_index + 1,
+                    }
+                },
+                "stage_result_paths": {
+                    str(number): str(branch_paths[number])
+                    for number in (1, 2, 4, 5)
+                },
+                "stage_result_sha256": {
+                    str(number): file_sha256(branch_paths[number])
+                    for number in (1, 2, 4, 5)
+                },
+            }
+            inherited_reference_safety = _authenticated_reference_safety_for_paths(
+                job_root=job_root,
+                job=job,
+                direction=direction,
+                protocol=protocol,
+                expected_paths=branch_paths,
+            )
+            pointer_payload = {
+                **pointer_payload,
+                **_merge_frequency_pointer_safety(
+                    pointer_payload, inherited_reference_safety
+                ),
+            }
+            _update_linked_cycle_record(
+                session_path,
+                session_id=session_id,
+                cycle_index=cycle_index,
+                record_updates={
+                    "status": "success",
+                    "stage_outcomes": stage_outcomes,
+                    "proof": proof,
+                    "completed_at": time.time(),
+                },
+                session_updates={
+                    "status": "pending_linked_pointer_publication",
+                    "exact_hessian_status": "success",
+                    "exact_hessian_proof": proof,
+                    "exact_hessian_recoveries": {
+                        str(endpoint.affected_stage): exact_record
+                    },
+                    "minimum_validated": True,
+                    "stage_result_paths": pointer_payload[
+                        "stage_result_paths"
+                    ],
+                    "stage_result_sha256": pointer_payload[
+                        "stage_result_sha256"
+                    ],
+                    "pending_active_pointer_payload": pointer_payload,
+                },
+            )
+            if endpoint.state_label == "reference_q":
+                _publish_full_common_reference(
+                    job=job,
+                    job_root=job_root,
+                    source_direction=direction,
+                    selected=branch_paths,
+                    source_payload=pointer_payload,
+                    session_path=session_path,
+                    session_id=session_id,
+                    protocol=protocol,
+                    session_updates={
+                        "exact_hessian_status": "success",
+                        "exact_hessian_proof": proof,
+                        "minimum_validated": True,
+                    },
+                )
+            else:
+                _atomic_json(
+                    job_root / "pipeline" / f"active_paths.{direction}.json",
+                    pointer_payload,
+                )
+                published = _safe_load(session_path)
+                _atomic_json(
+                    session_path,
+                    {
+                        **dict(published),
+                        "status": "success",
+                        "pending_linked_pointer_publication_complete": True,
+                        "completed_at": time.time(),
+                    },
+                )
+            if selection_metadata is not None:
+                selection_metadata.update(_frequency_pointer_safety(pointer_payload))
+            return dict(branch_paths)
+
+        # A Stage-1 linked cycle may finish the reference minimum and expose a
+        # target-state imaginary mode.  Publish the authenticated reference
+        # partial and let normal planning create the target's independent
+        # linked-Hessian session.
+        if (
+            terminal_outcome.request.number == 5
+            and endpoint.affected_stage == 1
+            and proof is not None
+        ):
+            partial_binding = _authenticated_reference_partial_success(
+                failed_result=terminal_outcome.result,
+                failed_stage5_path=terminal_outcome.request.result_json,
+                selected=branch_paths,
+                job=job,
+                source_direction=direction,
+                protocol=protocol,
+                trusted_job_root=job_root,
+            )
+            if partial_binding is not None:
+                exact_record = {
+                    "status": "success",
+                    "minimum_validated": True,
+                    "affected_stage": 1,
+                    "source_direction": direction,
+                    "endpoint_id": endpoint.endpoint_id,
+                    "seed_sha256": endpoint.seed_sha256,
+                    "seed_geometry_sha256": endpoint.seed_geometry_sha256,
+                    "seed_orientation": "center",
+                    "endpoint_rank": list(endpoint.rank()),
+                    "endpoint": endpoint.to_dict(),
+                    "proof": proof,
+                    "linked_hessian_cycle_count": cycle_index + 1,
+                }
+                updated_reference_session = _update_linked_cycle_record(
+                    session_path,
+                    session_id=session_id,
+                    cycle_index=cycle_index,
+                    record_updates={
+                        "status": "success_reference_state_only",
+                        "stage_outcomes": stage_outcomes,
+                        "proof": proof,
+                        "completed_at": time.time(),
+                    },
+                )
+                reference_safety = {
+                    "frequency_recovery_session_id": session_id,
+                    "frequency_recovery_source_attempt_id": session.get(
+                        "source_attempt_id"
+                    ),
+                    "frequency_recovery_action_id": session.get("action_id"),
+                    "frequency_recovery_diagnostic_sha256": (
+                        endpoint.diagnostic_sha256
+                    ),
+                    "selected_sign": "center",
+                    "frequency_recovery_round": cycle_index,
+                    "max_frequency_recovery_rounds": cycle_limit,
+                    "frequency_tree_correction_budget": 0,
+                    "frequency_tree_corrections_used": 0,
+                    "linked_hessian_cycle_limit": cycle_limit,
+                    "linked_hessian_cycles_used": cycle_index + 1,
+                    "linked_hessian_cycle_records": updated_reference_session.get(
+                        "linked_hessian_cycle_records", []
+                    ),
+                    "exact_hessian_correction_budget": cycle_limit,
+                    "exact_hessian_corrections_used": cycle_index + 1,
+                    "exact_hessian_status": "success",
+                    "exact_hessian_endpoint_id": endpoint.endpoint_id,
+                    "exact_hessian_seed_sha256": endpoint.seed_sha256,
+                    "exact_hessian_seed_geometry_sha256": (
+                        endpoint.seed_geometry_sha256
+                    ),
+                    "exact_hessian_endpoint": endpoint.to_dict(),
+                    "exact_hessian_endpoint_rank": list(endpoint.rank()),
+                    "exact_hessian_seed_orientation": "center",
+                    "exact_hessian_source_direction": direction,
+                    "exact_hessian_recoveries": {"1": exact_record},
+                    "exact_hessian_proof": proof,
+                    "minimum_validated": True,
+                    "both_signs_succeeded": False,
+                    "sign_sampling_policy": "not_applicable_libe_center_link",
+                    "partial_sign_success": False,
+                    "minimum_not_guaranteed": False,
+                    "sign_outcomes": {
+                        "center": {
+                            "status": "success_reference_state_only",
+                            "cycles_used": cycle_index + 1,
+                        }
+                    },
+                }
+                _publish_pending_common_reference(
+                    job=job,
+                    job_root=job_root,
+                    source_direction=direction,
+                    selected=branch_paths,
+                    session_path=session_path,
+                    session_id=session_id,
+                    partial_binding=partial_binding,
+                    reference_safety=reference_safety,
+                    protocol=protocol,
+                    session_updates={
+                        "exact_hessian_status": "success",
+                        "exact_hessian_proof": proof,
+                        "exact_hessian_recoveries": {"1": exact_record},
+                        "minimum_validated": True,
+                    },
+                )
+                return None
+
+        next_endpoint = (
+            _frequency_endpoint_from_failure(
+                job=job,
+                trusted_job_root=job_root,
+                direction=direction,
+                branch_paths=branch_paths,
+                failed_result=terminal_outcome.result,
+                linked_center=True,
+            )
+            if terminal_outcome.request.number == 5
+            and terminal_outcome.status
+            in {"frequency_recovery_required", "exhausted"}
+            else None
+        )
+        if next_endpoint is None or next_endpoint.state_label != endpoint.state_label:
+            _update_linked_cycle_record(
+                session_path,
+                session_id=session_id,
+                cycle_index=cycle_index,
+                record_updates={
+                    "status": "failed",
+                    "stage_outcomes": stage_outcomes,
+                    "failure_reason": (
+                        f"stage{terminal_outcome.request.number}_"
+                        f"{terminal_outcome.status}"
+                    ),
+                    "completed_at": time.time(),
+                },
+                session_updates={
+                    "status": "failed",
+                    "exact_hessian_status": "failed",
+                    "completed_at": time.time(),
+                },
+            )
+            return None
+        _update_linked_cycle_record(
+            session_path,
+            session_id=session_id,
+            cycle_index=cycle_index,
+            record_updates={
+                "status": "nonpositive_frequency",
+                "stage_outcomes": stage_outcomes,
+                "proof": proof,
+                "next_endpoint_id": next_endpoint.endpoint_id,
+                "completed_at": time.time(),
+            },
+            session_updates={
+                "status": "running",
+                "exact_hessian_status": "running",
+                "next_linked_hessian_endpoint": next_endpoint.to_dict(),
+            },
+        )
+
+
 def _frequency_recovery(
     *,
     job: WorkflowJob,
@@ -6594,10 +7852,30 @@ def _frequency_recovery(
     _resume_branch_force_zero: bool = False,
 ) -> Optional[Dict[int, Path]]:
     if dry_run:
-        # Frequency recovery is evidence-driven: signed seed branches can only
-        # be planned after a real failed Hessian attempt.  A dry run must not
-        # create session ledgers, parent snapshots, or branch directories.
+        # Linked frequency recovery is evidence-driven: the immutable Stage-5
+        # center/NPZ pair exists only after a real failed frequency gate.  A dry
+        # run must not create session ledgers, snapshots, or cycle directories.
         return None
+    if _tree_budget is None:
+        # All newly entered v3 recoveries use the LIBE linked-Hessian lineage.
+        # The displacement implementation below remains only as inert legacy
+        # decoding code for explicitly supplied old internal state; production
+        # root calls can no longer enter it.
+        return _libe_frequency_recovery(
+            job=job,
+            job_root=job_root,
+            direction=direction,
+            base_paths=base_paths,
+            failed=failed,
+            protocol=protocol,
+            force=force,
+            run_id=run_id,
+            retry_policy=retry_policy,
+            dry_run=dry_run,
+            admission=admission,
+            job_lock_fd=job_lock_fd,
+            selection_metadata=_selection_metadata,
+        )
     root_call = _tree_budget is None
     root_selection_call = root_call or _resume_root_selection
     if _trusted_job_root is None:
@@ -8018,7 +9296,13 @@ def _execute_job_unlocked(
                 # its failure, but do not suppress the required adiabatic path.
                 continue
             if outcome.status == "frequency_recovery_required":
-                frequency_state_label, _, _ = _frequency_seeds(outcome.result)
+                (
+                    frequency_state_label,
+                    _,
+                    _,
+                    _,
+                    _,
+                ) = _linked_frequency_diagnostic(outcome.result)
                 paths_before_recovery = dict(paths)
                 recovered = _frequency_recovery(
                     job=job,
@@ -8763,10 +10047,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--frequency-exact-hessian-max",
         type=int,
-        default=1,
+        default=10,
         help=(
-            "One-shot fresh same-method exact initial Hessian escalation after "
-            "the signed displacement tree is exhausted (0 disables, 1 enables)."
+            "Maximum sequential LIBE-style Stage-5 exact-Hessian-linked "
+            "OPT/FREQ cycles (default 10; 0 disables)."
         ),
     )
     parser.add_argument("--max-total-corrections", type=int, default=20)
@@ -8820,8 +10104,8 @@ def main() -> int:
         raise ValueError("geometry step budgets must be positive")
     if args.geometry_retry_max < 0:
         raise ValueError("--geometry-retry-max must be non-negative")
-    if args.frequency_exact_hessian_max not in {0, 1}:
-        raise ValueError("--frequency-exact-hessian-max must be 0 or 1")
+    if not 0 <= args.frequency_exact_hessian_max <= 10:
+        raise ValueError("--frequency-exact-hessian-max must be in 0..10")
     if args.geometry_trend_window < 2:
         raise ValueError("--geometry-trend-window must be at least 2")
     if args.geometry_retry_trust <= 0 or args.geometry_retry_tmax <= 0:

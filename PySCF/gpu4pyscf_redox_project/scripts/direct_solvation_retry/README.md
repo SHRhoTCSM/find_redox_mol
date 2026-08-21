@@ -133,14 +133,18 @@ attempt = store.create_attempt(
   lineage, the runner binds that result to a new immutable success completion
   without launching another QC subprocess. This prevents a collector from
   treating the stale failure as the latest state.
-- Frequency recovery has an additional durable session. Under `FORCE=0`, a
-  legacy displacement-only session that already exhausted its effective tree
-  budget (normally 3/3) may migrate once to the v2 exact-Hessian phase, but only
-  when its terminal diagnostic, seed, parent and complete Stage 1/2/4/5 chain
-  still match their hashes and semantic links. A charged `running` exact plan
-  resumes without consuming another correction; an authenticated active pointer
-  written just before a coordinator crash can reconcile the session to success.
-  A terminal exact failure is not relaunched.
+- Frequency recovery has an additional durable linked-cycle session. Before a
+  cycle starts, its index, Stage-5 diagnostic JSON/NPZ hashes, center
+  geometry/method/state, authenticated endpoint, branch root, parent snapshot,
+  optimizer flag, and center-seed policy are persisted and charged. The ordered
+  ledger retains completed stage-result hashes and the next endpoint ID. Under
+  `FORCE=0`, a charged `running` cycle resumes only
+  that immutable plan without consuming another correction. An authenticated
+  session, active pointer, and any job-wide pending-publication intent are
+  rechecked on entry. A cycle-10 terminal nonminimum is not relaunched. Legacy
+  v2 displacement sessions are not decoded as linked ledgers: current success
+  pointers remain valid, while matching non-success sessions are superseded by
+  v3 before a new authenticated linked session starts.
 - Every generation stores a signature over sorted pristine artifact
   declarations and physical identity metadata. A changed path/SHA/method/state
   identity creates a linked pristine generation rather than reusing stale work.
@@ -178,7 +182,7 @@ in `StageEvidence.runtime` instead.
 | `ElectronicStateHandler` | explicit state/root/localization gate failed | stability/state-following/configured guesses |
 | `GeometryStagnationHandler` | stalled/oscillating trajectory | safe frame with reduced trust; generic Hessian rebuild remains declarative |
 | `GeometryMaxStepsHandler` | optimizer step budget exhausted | continue from safe SCF-converged frame |
-| `FrequencyFlatteningHandler` | non-positive projected vibrational mode | both `+/-0.10 Å` displacement signs first, then one separately budgeted exact-initial-Hessian escalation after tree exhaustion |
+| `FrequencyFlatteningHandler` | non-positive projected vibrational mode | pass the current-center Stage-5 exact Hessian to the next affected-state optimization, then repeat Stage 5; at most 10 linked cycles |
 
 Handlers return recipes; they do not claim that a backend supports them. A
 PySCF/GPU4PySCF/geomeTRIC adapter must advertise capability and implement the
@@ -205,11 +209,16 @@ For the current `../run_direct_solvation_pipeline.py` adapter, implemented
 translations are input/provenance rebinding, artifact quarantine/regeneration,
 exclusive-GPU rescheduling, checkpoint resume after preemption, process-level
 PCM reinitialization, a bounded non-Stage-4 extended-SCF profile, safe geometry
-continuation/reduced trust/Cartesian coordinates, and coordinator-managed `+/-`
-mode-displacement recovery. The coordinator also implements the narrowly scoped
-frequency-recovery v2 bridge that injects one authenticated, same-method fresh
-initial Hessian into Stage 1 or Stage 4 after the displacement ledger is
-exhausted.
+continuation/reduced trust/Cartesian coordinates, and a coordinator-managed
+LIBE-style linked exact-Hessian recovery loop. The loop authenticates the exact
+Cartesian Hessian already produced by the failing Stage-5 frequency calculation
+and injects it at the same center into Stage 1 or Stage 4. It does not launch
+default `+/-` mode-displacement branches and does not recompute a replacement
+Hessian in the optimization stage. The algorithmic model is LIBE frequency-
+flattening optimization
+([Blau et al., Scientific Data 2021, DOI 10.1038/s41597-021-00986-9](https://doi.org/10.1038/s41597-021-00986-9)).
+The coordinator identity is
+`frequency-recovery-v3-libe-linked-exact-hessian-cycles`.
 
 Stage 4 has a separate SCF recovery ladder. Every individual process first
 runs the canonical production SCF ladder: ordinary DIIS, mild then strong
@@ -258,53 +267,38 @@ frequency bridge is not a general `_action_plan` translation and does not make
 those blocked recipes available.
 
 Frequency recovery is special orchestration rather than a direct `_action_plan`
-translation. Each round selects the most-negative non-positive mode, runs both
-displacement signs when budget permits, and repeats Stage 5. Its tree budget is
-the minimum of the remaining handler, action and global correction budgets and
-a hard cap of three rounds. A one-sign success remains explicitly
-`partial_sign_success` and `minimum_not_guaranteed`.
+translation. Each failed Stage-5 `FREQ` supplies the exact Cartesian Hessian for
+the next affected-state `OPT` at the same center. Reference-state recovery runs
+Stage 1/2/4/5; target-state recovery runs Stage 4/5 while reusing authenticated
+Stage 1/2. If the new Stage-5 `FREQ` still has a non-positive mode, its new
+center Hessian is linked into the next cycle. The default maximum is ten cycles
+(`--frequency-exact-hessian-max=10`); zero disables automatic recovery.
 
-If no candidate succeeds and the effective tree budget is fully consumed, the
-v2 coordinator may use one separately bounded exact-Hessian correction. Its
-effective limit is the minimum of `--frequency-exact-hessian-max` (default 1),
-the exact-action limit, and the remaining handler/global limits. It selects an
-authenticated target/Stage-4 endpoint before a reference/Stage-1 endpoint so
-that a validated common reference is preserved. Only within the same state does
-it rank by closest-to-zero worst nonpositive frequency, lower center electronic
-energy, and endpoint ID; absolute energies are never compared across charge
-states. From the selected endpoint's most-negative mode it uses the
-deterministic `plus` `0.10 Å` seed; normal-mode sign is arbitrary, so this is not
-a physical direction preference. The session/plan records the progress
-priority, within-state rank, seed orientation, and arbitrary-sign rationale.
+Each cycle authenticates the Stage-5 diagnostic JSON, exact-Hessian NPZ SHA,
+center geometry, optimization method, state, parent, and ordered prior cycle
+record (`stage_outcomes` hashes plus `next_endpoint_id`).
+The NPZ matrix must have the expected finite Cartesian shape. The optimization
+stage imports that exact matrix and must prove that PySCF/geomeTRIC consumed it;
+it does not recompute a fresh replacement Hessian. The following Stage 5 always
+computes an independent Hessian/frequency result for the new center.
 
-At the affected Stage 1/4, the production SCF must first reach its mandatory
-unshifted solution. The stage then computes and validates a fresh Cartesian
-Hessian with the same optimization XC/basis/PCM/D3 backend policy, stores an
-immutable text artifact, and passes it through PySCF's `hessian=True` geomeTRIC
-transport. The result is rejected unless the Hessian factory/kernel usage proves
-that geomeTRIC consumed it. The current Hessian capability policy is
-`bench_mf_hessian_internal_component_fd_v3`: it requires the Hessian owner to be
-the authenticated SCF object, pins and verifies `conv_tol_cpscf=1e-8`,
-Hessian `max_cycle=100`, and Hessian `level_shift=0`, and records the observed
-runtime controls. Stage 5 subsequently computes its own same-phase Hessian and
-must pass the strictly-positive frequency and finite-Gibbs gates.
-Reference-state recovery runs Stage 1/2/4/5; target-state recovery runs Stage
-4/5 while reusing authenticated Stage 1/2.
+The project retains its stricter success rule: every projected frequency must
+be `>0 cm^-1` and the requested Gibbs score must be finite. It does not adopt a
+small-imaginary tolerance, take absolute values, drop modes, or launch default
+`+/-0.10 Å` displacement branches. Cycle ten failing this gate is terminal.
 
 Reference and target minima can fail sequentially. If a reference-recovery
 branch proves positive `reference_q` frequencies but Stage 5 then rejects the
 target, Stage 5 writes a content-addressed `success_reference_state_only`
 artifact rather than a whole-stage success. It binds the Stage 1/2/4/5 failure
 chain, reference state JSON/NPZ, target diagnostic, and the exact reference
-profile path, SHA, and signature used for scoring. Both root signs are completed;
-full and reference-only candidates are compared by the same reference Gibbs
-score. A lower reference-only candidate is published to every supported
-direction as `new_common_reference_pending_direction_recompute`. The next
-`FORCE=0` keeps selected Stage 1/2 and starts a fresh target Stage 4/5 session
-with its own displacement-three plus exact-one budget. Durable in-flight sign
-plans and pending-publication reconciliation prevent recharging or overwriting
-completed branch stages after a coordinator crash; a new `FORCE=1` supersedes
-the pending lineage.
+profile path, SHA, and signature used for scoring. A selected reference-only
+minimum is published to every supported direction as
+`new_common_reference_pending_direction_recompute`. The next `FORCE=0` keeps
+selected Stage 1/2 and starts an independent target Stage 4/5 linked-Hessian
+session with at most ten cycles. Durable in-flight cycle plans and pending-
+publication reconciliation prevent recharging or overwriting completed branch
+stages after a coordinator crash; a new `FORCE=1` supersedes the pending lineage.
 
 A whole-Stage-5 reference recovery uses the same job-wide transaction boundary:
 the intent contains the source direction's authenticated full 1/2/4/5 pointer
@@ -312,38 +306,26 @@ and every peer direction's selected 1/2 plus canonical 4/5 pending pointer befor
 the source pointer is exposed. Job-entry reconciliation completes the exact
 payload set after a partial write, preventing mixed common references.
 
-Each initial-Hessian path includes a SHA-256-derived 16-character token for the
-calculation-attempt identity in addition to geometry and method identity. The
-artifact is immutable: a differing pre-existing payload is not replaced. Before
-the Hessian backend is called, the seed coordinates are frozen. Before the
-optimizer's first gradient is allowed, its geometry SHA must equal that seed,
-the maximum absolute Cartesian difference must be `<=1e-8 Å`, and its
-production-SCF energy must reproduce the Hessian root within `1e-7 Eh`. The SHA
-and coordinate gates jointly detect backend mutation or a different optimizer
-start; any mismatch fails closed with root-consistency provenance.
+Before launch, the session persists and charges the cycle index, authenticated
+endpoint, branch root, parent snapshot path/SHA, optimizer flag, and center-seed
+policy. `FORCE=0` resumes only an
+already charged matching plan; it cannot infer a branch by globbing or recharge
+a completed cycle. A source NPZ or cycle-link mismatch fails closed. A linked
+request is never combined with a different geometry checkpoint. Optional SCF,
+OOM, or preemption retries replay the same authenticated center/Hessian.
 
-An exact request remains bound to its original authenticated frequency
-diagnostic/seed/parent triple and is never combined with a geometry checkpoint.
-Optional SCF, OOM, or preemption retries replay that seed from pristine inputs.
-A geometry correction that requires a checkpoint fails closed and needs a new
-authenticated seed/Hessian branch rather than applying the old Hessian at new
-coordinates.
-
-This is CalcFC-like in purpose, not Gaussian optimizer identity. It is also
-distinct from `HessianCapabilityHandler`: that handler concerns a failed or
-unsupported Stage-5 Hessian backend and its alternate/transient backend actions
-remain blocked. The optimizer bridge reuses the current allowed backend and
-cannot bypass a capability failure. A success records the endpoint, durable
-plan, immutable Hessian proof and Stage 1/2/4/5 hashes. `minimum_validated=true`
-means only a harmonic local minimum for the selected state and geometry, never
-a global conformer/basin/root claim.
+This remains distinct from `HessianCapabilityHandler`: that handler concerns a
+failed or unsupported Stage-5 Hessian backend and its alternate/transient
+backend actions remain blocked. The bridge cannot bypass a capability failure.
+`minimum_validated=true` means only a harmonic local minimum for the selected
+state and geometry, never a global conformer/basin/root claim.
 
 ## Evidence fields
 
 The handlers understand the current stage failure forms, including
 `error.scf_context`, `error.scf_attempts`,
-`error.imaginary_frequency.displaced_seed_xyz`, stage-5 diagnostic JSON/NPZ
-paths, `geometry_optimization`, and path/SHA artifact pairs. Additional generic
+stage-5 imaginary-frequency diagnostic JSON/NPZ paths, linked-Hessian cycle
+metadata, `geometry_optimization`, and path/SHA artifact pairs. Additional generic
 fields are:
 
 - `trajectory_summary.classification`: `progressing`, `stalled`,
@@ -357,8 +339,9 @@ fields are:
 
 The ordinary StageExecutor deliberately does not advertise general
 `optimizer_initial_hessian_capability`. The coordinator opens the exact bridge
-only after validating the v2 frequency session and its independent budget; this
-prevents an unrelated stagnation or Hessian-capability event from invoking it.
+only after validating a Stage-5 nonminimum diagnostic, its exact-Hessian NPZ,
+and the durable linked-cycle budget; this prevents an unrelated stagnation or
+Hessian-capability event from invoking it.
 
 The registry reports all matching events for collection and diagnostics, but
 the engine addresses only the highest-priority event and emits at most one

@@ -387,7 +387,8 @@ def test_liec_runner_has_bounded_checkpointed_geometry_retry_contract() -> None:
 
     assert 'AUTO_GEOM_RETRY="${AUTO_GEOM_RETRY:-1}"' in text
     assert 'GEOM_RETRY_MAX="${GEOM_RETRY_MAX:-3}"' in text
-    assert 'FREQUENCY_EXACT_HESSIAN_MAX="${FREQUENCY_EXACT_HESSIAN_MAX:-1}"' in text
+    assert 'FREQUENCY_EXACT_HESSIAN_MAX="${FREQUENCY_EXACT_HESSIAN_MAX:-10}"' in text
+    assert "FREQUENCY_EXACT_HESSIAN_MAX must be an integer in 0..10" in text
     assert '--frequency-exact-hessian-max "${FREQUENCY_EXACT_HESSIAN_MAX}"' in text
     assert 'GEOM_CONTINUE_STEPS="${GEOM_CONTINUE_STEPS:-50}"' in text
     assert 'GEOM_TREND_WINDOW="${GEOM_TREND_WINDOW:-20}"' in text

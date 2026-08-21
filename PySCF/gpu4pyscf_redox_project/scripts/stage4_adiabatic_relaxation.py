@@ -22,6 +22,8 @@ from redox_common import (
     GEOMETRY_RETRY_CHECKPOINT_SCHEMA_VERSION,
     GEOMETRY_RETRY_IDENTITY_SCHEMA_VERSION,
     HARTREE2EV,
+    LINKED_INITIAL_HESSIAN_MODE,
+    LINKED_INITIAL_HESSIAN_POLICY_VERSION,
     OPT_SETTINGS,
     SCHEMA_VERSION_V2,
     SCFConvergenceError,
@@ -273,6 +275,7 @@ def adiabatic_relaxation(
         else None
     )
     exact_initial_hessian_artifact_path: Optional[Path] = None
+    linked_initial_hessian_source: Optional[Dict[str, Any]] = None
     opt_info: Optional[Dict[str, Any]] = None
     recovery_request = {
         "policy_version": SCF_RECOVERY_POLICY_VERSION,
@@ -462,6 +465,8 @@ def adiabatic_relaxation(
                     else optimization_settings.get("max_geometry_steps", 200)
                 ),
             }
+            if recovery_record.get("source") == "stage5_linked_exact_hessian":
+                linked_initial_hessian_source = dict(recovery_record)
         elif restart_xyz is not None and restart_checkpoint_json is not None:
             checkpoint = load_json(restart_checkpoint_json)
             restart_path = Path(restart_xyz).expanduser().resolve()
@@ -603,7 +608,16 @@ def adiabatic_relaxation(
                 "requested": True,
                 "prepared": False,
                 "used": False,
-                "mode": "fresh_same_method_exact_hessian",
+                "mode": (
+                    LINKED_INITIAL_HESSIAN_MODE
+                    if linked_initial_hessian_source is not None
+                    else "fresh_same_method_exact_hessian"
+                ),
+                "policy_version": (
+                    LINKED_INITIAL_HESSIAN_POLICY_VERSION
+                    if linked_initial_hessian_source is not None
+                    else "exact-initial-hessian-v1"
+                ),
                 "stage": STAGE_NAME,
                 "tag": tag,
                 "state_label": state_key,
@@ -736,6 +750,7 @@ def adiabatic_relaxation(
                 if optimizer_exact_initial_hessian
                 else None
             ),
+            linked_initial_hessian_source=linked_initial_hessian_source,
         )
         elems_relaxed = [mol_relaxed.atom_symbol(i) for i in range(mol_relaxed.natm)]
         xyz_relaxed = np.asarray(mol_relaxed.atom_coords(unit="Angstrom"), dtype=float)
@@ -1202,7 +1217,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--frequency-recovery-seed-xyz",
         default=None,
-        help="One displaced seed listed in --frequency-recovery-diagnostic-json.",
+        help=(
+            "The authenticated Stage-5 center XYZ for linked exact-Hessian "
+            "recovery, or a legacy displaced seed listed in the diagnostic."
+        ),
     )
     parser.add_argument(
         "--frequency-recovery-parent-json",
@@ -1213,9 +1231,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--optimizer-exact-initial-hessian",
         action="store_true",
         help=(
-            "After authenticating a displaced frequency-recovery seed, converge "
-            "its production target-state SCF, calculate and validate a fresh "
-            "same-method PCM/D3 Hessian, and use it as geomeTRIC's initial Hessian."
+            "Use the exact Hessian stored in the authenticated Stage-5 diagnostic "
+            "when the center XYZ is selected. A legacy displaced seed retains the "
+            "fresh same-method Hessian path."
         ),
     )
     parser.add_argument(
